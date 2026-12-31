@@ -1,0 +1,219 @@
+use std::time::Duration;
+
+use super::AnimationError;
+
+const NS: u128 = 1_000_000_000;
+
+/// A rational frame rate. Times are computed independently, flooring once to
+/// whole nanoseconds, so seeking and sequential rendering agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameRate {
+    numerator: u32,
+    denominator: u32,
+}
+
+impl FrameRate {
+    /// Frames per second as a fraction, e.g. `FrameRate::new(24_000, 1001)`.
+    pub fn new(numerator: u32, denominator: u32) -> Result<Self, AnimationError> {
+        if denominator == 0
+            || numerator < denominator
+            || numerator > denominator.saturating_mul(240)
+        {
+            return Err(AnimationError::InvalidRate);
+        }
+        let (mut a, mut b) = (numerator, denominator);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Ok(Self {
+            numerator: numerator / a,
+            denominator: denominator / a,
+        })
+    }
+
+    pub fn numerator(self) -> u32 {
+        self.numerator
+    }
+
+    pub fn denominator(self) -> u32 {
+        self.denominator
+    }
+
+    fn period_numerator(self) -> u128 {
+        NS * u128::from(self.denominator)
+    }
+
+    pub fn time(self, frame: u64) -> Duration {
+        // Even the maximum u64 frame, u32 denominator and nanosecond
+        // multiplier fit in u128. At >= 1 fps the seconds always fit u64.
+        let ns = u128::from(frame) * self.period_numerator() / u128::from(self.numerator);
+        Duration::new((ns / NS) as u64, (ns % NS) as u32)
+    }
+
+    /// Index of the frame containing `time`, saturating at the last u64 index.
+    pub fn frame_at(self, time: Duration) -> u64 {
+        // Invert floor(k * period) <= t by solving k * period < t + 1.
+        let n = ((time.as_nanos() + 1) * u128::from(self.numerator) - 1) / self.period_numerator();
+        n.try_into().unwrap_or(u64::MAX)
+    }
+
+    /// Number of frames whose starting timestamps fall in [0, duration).
+    pub fn frames_for(self, duration: Duration) -> u64 {
+        (duration.as_nanos() * u128::from(self.numerator))
+            .div_ceil(self.period_numerator())
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+}
+
+/// Linear exposure weights used for sub-frame motion blur.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutterKernel {
+    Box,
+    Trapezoid,
+    Hann,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Shutter {
+    count: u8,
+    degrees: u16,
+    weights: [f32; 16],
+}
+
+impl Shutter {
+    /// Precompute the symmetric, normalized kernel once for the shot.
+    pub fn new(count: u8, degrees: u16, kernel: ShutterKernel) -> Result<Self, AnimationError> {
+        if !(1..=16).contains(&count) || degrees > 360 {
+            return Err(AnimationError::InvalidShutter);
+        }
+        let n = f64::from(count);
+        let mut weights = [0.0; 16];
+        let mut sum = 0.0;
+        for i in 0..count {
+            let u = (f64::from(i.min(count - 1 - i)) + 0.5) / n;
+            let weight = match kernel {
+                ShutterKernel::Box => 1.0,
+                ShutterKernel::Trapezoid => (u / n.recip().max(0.2)).min(1.0),
+                ShutterKernel::Hann => (std::f64::consts::PI * u).sin().powi(2),
+            };
+            weights[usize::from(i)] = weight;
+            sum += weight;
+        }
+        Ok(Self {
+            count,
+            degrees,
+            weights: weights.map(|w| (w / sum) as f32),
+        })
+    }
+
+    /// Midpoint taps centered on the frame timestamp. Clamp pre-roll to zero.
+    /// Accumulate the returned weights in linear light before tone mapping.
+    pub fn samples(
+        &self,
+        rate: FrameRate,
+        frame: u64,
+    ) -> impl ExactSizeIterator<Item = (Duration, f32)> + '_ {
+        let center = rate.time(frame);
+        let exposure = rate.time(1).as_nanos() as u64 * u64::from(self.degrees) / 360;
+        let n = u64::from(self.count);
+        (0..self.count).map(move |i| {
+            let k = 2 * u64::from(i) + 1;
+            let dt = Duration::from_nanos((exposure * k.abs_diff(n) + n) / (2 * n));
+            let time = if k < n {
+                center.saturating_sub(dt)
+            } else {
+                center.saturating_add(dt)
+            };
+            (time, self.weights[usize::from(i)])
+        })
+    }
+}
+
+/// Linear progress over an interval. A zero-length interval is a step.
+pub fn ramp(time: Duration, start: Duration, duration: Duration) -> f32 {
+    if time < start {
+        0.0
+    } else if duration.is_zero() || time - start >= duration {
+        1.0
+    } else {
+        (time - start).div_duration_f32(duration)
+    }
+}
+
+/// Quintic smootherstep with zero velocity and acceleration at either rest.
+pub fn smoother(progress: f32) -> f32 {
+    let t = f64::from(progress.clamp(0.0, 1.0));
+    (t * t * t * (t * (6.0 * t - 15.0) + 10.0)) as f32
+}
+
+pub fn ease_window(time: Duration, start: Duration, duration: Duration) -> f32 {
+    smoother(ramp(time, start, duration))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_frame_boundaries() {
+        let rate = FrameRate::new(60, 1).unwrap();
+        assert_eq!(rate, FrameRate::new(120, 2).unwrap());
+        assert_eq!(rate.time(2_160_000), Duration::from_secs(36000));
+        assert_eq!(rate.frames_for(Duration::from_millis(4500)), 270);
+        assert_eq!(rate.frame_at(Duration::from_nanos(566_666_666)), 34);
+        for (n, d) in [
+            (1, 1),
+            (24_000, 1001),
+            (60_000, 1001),
+            (240, 1),
+            (u32::MAX, u32::MAX - 1),
+        ] {
+            let rate = FrameRate::new(n, d).unwrap();
+            for f in [1, 17, 123, 479, 2_160_001, u64::MAX] {
+                assert_eq!(rate.frame_at(rate.time(f)), f);
+                assert_eq!(rate.frame_at(rate.time(f) - Duration::from_nanos(1)), f - 1);
+                assert_eq!(rate.frames_for(rate.time(f)), f);
+            }
+        }
+        for (n, d) in [(0, 0), (1, 0), (0, 1), (1, 2), (241, 1)] {
+            assert!(FrameRate::new(n, d).is_err());
+        }
+    }
+
+    #[test]
+    fn symmetric_shutter() {
+        let rate = FrameRate::new(60, 1).unwrap();
+        for kernel in [
+            ShutterKernel::Box,
+            ShutterKernel::Trapezoid,
+            ShutterKernel::Hann,
+        ] {
+            for n in 1..=16 {
+                let shutter = Shutter::new(n, 180, kernel).unwrap();
+                let taps: Vec<_> = shutter.samples(rate, 10).collect();
+                let sum: f32 = taps.iter().map(|(_, w)| w).sum();
+                assert!((sum - 1.0).abs() < 2e-7);
+                for ((t, w), (s, v)) in taps.iter().zip(taps.iter().rev()) {
+                    assert_eq!(*t + *s, rate.time(10) * 2);
+                    assert_eq!(w, v);
+                }
+            }
+        }
+        let shutter = Shutter::new(4, 180, ShutterKernel::Hann).unwrap();
+        let (first, w) = shutter.samples(rate, 0).next().unwrap();
+        assert_eq!(first, Duration::ZERO);
+        assert!((w - 0.0732233).abs() < 0.0001);
+        assert!(Shutter::new(0, 180, ShutterKernel::Box).is_err());
+        assert!(Shutter::new(16, 361, ShutterKernel::Box).is_err());
+    }
+
+    #[test]
+    fn window_clamps() {
+        let t = Duration::from_secs(1);
+        assert_eq!(ramp(Duration::ZERO, t, Duration::ZERO), 0.0);
+        assert_eq!(ramp(t, t, Duration::ZERO), 1.0);
+        assert_eq!(ease_window(t * 2, t, t * 2), 0.5);
+        assert_eq!(ease_window(t * 4, t, t * 2), 1.0);
+    }
+}
