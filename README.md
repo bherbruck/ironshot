@@ -6,7 +6,7 @@ Ironshot is a standalone rendering and animation engine built in Rust. It runs i
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/retime-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/retime-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/retime-preview/ironshot.html) · [Watch the edit](https://github.com/bherbruck/ironshot/releases/download/retime-preview/retime.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/retime-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/retime-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/shader-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/shader-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/shader-preview/ironshot.html) · [Watch the edit](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/shader-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/shader-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
@@ -49,6 +49,8 @@ Across those same eight frames, Chrome exports from the original MP4 edit differ
 **[Edit a Blender material in your browser](https://bherbruck.github.io/ironshot/#patina)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#patina/query) · [Export a material](docs/blender-shaders.md)
 
 Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Rust evaluates the connected inputs on import and shares the texture maps across frames. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
+
+[Watch the six-second turntable](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina.mp4) · [Download the GLB](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina.glb) · [Blender source](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina.blend) · [Reproduce the EXR comparison](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina-reference.zip)
 
 **[Edit a speed ramp](https://bherbruck.github.io/ironshot/#retime)** · [Watch the assembly](https://bherbruck.github.io/ironshot/compare/#retime/play) · [Compare with Bloodshot](https://bherbruck.github.io/ironshot/compare/#retime/frame48) · [Editing guide](docs/browser-retiming.md)
 
