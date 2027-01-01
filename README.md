@@ -16,7 +16,7 @@ Download [the single-file viewer](dist/ironshot.html) and open it locally. Play 
 
 ## Finish a shot in Cycles
 
-Preview and render directly in Rust, or send the same shot through a locally installed Blender 4.2+ using `--cycles`. Use `--cycles --gpu` for supported compute devices. Export an editable, packed snapshot with `-o assembly.blend` or geometry and PBR textures with `-o assembly.glb`. Blender is optional and runs separately from Ironshot. [Setup, matched renders and limitations](docs/cycles.md)
+Preview and render directly in Rust, or send the same shot through a locally installed Blender 4.2+ using `--cycles`. Use `--cycles --gpu` for supported compute devices. Export an editable, packed snapshot with `-o assembly.blend` or geometry and PBR textures with `-o assembly.glb`. Add `--bake-motion` to include editable rigid part animation. Blender is optional and runs separately from Ironshot. [Setup, matched renders and limitations](docs/cycles.md)
 
 ## Run with Docker
 
@@ -124,7 +124,7 @@ The starting point is Anomaly's MIT-licensed [Bloodshot, revision b3410cf](https
 | scene and camera | [Immutable indexed assets and instances](src/scene.rs), [camera framing, orbit, crane, lens and unprojection](src/camera.rs) |
 | geometry/mesh | [Lathe, extrusion, loft, sweep and primitives](src/geometry.rs). Extrusion accepts simple contours without holes. Loft and sweep caps assume convex profiles. |
 | geometry and procedural modeling | [Loop subdivision and displacement](src/geometry/refine.rs), [strand meshes](src/geometry/strands.rs), [signed distance fields, booleans and meshing](src/geometry/sdf.rs) |
-| geometry/io | [OBJ, STL and glTF 2.0 triangle lists](src/import.rs), [PNG/JPEG PBR maps](src/texture.rs) and [glTF clips with skins and morph targets](src/import/motion.rs), [static GLB export](src/export.rs). OBJ expects convex faces. |
+| geometry/io | [OBJ, STL and glTF 2.0 triangle lists](src/import.rs), [PNG/JPEG PBR maps](src/texture.rs) and [glTF clips with skins and morph targets](src/import/motion.rs), [GLB export](src/export.rs). OBJ expects convex faces. |
 | trace and grading | [CPU](src/trace.rs) and [GPU](src/gpu/trace.rs) path tracing, [materials](src/shading/material.rs), [procedural texture graphs](src/nodes.rs), [HDR and area lights](src/shading/environment.rs), [denoising](src/denoise.rs), [LUTs and effects](src/post.rs) |
 | rigging and simulation | [Skeletons, joint tracks and weighted skinning](src/animation/rig.rs), [particles, springs, cloth and contact planes](src/simulation.rs), [rigid bodies](src/rigid.rs), [liquid pours](src/fluid.rs) |
 | editing and output | [Layer compositing and mattes](src/film.rs), [timeline and stereo PCM mixing](src/edit.rs), [PNG, EXR, GIF and video](src/output.rs) |

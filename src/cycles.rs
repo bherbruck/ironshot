@@ -75,7 +75,20 @@ impl Cycles {
         size: [u32; 2],
         path: impl AsRef<Path>,
     ) -> Result<()> {
-        let dir = self.submit(scene, camera, size, true)?;
+        let dir = self.submit(scene, camera, size, true, None)?;
+        fs::copy(dir.join("scene.blend"), path)?;
+        Ok(())
+    }
+
+    /// Save a packed Blender scene with an editable object transform timeline.
+    pub fn save_animation(
+        &mut self,
+        clip: &crate::export::TransformClip,
+        camera: &Camera,
+        size: [u32; 2],
+        path: impl AsRef<Path>,
+    ) -> Result<()> {
+        let dir = self.submit(clip.scene(), camera, size, true, Some(clip))?;
         fs::copy(dir.join("scene.blend"), path)?;
         Ok(())
     }
@@ -86,6 +99,7 @@ impl Cycles {
         camera: &Camera,
         size: [u32; 2],
         save: bool,
+        clip: Option<&crate::export::TransformClip>,
     ) -> Result<&Path> {
         crate::renderer::validate(scene, camera)?;
         ensure!(
@@ -106,12 +120,20 @@ impl Cycles {
         }
         let w = self.worker.as_mut().unwrap();
         let dir = w.tmp.path();
-        fs::write(dir.join("model.glb"), crate::export::glb(scene)?)?;
+        let glb = match clip {
+            Some(c) => c.glb()?,
+            None => crate::export::glb(scene)?,
+        };
+        fs::write(dir.join("model.glb"), glb)?;
         if w.lighting.as_ref() != Some(&scene.lighting) {
             bake_dome(dir, &scene.lighting)?;
             w.lighting = Some(scene.lighting.clone());
         }
-        let job = describe(scene, camera, size, settings, save);
+        let mut job = describe(scene, camera, size, settings, save);
+        if let Some(clip) = clip {
+            job["fps"] = json!(clip.fps());
+            job["frames"] = json!(clip.frames());
+        }
         fs::write(dir.join("job.json"), serde_json::to_vec(&job)?)?;
         if let Err(err) = w.run() {
             self.worker = None;
@@ -123,7 +145,7 @@ impl Cycles {
     fn draw(&mut self, scene: &Scene, camera: &Camera, frame: &mut Frame) -> Result<()> {
         let (width, height) = (frame.width() as usize, frame.height() as usize);
         let path = self
-            .submit(scene, camera, [width as u32, height as u32], false)?
+            .submit(scene, camera, [width as u32, height as u32], false, None)?
             .join("frame.exr");
         let image = exr::prelude::read_first_rgba_layer_from_file(
             path,

@@ -67,6 +67,9 @@ struct Args {
     width: u32,
     #[arg(long, default_value_t = 540)]
     height: u32,
+    /// Bake rigid part animation into GLB or BLEND output (bearing or --clip).
+    #[arg(long, conflicts_with = "at")]
+    bake_motion: bool,
     /// Frames in one complete loop.
     #[arg(long,default_value_t=96,value_parser=clap::value_parser!(u32).range(1..=1_000_000))]
     frames: u32,
@@ -443,6 +446,10 @@ fn main() -> Result<()> {
         .unwrap_or_default();
     let save_blend = ext.eq_ignore_ascii_case("blend");
     let save_glb = ext.eq_ignore_ascii_case("glb");
+    ensure!(
+        !args.bake_motion || save_glb || save_blend,
+        "--bake-motion requires GLB or BLEND output"
+    );
     if save_blend {
         args.cycles = true;
     }
@@ -480,8 +487,43 @@ fn main() -> Result<()> {
     if save_blend || save_glb {
         ensure!(
             !args.bench && !args.hevc && !args.shadow_catcher,
-            "scene export writes one pose and does not support --bench, --hevc or --shadow-catcher"
+            "scene export does not support --bench, --hevc or --shadow-catcher"
         );
+        if args.bake_motion {
+            ensure!(
+                args.input.is_none() || motion.is_some(),
+                "choose a glTF --clip to export part motion"
+            );
+            ensure!(
+                args.frames >= 2
+                    && (args.frames as usize).saturating_mul(scene.instances.len()) <= 8_000_000,
+                "use at least two frames and at most eight million part poses"
+            );
+            let camera = pose(&mut scene, Duration::ZERO)?;
+            let mut clip = ironshot::export::TransformClip::new(&scene, args.fps)?;
+            for i in 1..=args.frames {
+                let t = i as f32 / args.frames as f32;
+                if let Some(motion) = &motion {
+                    motion.try_pose(&mut scene, t * motion.duration())?;
+                } else {
+                    // Keep the half-turn of the cage instead of jumping to
+                    // the equivalent permutation of parts at the loop seam.
+                    demo::animate(&mut scene, t.min(1f32.next_down()));
+                }
+                clip.push(&scene)?;
+            }
+            if save_blend {
+                cycles_renderer(&args).save_animation(
+                    &clip,
+                    &camera,
+                    [args.width, args.height],
+                    &args.output,
+                )?;
+            } else {
+                std::fs::write(&args.output, clip.glb()?)?;
+            }
+            return Ok(());
+        }
         let camera = pose(&mut scene, rate.time(u64::from(args.at)))?;
         if save_blend {
             cycles_renderer(&args).save_blend(

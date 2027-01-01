@@ -167,9 +167,15 @@ def run(j):
     scene.render.image_settings.file_format = "OPEN_EXR"
     scene.render.image_settings.color_depth = "32"
     scene.render.image_settings.color_mode = "RGBA"
+    if "frames" in j:
+        scene.render.fps = j["fps"]
+        scene.frame_start = 0
+        scene.frame_end = j["frames"] - 1
     result = bpy.ops.import_scene.gltf(filepath=str(ROOT / "model.glb"))
     if "FINISHED" not in result or not scene.objects:
         raise RuntimeError("Blender failed to load the exported scene")
+    if "frames" in j:
+        scene.frame_set(0)
     surfaces(j)
     camera(scene, j)
     lighting(scene, j)

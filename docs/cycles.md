@@ -17,7 +17,19 @@ Use `--cycles` alone for CPU rendering, or add `--gpu` for the first supported c
 
 For a Rust host enable the `cycles` feature, construct [Cycles](../src/cycles.rs) with the desired settings and call `Renderer::render_frame`. The renderer keeps a Blender process open across successive calls. The bridge starts Blender with factory settings and automatic script execution disabled. Each call transfers the current visible geometry and PBR textures via GLB, plus camera, lighting and material properties. Blender reconstructs the shot and returns a linear RGBA EXR. Ironshot applies the output grade and uses its own rasterizer for picking keys and projected depth. A camera move still incurs scene transfer and import costs. Use the native preview backend for interaction.
 
-The GLB and BLEND exports are single-pose snapshots. The packed BLEND includes the camera, materials, lights and baked environment. The GLB contains geometry, surface data and source identifiers. Neither carries a live rig or timeline. Existing Blender files cannot be used as input. Differences in tangent orientation, light sampling, lens limits, scattering and color transforms can change the output. Saving directly from Blender uses its own display transform.
+The GLB and BLEND exports default to a single pose. The packed BLEND includes the camera, materials, lights and baked environment. The GLB contains geometry, surface data and source identifiers. Existing Blender files cannot be used as input. Differences in tangent orientation, light sampling, lens limits, scattering and color transforms can change the output. Saving directly from Blender uses its own display transform.
+
+## Export animation
+
+Use `--bake-motion` to include object keyframes. The interactive viewer plays the first GLB animation. The packed Blender project includes an editable timeline and a fixed camera.
+
+```sh
+ironshot --bake-motion --frames 96 --fps 24 -o bearing.glb
+ironshot --bake-motion --frames 96 --fps 24 --studio strip --trace 128 --denoise -o bearing.blend
+ironshot assembly.glb --clip 0 --bake-motion --frames 180 --fps 30 -o assembly.blend
+```
+
+[TransformClip](../src/export/clip.rs) stores one translation, quaternion and scale per object per frame, including an end key at the loop boundary. It shares geometry across poses. The CLI supports the built-in bearing and rigid glTF clips with a fixed set of objects. Deforming meshes, shear, visibility changes and live rigs cannot be baked to these transform tracks. Use rendered frames for those animations. The CLI caps the total at eight million part poses.
 
 ## Reproduce the comparison
 

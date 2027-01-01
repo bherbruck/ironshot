@@ -5,6 +5,10 @@ use crate::Scene;
 pub enum ExportError {
     #[error(transparent)]
     Scene(#[from] crate::SceneError),
+    #[error(
+        "animation needs matching visible rigid instances with decomposable transforms, valid frame count and frame rate"
+    )]
+    Animation,
     #[error("the scene has no visible instances")]
     Empty,
     #[error("the scene exceeds the 32-bit GLB size limit")]
@@ -22,6 +26,8 @@ pub enum ExportError {
 }
 
 mod binary;
+mod clip;
+pub use clip::TransformClip;
 mod materials;
 
 use binary::Buffers;
@@ -39,6 +45,10 @@ use std::{collections::HashMap, sync::Arc};
 /// parameters only. Lighting, cameras and motion tracks remain in the host.
 /// World-space anisotropy and nonstandard scattering parameters use extras.
 pub fn glb(scene: &Scene) -> Result<Vec<u8>, ExportError> {
+    encode_scene(scene, None)
+}
+
+fn encode_scene(scene: &Scene, clip: Option<&TransformClip>) -> Result<Vec<u8>, ExportError> {
     scene.validate()?;
     let mut buffers = Buffers::default();
     let mut materials = Materials::default();
@@ -88,6 +98,10 @@ pub fn glb(scene: &Scene) -> Result<Vec<u8>, ExportError> {
         "buffers":[{"byteLength":buffers.bytes.len()}]
     });
     doc["nodes"] = Value::Array(nodes);
+    if let Some(clip) = clip {
+        clip.write(&mut doc, &mut buffers)?;
+    }
+    doc["buffers"][0]["byteLength"] = json!(buffers.bytes.len());
     doc["meshes"] = Value::Array(meshes);
     doc["accessors"] = Value::Array(buffers.accessors);
     doc["bufferViews"] = Value::Array(buffers.views);

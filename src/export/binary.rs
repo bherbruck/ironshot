@@ -46,6 +46,23 @@ impl Buffers {
         Ok(view)
     }
 
+    pub(super) fn track<const N: usize>(
+        &mut self,
+        values: impl ExactSizeIterator<Item = [f32; N]>,
+    ) -> Result<usize, ExportError> {
+        let id = self.floats(values, 0)?;
+        self.views
+            .last_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("target");
+        if N == 1 {
+            self.accessors[id]["type"] = json!("SCALAR");
+        }
+        Ok(id)
+    }
+
     fn floats<const N: usize>(
         &mut self,
         values: impl ExactSizeIterator<Item = [f32; N]>,
