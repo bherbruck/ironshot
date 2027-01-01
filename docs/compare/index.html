@@ -44,6 +44,7 @@ figure{margin-top:14px}
 .difference #handle,.difference input,.difference figcaption{display:none}
 #stats{display:flex;gap:4px 20px;flex-wrap:wrap;align-items:center;margin:12px 0 8px}
 #stats small{font-variant-numeric:tabular-nums}
+figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 #stats strong{font-weight:600;color:#e6ebf3}
 #instruction{display:block}
 [hidden]{display:none!important}
@@ -57,6 +58,7 @@ figure{margin-top:14px}
 <button data-id="dial" aria-pressed="false">Machined dial</button>
 <button data-id="glass" aria-pressed="false">Glass</button>
 <button data-id="mesh" aria-pressed="false">Mesh lights</button>
+<button data-id="volume" aria-pressed="false">Plume</button>
 <button data-id="layers" aria-pressed="false">Cutouts</button>
 </div></header>
 <div id="versions">
@@ -72,16 +74,17 @@ figure{margin-top:14px}
 <img id="native" src="bearing-native.png" alt="Ironshot rendering">
 </div>
 <div id="handle"></div>
-<figcaption><span id="label">Ironshot · GPU</span><span>Cycles · OptiX</span></figcaption>
+<figcaption><span id="label">Ironshot · GPU</span><span id="reference">Cycles · OptiX</span></figcaption>
 <input type="range" aria-label="Ironshot image coverage" min="0" max="100" step=".1" value="50">
 </figure>
-<small><span id="instruction">Drag the divider or focus it and use the arrow keys.</span> Both images are 1280 × 720 with 128 samples per pixel and <span id="depth">eight</span> bounces.</small>
+<small><span id="instruction">Drag the divider or focus it and use the arrow keys.</span> Both images are <span id="settings">1280 × 720 with 128</span> samples per pixel and <span id="depth">eight</span> bounces.</small>
 <p id="note" aria-live="polite"></p>
 <footer><span><a id="a" href="bearing-native.png">Ironshot PNG</a> &nbsp; · &nbsp; <a id="b" href="bearing-cycles.png">Cycles PNG</a></span>
 <a id="guide" href="https://github.com/bherbruck/ironshot/blob/main/docs/cycles.md">How these were rendered ↗</a></footer>
 </main>
 <script>
 const notes = {
+ volume:"Ironshot CPU is the reference for this shot. The hot plume glows through a second mist grid. Look at the wisps over the opening and the noise in the table reflections.",
  coupling:"Inspect the copper washers, socket recesses and the moving flange at frame 26 of the STEP assembly. The largest difference sits on the right edge of a washer.",
  layers:"Look through the circular grille and both translucent filters. Compare their edges and the shadows on the orange rotor. Switch the left side between CPU and GPU.",
  mesh:"Two triangular lights illuminate a steel sphere. Compare the reflected highlights and shadows at the foot of each light. Switch the left image between CPU and GPU.",
@@ -95,6 +98,10 @@ const version=document.getElementById("version");
 // [mean absolute error, RMS error, peak absolute error, first peak x, first peak y]
 // Verified against the decoded PNG pairs by web/tests/compare.mjs.
 const errors={
+ "volume": {
+  "gpu":[1.274,3.792,165,91,291],
+  "query":[1.274,3.792,165,91,291]
+ },
  "coupling": {
   "native": [0.436,1.850,85,823,241],
   "query": [0.434,1.848,86,823,241]
@@ -122,30 +129,36 @@ const errors={
   "native": [1.099,2.465,133,207,118]
  }
 };
-const names={native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
+const names={gpu:"GPU compute",native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
 const byId=id=>document.getElementById(id);
 function select(scene,requested){
  const id=Object.hasOwn(errors,scene)?scene:"bearing";
+ const volume=id==="volume";
+ const reference=volume?"Ironshot CPU":"Cycles";
+ document.querySelector("figure").classList.toggle("portrait",volume);
+ byId("reference").textContent=volume?"Ironshot · CPU":"Cycles · OptiX";
+ byId("settings").textContent=volume?"240 × 300 with 32":"1280 × 720 with 128";
+ byId("b").textContent=reference+" PNG";
  const options=errors[id];
- const key=Object.hasOwn(options,requested)?requested:"native";
+ const key=Object.hasOwn(options,requested)?requested:volume?"gpu":"native";
  version.replaceChildren(...Object.keys(names).filter(k=>Object.hasOwn(options,k)).map(k=>new Option(names[k],k)));
  version.value=key;
- byId("depth").textContent=id==="mesh"?"two":"eight";
- const guide=id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ byId("depth").textContent=volume||id==="mesh"?"two":"eight";
+ const guide=volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
  document.querySelector("nav a").href=id==="coupling"?"../#coupling":"../";
  byId("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+guide;
  byId("label").textContent="Ironshot · "+names[key];
  const [mean,rms,peak,x,y]=options[key];
- byId("metric").innerHTML="Mean RGB error vs Cycles &nbsp;<b>"+mean.toFixed(3)+"</b> / 255";
+ byId("metric").innerHTML="Mean RGB error vs "+reference+" &nbsp;<b>"+mean.toFixed(3)+"</b> / 255";
  byId("detail").innerHTML="RMS <strong>"+rms.toFixed(3)+"</strong> &nbsp; Peak <strong>"+peak+"</strong> at ("+x+", "+y+")";
  for(const button of document.querySelectorAll("#choices button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));
  for(const [target,link] of [["native","a"],["cycles","b"]]){
-  const file=id+"-"+(target==="native"?key:target)+".png";
+  const file=id+"-"+(target==="native"?key:volume?"cpu":target)+".png";
   byId(target).src=file;
   byId(link).href=file;
  }
  byId("native").alt=names[key]+" rendering of "+id;
- byId("cycles").alt="Cycles rendering of "+id;
+ byId("cycles").alt=reference+" rendering of "+id;
  byId("note").textContent=notes[id];
  version.onchange=()=>location.hash=id+"/"+version.value;
 }
@@ -153,7 +166,7 @@ byId("diff").onclick=()=>{
  const enabled=document.querySelector("figure").classList.toggle("difference");
  byId("diff").setAttribute("aria-pressed",String(enabled));
  byId("instruction").textContent=enabled?
-  "Absolute RGB differences from Cycles amplified 8×. Black means a match. Values above 31 saturate.":
+  "Absolute RGB differences amplified 8×. Black means a match. Values above 31 saturate.":
   "Drag the divider or focus it and use the arrow keys.";
 };
 for(const button of document.querySelectorAll("#choices button")) button.onclick=()=>location.hash=button.dataset.id;
