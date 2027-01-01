@@ -29,56 +29,70 @@ struct Resident {
     // Keep the Arc allocation address unique for the lifetime of its cache entry,
     // without keeping the mesh's CPU-side vertex and index arrays alive.
     _owner: Weak<Mesh>,
+    chunks: Vec<Chunk>,
+}
+
+struct Chunk {
     buffer: wgpu::Buffer,
     count: u32,
 }
 
 impl Resident {
     fn upload(device: &wgpu::Device, mesh: &Arc<Mesh>) -> Result<Self, GpuError> {
-        let count = u32::try_from(mesh.indices().len())
-            .ok()
-            .and_then(|n| n.checked_mul(3))
-            .ok_or(GpuError::Limit("mesh vertex count"))?;
-        let size = u64::from(count) * size_of::<Vertex>() as u64;
-        if size > device.limits().max_buffer_size || size > isize::MAX as u64 {
+        // Split at complete faces, retaining mesh-wide labels. Mapping the
+        // entire expanded mesh at once can exceed the browser's buffer limit.
+        const FACE_BYTES: usize = size_of::<[Vertex; 3]>();
+        let limit = device.limits().max_buffer_size.min(64 << 20) as usize / FACE_BYTES;
+        if limit == 0 {
             return Err(GpuError::Limit("mesh vertex buffer size"));
         }
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Ironshot mesh vertices"),
-            size,
-            usage: wgpu::BufferUsages::VERTEX,
-            mapped_at_creation: true,
-        });
-        // Expand directly into the mapped range. A shared indexed vertex can
-        // carry a different CAD face label or flat normal on each triangle.
-        {
-            let mut mapped = buffer
-                .get_mapped_range_mut(..)
-                .map_err(|_| GpuError::Limit("mesh vertex buffer mapping"))?;
-            for (i, &indices) in mesh.indices().iter().enumerate() {
-                let p = indices.map(|index| mesh.positions()[index as usize]);
-                let normals = match mesh.normals() {
-                    Some(ns) => indices.map(|index| ns[index as usize]),
-                    None => [(p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero(); 3],
-                };
-                let face = mesh.face(i);
-                let triangle = [0, 1, 2].map(|corner| Vertex {
-                    position: p[corner].to_array(),
-                    normal: normals[corner].to_array(),
-                    face,
-                });
-                let bytes = bytemuck::bytes_of(&triangle);
-                let offset = i * bytes.len();
-                mapped
-                    .slice(offset..offset + bytes.len())
-                    .copy_from_slice(bytes);
+        let mut chunks = Vec::with_capacity(mesh.indices().len().div_ceil(limit));
+        // Amortize calls across the Wasm/JS boundary with bounded scratch.
+        let mut scratch = Vec::with_capacity(mesh.indices().len().min(4096));
+        for (part, faces) in mesh.indices().chunks(limit).enumerate() {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Ironshot mesh vertices"),
+                size: (faces.len() * FACE_BYTES) as u64,
+                usage: wgpu::BufferUsages::VERTEX,
+                mapped_at_creation: true,
+            });
+            {
+                let mut mapped = buffer
+                    .get_mapped_range_mut(..)
+                    .map_err(|_| GpuError::Limit("mesh vertex buffer mapping"))?;
+                let mut offset = 0;
+                for batch in faces.chunks(4096) {
+                    let first = part * limit + offset / FACE_BYTES;
+                    scratch.clear();
+                    scratch.extend(batch.iter().enumerate().map(|(i, &indices)| {
+                        let p = indices.map(|index| mesh.positions()[index as usize]);
+                        let normals = match mesh.normals() {
+                            Some(ns) => indices.map(|index| ns[index as usize]),
+                            None => [(p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero(); 3],
+                        };
+                        let face = mesh.face(first + i);
+                        [0, 1, 2].map(|corner| Vertex {
+                            position: p[corner].to_array(),
+                            normal: normals[corner].to_array(),
+                            face,
+                        })
+                    }));
+                    let bytes = bytemuck::cast_slice(&scratch);
+                    mapped
+                        .slice(offset..offset + bytes.len())
+                        .copy_from_slice(bytes);
+                    offset += bytes.len();
+                }
             }
+            buffer.unmap();
+            chunks.push(Chunk {
+                buffer,
+                count: (faces.len() * 3) as u32,
+            });
         }
-        buffer.unmap();
         Ok(Self {
             _owner: Arc::downgrade(mesh),
-            buffer,
-            count,
+            chunks,
         })
     }
 }
@@ -134,8 +148,18 @@ impl MeshCache {
             let end = first + run.len() as u32;
             if draw(&run[0]) {
                 let resident = &self.buffers[&key(&run[0].mesh)];
-                pass.set_vertex_buffer(0, resident.buffer.slice(..));
-                pass.draw(0..resident.count, first..end);
+                // Keep instance order at coplanar ties and for blending.
+                let step = if resident.chunks.len() == 1 {
+                    run.len()
+                } else {
+                    1
+                };
+                for start in (first..end).step_by(step) {
+                    for chunk in &resident.chunks {
+                        pass.set_vertex_buffer(0, chunk.buffer.slice(..));
+                        pass.draw(0..chunk.count, start..start + step as u32);
+                    }
+                }
             }
             first = end;
         }

@@ -38,10 +38,10 @@ class ShaderCurve {
 // The browser editor works on a private JSON draft. Rust remains the authority
 // for node semantics and validates the replacement before it becomes current.
 class ShaderPanel {
-  static limit = 32 * 1024 * 1024;
+  static limit = 128 * 1024 * 1024;
 
   static read(bytes) {
-    if (bytes.byteLength > ShaderPanel.limit) throw Error("Choose a GLB no larger than 32 MiB.");
+    if (bytes.byteLength > ShaderPanel.limit) throw Error("The GLB exceeds 128 MiB.");
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const word = (at) => view.getUint32(at, true);
     if (
@@ -82,7 +82,7 @@ class ShaderPanel {
     const padding = (4 - (chunk.length % 4)) % 4;
     const end = 20 + chunk.length + padding;
     const length = end + tail.length;
-    if (length > ShaderPanel.limit) throw Error("The edited GLB exceeds 32 MiB.");
+    if (length > ShaderPanel.limit) throw Error("The edited GLB exceeds 128 MiB.");
     const bytes = new Uint8Array(length);
     const view = new DataView(bytes.buffer);
     [0x46546c67, 2, length, end - 20, 0x4e4f534a].forEach((value, i) =>

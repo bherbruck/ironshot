@@ -344,7 +344,7 @@ class CameraTrack {
 class ViewerProject {
   static #magic = "IRONSHOT";
   static #headerSize = 28;
-  static #limits = [2 << 20, 32 << 20, 16 << 20];
+  static #limits = [2 << 20, 128 << 20, 16 << 20];
   static #crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
     for (let bit = 0; bit < 8; bit++) n = (n >>> 1) ^ (n & 1 ? 0xedb88320 : 0);
     return n;
@@ -770,7 +770,7 @@ class ViewerProject {
       typeof look.finish === "string" &&
       integer(look.part, 0xffffffff) &&
       Array.isArray(look.parts) &&
-      look.parts.length <= 8192, "materials");
+      look.parts.length <= 65536, "materials");
     for (const pair of look.parts)
       require(Array.isArray(pair) &&
         pair.length === 2 &&

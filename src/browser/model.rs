@@ -3,12 +3,9 @@
 use crate::{Instance, Material, Scene, Studio, import};
 use glam::Vec3;
 
-const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PARTS: usize = 8192;
-const MAX_TRIANGLES: usize = 500_000;
-const MAX_VERTICES: usize = MAX_TRIANGLES * 3;
-const COMPLEX: &str =
-    "Simplify the model to at most 500,000 triangles, 1,500,000 vertices and 8,192 parts.";
+const MAX_BYTES: usize = 128 << 20;
+const MAX_OBJ_CORNERS: usize = 8_000_000;
+const DOCUMENT_LIMIT: &str = "This document exceeds the browser's scene metadata budget. The native renderer can open larger assemblies directly.";
 
 #[derive(Debug)]
 struct Clip {
@@ -97,7 +94,10 @@ pub(super) fn open(
         return Err("The model file is empty.".into());
     }
     if bytes.len() > MAX_BYTES {
-        return Err("Choose a model no larger than 32 MiB.".into());
+        return Err(format!(
+            "This file is {} MiB. The viewer accepts 128 MiB per model. Open the same file with the native renderer for larger models.",
+            bytes.len().div_ceil(1 << 20)
+        ));
     }
     let extension = name
         .rsplit_once('.')
@@ -161,12 +161,8 @@ pub(super) fn open(
                 check_obj(text)?;
                 import::obj(text)
             } else {
-                if let Some(count) = bytes.get(80..84) {
-                    let faces = u32::from_le_bytes(count.try_into().unwrap()) as usize;
-                    if faces > MAX_TRIANGLES && faces.checked_mul(50) == Some(bytes.len() - 84) {
-                        return Err(COMPLEX.into());
-                    }
-                }
+                // STL stores at least 50 bytes per face. The source size
+                // already bounds the allocation without a triangle ceiling.
                 import::stl(bytes)
             }
             .map_err(|e| e.to_string())?;
@@ -210,7 +206,7 @@ pub(super) fn open(
 
 // OBJ expands every face corner into a vertex, even for repeated indices.
 fn check_obj(text: &str) -> Result<(), String> {
-    let (mut points, mut corners, mut triangles) = (0, 0, 0);
+    let (mut points, mut corners) = (0, 0);
     for line in text.lines() {
         let mut words = line
             .split('#')
@@ -219,28 +215,24 @@ fn check_obj(text: &str) -> Result<(), String> {
             .split_ascii_whitespace();
         match words.next() {
             Some("v" | "vn") => points += 1,
-            Some("f") => {
-                let count = words.count();
-                corners += count;
-                triangles += count.saturating_sub(2);
-            }
+            Some("f") => corners += words.count(),
             _ => continue,
         }
-        if points > MAX_VERTICES * 2 || corners > MAX_VERTICES || triangles > MAX_TRIANGLES {
-            return Err(COMPLEX.into());
+        if points > MAX_OBJ_CORNERS || corners > MAX_OBJ_CORNERS {
+            return Err("OBJ exceeds the browser's decoded corner budget. Open the original OBJ with the native renderer.".into());
         }
     }
     Ok(())
 }
 
-// Check expanded geometry before asking the shared importer to allocate it.
-// Count every declared node, including nodes outside the default scene.
+// Only check document-wide limits here. The importer charges decoded
+// geometry once per mesh and bounds draw work for the selected scene.
 fn check_gltf(
     bytes: &[u8],
     scene: Option<usize>,
     variant: Option<usize>,
 ) -> Result<(Vec<Clip>, Vec<String>), String> {
-    use gltf::json::{Root, validation::Checked};
+    use gltf::json::Root;
     let doc = if bytes.starts_with(b"glTF") {
         let word = bytes.get(8..12).ok_or("Incomplete GLB header.")?;
         if u32::from_le_bytes(word.try_into().unwrap()) as usize != bytes.len() {
@@ -252,17 +244,14 @@ fn check_gltf(
         Root::from_slice(bytes)
     }
     .map_err(|e| e.to_string())?;
-    if doc.nodes.len() > MAX_PARTS * 4
-        || doc.scenes.len() > MAX_PARTS
-        || doc.animations.len() > MAX_PARTS
-    {
-        return Err(COMPLEX.into());
+    if doc.nodes.len() > 65_536 || doc.scenes.len() > 8192 || doc.animations.len() > 8192 {
+        return Err(DOCUMENT_LIMIT.into());
     }
     let mut remaining = MAX_BYTES as u64;
     for buffer in &doc.buffers {
         remaining = remaining
             .checked_sub(buffer.byte_length.0)
-            .ok_or("glTF buffers exceed 32 MiB.")?;
+            .ok_or("glTF buffers exceed the 128 MiB browser budget. Open the original in the native renderer.")?;
         if let Some(uri) = &buffer.uri
             && !uri
                 .get(..5)
@@ -271,39 +260,6 @@ fn check_gltf(
             return Err(
                 "External glTF buffers are unavailable. Export as GLB or embed all buffers.".into(),
             );
-        }
-    }
-    let mut parts = MAX_PARTS;
-    let mut vertices = MAX_VERTICES as u64;
-    let mut indices = MAX_TRIANGLES as u64 * 3;
-    for mesh_id in doc.nodes.iter().filter_map(|n| n.mesh) {
-        let mesh = doc
-            .meshes
-            .get(mesh_id.value())
-            .ok_or("Invalid glTF mesh.")?;
-        for primitive in &mesh.primitives {
-            parts = parts.checked_sub(1).ok_or(COMPLEX)?;
-            let pos = primitive
-                .attributes
-                .get(&Checked::Valid(gltf::Semantic::Positions))
-                .ok_or("Missing glTF positions.")?;
-            let index = primitive.indices.as_ref().unwrap_or(pos);
-            let count = |i: usize| {
-                doc.accessors
-                    .get(i)
-                    .map(|a| a.count.0)
-                    .ok_or("Invalid glTF accessor.")
-            };
-            let points = count(pos.value())?;
-            if let Some(normals) = primitive
-                .attributes
-                .get(&Checked::Valid(gltf::Semantic::Normals))
-                && count(normals.value())? != points
-            {
-                return Err("Expected one glTF normal per vertex.".into());
-            }
-            vertices = vertices.checked_sub(points).ok_or(COMPLEX)?;
-            indices = indices.checked_sub(count(index.value())?).ok_or(COMPLEX)?;
         }
     }
     // Repeated references to one accessor may expand into many decoded tracks.
@@ -615,14 +571,24 @@ mod tests {
     }
 
     #[test]
-    fn budget_counts_each_placement_of_a_shared_mesh() {
-        let repeated = JSON
-            .replace("\"count\":3", "\"count\":900000")
-            .replace("[{\"mesh\":0}]", "[{\"mesh\":0},{\"mesh\":0}]");
-        assert_eq!(
-            check_gltf(repeated.as_bytes(), None, None).unwrap_err(),
-            COMPLEX
-        );
+    fn unused_nodes_do_not_charge_the_selected_scene() {
+        let bin: Vec<u8> = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let nodes = vec![r#"{"mesh":0}"#; 9000].join(",");
+        let asset = JSON
+            .replacen(
+                "\"byteLength\":36",
+                &format!(
+                    "\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64,{}\"",
+                    STANDARD.encode(bin)
+                ),
+                1,
+            )
+            .replace(r#"{"mesh":0}"#, &nodes);
+        let scene = load("assembly.gltf", asset.as_bytes()).unwrap();
+        assert_eq!(scene.instances.len(), 1);
     }
 
     #[test]
@@ -632,7 +598,7 @@ mod tests {
         assert!(load("bad.glb", b"glTF").is_err());
         assert!(load("bad.step", b"text").is_err());
         let too_large = JSON.replace("\"count\":3", "\"count\":1500001");
-        assert_eq!(load("big.gltf", too_large.as_bytes()).unwrap_err(), COMPLEX);
+        assert!(load("bad-count.gltf", too_large.as_bytes()).is_err());
         let external = JSON.replacen(
             "\"byteLength\":36",
             "\"byteLength\":36,\"uri\":\"missing.bin\"",

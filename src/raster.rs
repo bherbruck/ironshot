@@ -42,6 +42,7 @@ struct Pass<'a> {
     triangles: &'a [Triangle],
     backdrop: Option<Vec3>,
     background: [u8; 4],
+    resume: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -105,12 +106,38 @@ impl Rasterizer {
             band.masks.clear();
             band.blends.clear();
         }
+        // Opaque depth is associative in submission order. Resolve large
+        // draws in bounded batches, retaining the winning pixels and picks.
+        // Alpha layers require all their fragments for the final sort.
+        let opaque = scene
+            .instances
+            .iter()
+            .all(|i| !i.visible || matches!(i.material.alpha_mode, AlphaMode::Opaque));
+        let mut resume = false;
+        let mut flush = |raster: &mut Self| {
+            raster.resolve(scene, frame, backdrop, resume);
+            resume = true;
+            raster.triangles.clear();
+            for band in &mut raster.bands {
+                band.indices.clear();
+            }
+        };
         for (index, instance) in scene.instances.iter().enumerate() {
             if instance.visible {
-                self.submit(index, instance, vp, camera, size);
+                self.submit(index, instance, vp, camera, size, |raster| {
+                    if opaque && raster.triangles.len() >= 131_072 {
+                        flush(raster);
+                    }
+                });
             }
         }
+        if !resume || !self.triangles.is_empty() {
+            self.resolve(scene, frame, backdrop, resume);
+        }
+    }
 
+    fn resolve(&mut self, scene: &Scene, frame: &mut Frame, backdrop: Option<Vec3>, resume: bool) {
+        let width = frame.width;
         // Establish opaque visibility before allocating blended fragments.
         let stride = width * ROWS;
         let background = backdrop.map_or([0; 4], |rgb| scene.lighting.rgba(rgb));
@@ -119,6 +146,7 @@ impl Rasterizer {
             triangles: &self.triangles,
             backdrop,
             background,
+            resume,
         };
         // The optional linear buffer is empty for normal viewport renders.
         // Supply an empty slice per band in that case, without allocating.
@@ -161,7 +189,15 @@ impl Rasterizer {
             );
     }
 
-    fn submit(&mut self, index: usize, instance: &Instance, vp: Mat4, camera: &Camera, size: Vec2) {
+    fn submit(
+        &mut self,
+        index: usize,
+        instance: &Instance,
+        vp: Mat4,
+        camera: &Camera,
+        size: Vec2,
+        mut checkpoint: impl FnMut(&mut Self),
+    ) {
         let mut mode = instance.material.alpha_mode;
         if !matches!(mode, AlphaMode::Opaque) {
             let maximum = instance.material.coverage(1.);
@@ -185,24 +221,34 @@ impl Rasterizer {
         let normals = mesh.normals();
         let normal_matrix = normals.map(|_| Mat3::from_mat4(transform).inverse().transpose());
         self.vertices.clear();
-        self.vertices
-            .extend(mesh.positions().iter().enumerate().map(|(i, &p)| {
-                let world = transform.transform_point3(p);
-                let normal = match (normals, normal_matrix) {
-                    // Normalize after interpolation. Per-vertex normalization
-                    // would bias the blend under a nonuniform instance scale.
-                    (Some(ns), Some(matrix)) => matrix * ns[i],
-                    _ => Vec3::ZERO,
-                };
-                Vertex {
-                    world,
-                    normal,
-                    barycentric: Vec3::ZERO,
-                    clip: vp * world.extend(1.),
-                }
-            }));
+        let project = |i: usize| {
+            let p = mesh.positions()[i];
+            let world = transform.transform_point3(p);
+            let normal = match (normals, normal_matrix) {
+                // Normalize after interpolation. Per-vertex normalization
+                // would bias the blend under a nonuniform instance scale.
+                (Some(ns), Some(matrix)) => matrix * ns[i],
+                _ => Vec3::ZERO,
+            };
+            Vertex {
+                world,
+                normal,
+                barycentric: Vec3::ZERO,
+                clip: vp * world.extend(1.),
+            }
+        };
+        // Large STL soups have no vertex reuse. Transform on demand to
+        // avoid a second mesh-sized temporary allocation.
+        if mesh.positions().len() <= 524_288 {
+            self.vertices
+                .extend((0..mesh.positions().len()).map(project));
+        }
         for (source, indices) in mesh.indices().iter().enumerate() {
-            let mut face = indices.map(|i| self.vertices[i as usize]);
+            let mut face = if self.vertices.is_empty() {
+                indices.map(|i| project(i as usize))
+            } else {
+                indices.map(|i| self.vertices[i as usize])
+            };
             for (vertex, weight) in face.iter_mut().zip([Vec3::X, Vec3::Y, Vec3::Z]) {
                 vertex.barycentric = weight;
             }
@@ -224,6 +270,7 @@ impl Rasterizer {
                     self.triangles.push(triangle);
                 }
             });
+            checkpoint(self);
         }
     }
 }
@@ -236,8 +283,15 @@ impl Band {
         mut frame: FramePlanes<'_>,
         layers: &mut Layers,
     ) {
-        frame.depth.fill(f32::INFINITY);
         self.hits.resize(frame.depth.len(), Hit::default());
+        if pass.resume {
+            self.hits.fill(Hit {
+                triangle: usize::MAX,
+                ..Hit::default()
+            });
+        } else {
+            frame.depth.fill(f32::INFINITY);
+        }
         for &index in &self.indices {
             pass.triangles[index].cover::<false>(
                 index,
@@ -296,6 +350,9 @@ impl Pass<'_> {
         let linear = linear.unwrap_or_default();
         let (colors, _) = rgba.as_chunks_mut::<4>();
         for (pixel, color) in colors.iter_mut().enumerate() {
+            if self.resume && hits[pixel].triangle == usize::MAX {
+                continue;
+            }
             let (hit, rgb, alpha) =
                 if let Some(stack) = layers.as_deref_mut().filter(|s| s.has(pixel)) {
                     let base = depth[pixel].is_finite().then_some(hits[pixel]);

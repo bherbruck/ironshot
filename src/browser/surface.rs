@@ -45,8 +45,15 @@ impl SurfaceRenderer {
             })
             .await
             .map_err(|e| format!("WebGPU adapter unavailable: {e}"))?;
+        // Default WebGPU limits can reject a path-tracing buffer that the
+        // adapter can actually hold. Request capacity without allocating it.
+        let limits = adapter.limits();
+        let mut descriptor = wgpu::DeviceDescriptor::default();
+        descriptor.required_limits.max_buffer_size = limits.max_buffer_size.min(512 << 20);
+        descriptor.required_limits.max_storage_buffer_binding_size =
+            limits.max_storage_buffer_binding_size.min(512 << 20);
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
+            .request_device(&descriptor)
             .await
             .map_err(|e| format!("Cannot request a WebGPU device: {e}"))?;
         let lost = Arc::new(OnceLock::new());

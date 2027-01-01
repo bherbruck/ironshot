@@ -130,7 +130,7 @@ test("manual selection resolves unique basenames and preserves child path depth"
 
 test("all child pools share the model, WAV and plate limits", async () => {
   for (const [ext, limit, message] of [
-    ["obj", 32, /models exceed/],
+    ["obj", 128, /models exceed/],
     ["wav", 32, /WAV files exceed/],
     ["png", 64, /plates exceed/],
   ]) {

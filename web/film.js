@@ -297,13 +297,13 @@ class FilmFiles {
 
   #reserve(key, size) {
     const used = this.#shared[key] + size;
-    if (used > (key === "plateBytes" ? 128 : 64) << 20)
+    if (used > (key === "models" ? 256 : key === "plateBytes" ? 128 : 64) << 20)
       throw Error(
         key === "plateBytes"
           ? "Film plates exceed 128 MiB in total."
           : key === "audio"
             ? "WAV files exceed 64 MiB in total."
-            : "Film models exceed 64 MiB in total.",
+            : "Film models exceed 256 MiB in total.",
       );
     this.#shared[key] = used;
   }
@@ -318,7 +318,7 @@ class FilmFiles {
       throw Error("Only GLB, embedded glTF, OBJ and STL models can be opened in a browser film.");
     if (!this.project) await this.#initialize();
     const { file } = this.#resolve(input, plate ? "plate" : audio ? "audio file" : "model");
-    const limit = plate ? 64 : 32;
+    const limit = plate ? 64 : audio || resource ? 32 : 128;
     if (file.size > limit << 20) throw Error(file.name + " exceeds " + limit + " MiB.");
     const shared = this.#shared;
     if (!shared.cache.has(file)) {
@@ -852,9 +852,9 @@ class FilmProject {
         (sum, [name, bytes]) => sum + (PlateAsset.accepts(name) ? 0 : bytes.length),
         0,
       ) >
-      64 << 20
+      256 << 20
     )
-      throw Error("Film models exceed 64 MiB in total.");
+      throw Error("Film models exceed 256 MiB in total.");
     if (soundtrack?.clips.length) {
       // Native JSON can refer to the original movie beside the edit. ZIP
       // always stores the exact decoded waveform used by the browser.

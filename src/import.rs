@@ -14,7 +14,7 @@
 //! point and spot lights follow their node transforms when seeking a clip.
 //! Morph deltas can be dense or sparse. Other accessors must be dense.
 //! A primitive supports up to 1024 morph targets and eight joint sets.
-//! The cumulative geometry and animation allocation budget is 128 MiB
+//! The cumulative geometry and animation allocation budget is 384 MiB
 //! for WebAssembly and 512 MiB for native builds, separate from images.
 //! Mixed UV sets are reduced to one render channel. Affine relations use
 //! sampler transforms. Other layouts are resampled into padded face atlases.
@@ -174,7 +174,7 @@ fn parse(bytes: &[u8], variant: Option<usize>) -> Result<Parsed, ImportError> {
     let mut raw = document.into_json();
     if raw.nodes.len().max(raw.materials.len())
         > if cfg!(target_arch = "wasm32") {
-            32_768
+            65_536
         } else {
             262_144
         }

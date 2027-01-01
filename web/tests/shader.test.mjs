@@ -123,8 +123,8 @@ test("reject broken, truncated and oversized GLB data and hide unsupported model
     assert.equal($("shaderEdit").hidden, true);
   }
   assert.throws(() => Shader.read(bytes.subarray(0, 19)));
-  assert.throws(() => Shader.read({ byteLength: 32 * 1024 * 1024 + 1 }), /32 MiB/);
-  assert.throws(() => Shader.write({ json: {}, tail: { length: 32 * 1024 * 1024 } }), /32 MiB/);
+  assert.throws(() => Shader.read({ byteLength: 128 * 1024 * 1024 + 1 }), /128 MiB/);
+  assert.throws(() => Shader.write({ json: {}, tail: { length: 128 * 1024 * 1024 } }), /128 MiB/);
   const doc = Shader.read(bytes);
   doc.json.materials = [{ name: "Plain" }];
   panel.bind({ ...sample, bytes: Shader.write(doc) });

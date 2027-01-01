@@ -3,7 +3,7 @@
 use super::ImportError::{self, Invalid};
 
 const WEB: bool = cfg!(target_arch = "wasm32");
-pub(super) const SOURCE_LIMIT: usize = if WEB { 32 << 20 } else { 512 << 20 };
+pub(super) const SOURCE_LIMIT: usize = if WEB { 128 << 20 } else { 512 << 20 };
 const EXCEEDED: ImportError = Invalid("glTF exceeds geometry or decoded animation budget");
 
 pub(super) struct Budget {
@@ -16,10 +16,12 @@ pub(super) struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            remaining: if WEB { 128 << 20 } else { 512 << 20 },
-            parts: if WEB { 8192 } else { 262_144 },
-            vertices: if WEB { 1_500_000 } else { 32_000_000 },
-            indices: if WEB { 1_500_000 } else { 48_000_000 },
+            remaining: if WEB { 384 << 20 } else { 512 << 20 },
+            parts: if WEB { 65_536 } else { 262_144 },
+            // Draw work counts placements, including instances. Decoded bytes
+            // are charged separately on cache misses in scene::assemble.
+            vertices: 32_000_000,
+            indices: 48_000_000,
         }
     }
 }

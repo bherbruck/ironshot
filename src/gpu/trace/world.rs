@@ -279,8 +279,19 @@ impl World {
         atlas.grids(volumes)?;
         atlas.ggx_energy()?;
         let mut emission = emitters::Builder::new(scene);
-        let max_triangles =
-            device.limits().max_storage_buffer_binding_size as usize / size_of::<Triangle>();
+        // Trace geometry is in world space. Check the entire expanded draw
+        // before allocating it, so a large instance array can keep previewing.
+        let max_triangles = limit / size_of::<Triangle>();
+        let count = scene
+            .instances
+            .iter()
+            .filter(|inst| inst.visible)
+            .try_fold(0usize, |n, inst| n.checked_add(inst.mesh.indices().len()))
+            .filter(|&count| count <= max_triangles)
+            .ok_or(GpuError::Limit("world-space triangle buffer"))?;
+        triangles
+            .try_reserve_exact(count)
+            .map_err(|_| GpuError::Limit("world-space triangle allocation"))?;
         for (index, inst) in scene
             .instances
             .iter()
@@ -288,9 +299,6 @@ impl World {
             .filter(|(_, i)| i.visible)
         {
             let mesh = &inst.mesh;
-            if mesh.indices().len() > max_triangles - triangles.len() {
-                return Err(GpuError::Limit("world-space triangle buffer"));
-            }
             let model = inst.transform;
             let mirrored = model.determinant() < 0.;
             let normal = Mat3::from_mat4(model).inverse().transpose();

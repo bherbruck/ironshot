@@ -810,8 +810,8 @@
     if (/\.ironshot$/i.test(file.name)) return openProject(file);
     const id = ++importId;
     $("file").value = "";
-    if (file.size > 32 * 1024 * 1024) {
-      notify("Choose a model no larger than 32 MiB.");
+    if (file.size > 128 * 1024 * 1024) {
+      notify(`This file is ${Math.ceil(file.size / 1048576)} MiB. The browser accepts 128 MiB per model. Open the original in the native renderer.`);
       return;
     }
     try {
