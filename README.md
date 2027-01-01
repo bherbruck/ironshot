@@ -6,6 +6,8 @@ Ironshot is a standalone rendering and animation engine built in Rust. It runs i
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/cad-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/cad-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/cad-preview/ironshot.html) · [Render video](https://github.com/bherbruck/ironshot/releases/download/cad-preview/coupling.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/cad-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/cad-preview)
+
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
 Press Space to play the six-second loop. The [Rust example](examples/coupling.rs) converts a STEP assembly, shares five mesh definitions across 15 parts, assigns finishes by product name and turns the screws about their CAD axes. The GLB includes the camera. It works offline without a CAD installation.
@@ -15,6 +17,8 @@ ironshot examples/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --at 26 -o 
 ```
 
 For frame 26 the Vulkan ray-query render differed from Blender Cycles by 0.434 levels out of 255 on average, or 1.107 in a tighter crop. [Measurements, settings and limitations](docs/compare/coupling.md) cover this shot. See the [parity checklist](docs/parity.md) for remaining work.
+
+[Compare CPU fibres](https://github.com/bherbruck/ironshot/releases/download/cad-preview/fiber-cpu.png) with [GPU fibres](https://github.com/bherbruck/ironshot/releases/download/cad-preview/fiber-gpu.png) at 384 samples per pixel. The two images differ by 4.10 RGB levels on average. See the [overlapping volumes](https://github.com/bherbruck/ironshot/releases/download/cad-preview/plume.png) and [pressure-driven vane](https://github.com/bherbruck/ironshot/releases/download/cad-preview/gas-vane.gif) for smoke examples.
 
 Recent additions include [GPU fibre scattering](docs/gpu-fiber.md), [overlapping CPU volume grids](docs/volumes.md), [automatic UV unwrapping](docs/unwrap.md), [gas pressure on rigid bodies](docs/smoke.md), [rolling-shutter correction](docs/reconstruction.md) and [still and video layers in the browser](docs/browser.md).
 
@@ -64,11 +68,11 @@ Explore [additive lighting passes](docs/lighting-passes.md), [scene-linear compo
 
 [Download a sample project](https://github.com/bherbruck/ironshot/releases/download/passes-preview/ironshot-bearing.ironshot) and drop it into the viewer. **Studio → Save project** keeps the model, camera keys and settings together in one file.
 
-Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, select an animation clip, orbit, scrub the timeline, select individual parts, change finishes and export PNGs, animated GIFs or seekable WebM movies. Pause to path trace with WebGPU. Change the material, load an HDR environment or adjust the exposure in Studio. Both WebGPU and the CPU raster fallback run offline. [Browser controls, build and embedding](docs/browser.md)
+Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing, planetary gears or F6 coupling, drop in a model, select an animation clip, orbit, scrub the timeline, select individual parts, change finishes and export PNGs, animated GIFs or seekable WebM movies. Pause to path trace with WebGPU. Change the material, load an HDR environment or adjust the exposure in Studio. Both WebGPU and the CPU raster fallback run offline. [Browser controls, build and embedding](docs/browser.md)
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/cad-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 
@@ -109,6 +113,8 @@ On PowerShell with Docker Desktop, use `-v "${PWD}:/data"` and omit `--user`. CP
 [GitHub Actions](.github/workflows/container.yml) publishes `latest` from main, `sha-<full-commit>` for each build and version tags like `v0.1.0` on matching Git tags. To build and test locally, run `docker build -t ironshot:local .` and `bash container/smoke.sh ironshot:local` on Linux. The image serves the checked-in viewer. When changing browser code, [rebuild the viewer](docs/browser.md) and update `dist/ironshot.html` before pushing.
 
 ## Run the desktop CLI
+
+The [binary release](https://github.com/bherbruck/ironshot/releases/tag/cad-preview) includes an animated GLB and its STEP source. Extract the archive and run `./ironshot coupling.glb --clip 0 --gltf-camera 0 --frames 144 --at 26 -o coupling.png` in its directory. Linux x64 requires glibc 2.39 or newer. [Importing a STEP model](docs/step.md) needs a separate Python environment with cadquery-ocp. No CAD setup is needed to render the GLB.
 
 The checkout pins Rust 1.100.0. Cargo builds the library and CLI without a Blood toolchain, GPU SDK or external encoder.
 
@@ -197,7 +203,7 @@ The starting point is Anomaly's MIT-licensed [Bloodshot, revision b3410cf](https
 | rigging and simulation | [Skeletons, joint tracks and weighted skinning](src/animation/rig.rs), [particles, springs, cloth and contact planes](src/simulation.rs), [rigid bodies](src/rigid.rs), [liquid pours](src/fluid.rs), [convex fracture](src/fracture.rs), [strand dynamics](src/hair.rs) and [smoke and fire](src/smoke.rs) |
 | film tools | [JSON edits](docs/film.md), [vector compositing and multilingual titles](src/compositor.rs), [plates](docs/plates.md), [timed sound strips](docs/film.md#place-audio-on-the-timeline), [stereo mastering](src/master.rs) |
 | editing and output | [Layer compositing and mattes](src/film.rs), [timeline and stereo PCM mixing](src/edit.rs), [PNG, EXR, GIF and video](src/output.rs) |
-| CAD additions | [Raster preview](src/raster.rs), [coordinate conversion](src/cad.rs), [picking and outlines](src/frame.rs), [product lighting](src/product.rs) |
+| CAD additions | [Native STEP import](docs/step.md), [raster preview](src/raster.rs), [coordinate conversion](src/cad.rs), [picking and outlines](src/frame.rs), [product lighting](src/product.rs) |
 
 See [feature boundaries](docs/studio.md#scope) for the differences from a full film pipeline. Picking uses a center sample. At even supersampling factors the nearest lower-right subpixel supplies the face and depth. Exact repeatability is tested within a build. Floating-point results can vary across targets.
 
@@ -208,7 +214,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --release --locked
 cargo test --release --locked --no-default-features
-# Include hardware and Blender tests with a native GPU and Blender on PATH
+# For GPU, Blender, STEP and media tests see prerequisites in docs/parity.md
 cargo test --release --locked --all-features -- --include-ignored --test-threads=1
 cargo run --release --locked --features gpu -- --gpu --bench --frames 96 --width 1920 --height 1080
 cargo run --release --locked -- --bench --frames 96 --width 1920 --height 1080
