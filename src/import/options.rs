@@ -188,7 +188,7 @@ impl GltfOptions {
             &document,
             selected,
             scene::Resources {
-                surfaces: &surfaces,
+                surfaces,
                 buffers: &buffers,
                 root,
             },

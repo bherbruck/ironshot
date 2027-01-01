@@ -28,6 +28,18 @@
     timer,
     current,
     raf = 0;
+  const materials = new ShaderPanel($, (model) => {
+    if (current !== "local" || busy || sourceTimeline)
+      throw Error("Return to the source model before editing a material.");
+    const project = snapshot();
+    project.model = model.bytes;
+    project.sample = model.sample;
+    // Stage the new player before retiring the old one so invalid graphs
+    // cannot replace the current model, camera or lighting.
+    const ready = prepareProject(project);
+    activateProject(project, ready, true);
+    queueDraw();
+  });
   let localModel = null;
   let localHdr = null;
   let sourceFilm = null;
@@ -593,6 +605,7 @@
     sourceFilm = film;
     document.body.toggleAttribute("data-film", Boolean(film));
     current = name;
+    materials.bind(name === "local" ? localModel : null);
     scene.value = name;
     localHdr = null;
     showProjectAssets();
@@ -734,15 +747,18 @@
     for (const [key, label] of [
       ["coupling", "F6 coupling"],
       ["coated", "F6 thin film"],
+      ["patina", "Patina dial"],
     ]) {
       scene.querySelector(`[value="${key}"]`)?.remove();
       scene.add(new Option(label, model?.sample === key ? "local" : key));
     }
     if (model && !model.sample) scene.add(new Option(model.name, "local"));
   }
-  function openCoupling(sample) {
-    const header = atob(sample === "coated" ? "__COATED__" : "__COUPLING__");
-    const bytes = Uint8Array.from(header + atob("__ASSEMBLY__"), (c) => c.charCodeAt(0));
+  function openExample(sample) {
+    const binary = sample === "patina"
+      ? atob("__PATINA__")
+      : atob(sample === "coated" ? "__COATED__" : "__COUPLING__") + atob("__ASSEMBLY__");
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
     loadModel({ name: sample + ".glb", bytes, sample });
     engine.select_camera(0);
     $("gltfCamera").value = "0";
@@ -1049,7 +1065,7 @@
     toggle(false);
     engine.free();
     engine = ready.player;
-    setLocalModel(state.model ? { name: state.model, bytes: model } : null);
+    setLocalModel(state.model ? { name: state.model, bytes: model, sample: project.sample } : null);
     cameras.clear();
     const activeId = state.scene === "local" ? "local-" + (state.clip ?? "static") : state.scene;
     cameras.set(activeId, ready.activeTrack);
@@ -1703,7 +1719,7 @@
     scene.onchange = () => {
       importId++;
       try {
-        if (["coupling", "coated"].includes(scene.value)) return openCoupling(scene.value);
+        if (["coupling", "coated", "patina"].includes(scene.value)) return openExample(scene.value);
         if (scene.value === "local") {
           engine.open(localModel.name, localModel.bytes, localModel.sceneIndex);
           if (localModel.sample) engine.select_camera(0);
@@ -1799,7 +1815,7 @@
       }
     } else disableGpu();
     backend.disabled = false;
-    if (["#coupling", "#coated"].includes(location.hash)) openCoupling(location.hash.slice(1));
+    if (["#coupling", "#coated", "#patina"].includes(location.hash)) openExample(location.hash.slice(1));
     draw();
     if (["#titles", "#motion", "#shutter", "#retime"].includes(location.hash)) await openStudy(location.hash.slice(1));
     loading.hidden = true;

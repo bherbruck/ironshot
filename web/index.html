@@ -173,6 +173,7 @@
             <option value="inherit" disabled>Use assembly</option>
           </select>
         </label>
+        <button type="button" id="shaderEdit" hidden aria-haspopup="dialog" aria-controls="shaderDialog">Material nodes</button>
         <button type="button" id="clearParts" hidden>Clear part finishes</button>
         <label>Lighting
           <select id="light"><option value="original">As modeled</option><option value="softbox">Softbox</option><option value="warm">Warm studio</option><option value="strips">Strip lights</option><option id="environment" value="hdri" disabled>HDR panorama</option>
@@ -400,6 +401,7 @@
     </div>
   </form>
 </dialog>
+<dialog id="shaderDialog"></dialog>
 <script>/* script */</script>
 </body>
 </html>

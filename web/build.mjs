@@ -68,6 +68,7 @@ const js = [
     "bloodshot.js",
     "film.js",
     "passes.js",
+    "shader.js",
     "app.js",
   ].map(source),
 ].join("\n");
@@ -102,7 +103,7 @@ const plain = splitAssembly("coupling");
 const coated = splitAssembly("coated");
 if (!plain.data.equals(coated.data)) throw Error("Re-export both coupling variants together");
 const html = template
-  .replace("/* style */", () => source("style.css"))
+  .replace("/* style */", () => source("style.css") + "\n" + source("shader.css"))
   .replace("/* script */", () => js.replace(/<\/script/gi, "<\\/script"))
   .replace("__WASM__", () => wasm)
   .replace("__TITLE_EDIT__", () => Buffer.from(JSON.stringify(titles)).toString("base64"))
@@ -121,6 +122,7 @@ const html = template
     readFileSync(join(root, "web/fonts/DejaVuSansMono.ttf")).toString("base64"),
   )
   .replace("__COUPLING__", () => plain.header.toString("base64"))
+  .replace("__PATINA__", () => readFileSync(join(root, "examples/patina.glb")).toString("base64"))
   .replace("__COATED__", () => coated.header.toString("base64"))
   .replace("__ASSEMBLY__", () => plain.data.toString("base64"))
   .replace("__LICENSE__", () => notices(root));

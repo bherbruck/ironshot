@@ -46,6 +46,10 @@ With the same video and fonts, mean RGB error against Bloodshot 0.1.2 ranged fro
 
 Across those same eight frames, Chrome exports from the original MP4 edit differed from Bloodshot by 0.54 to 1.11 RGB levels on average out of 255, and from the Windows CLI by 0.37 to 0.62. These checks measure compositing with a shared movie. To repeat them, follow the [browser test setup](docs/browser-graphics.md#check-a-viewer-build) and run `node web/tests/graphics.mjs dist/ironshot.html --compare` with H.264 support.
 
+**[Edit a Blender material in your browser](https://bherbruck.github.io/ironshot/#patina)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#patina/query) · [Export a material](docs/blender-shaders.md)
+
+Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Rust evaluates the connected inputs on import and shares the texture maps across frames. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
+
 **[Edit a speed ramp](https://bherbruck.github.io/ironshot/#retime)** · [Watch the assembly](https://bherbruck.github.io/ironshot/compare/#retime/play) · [Compare with Bloodshot](https://bherbruck.github.io/ironshot/compare/#retime/frame48) · [Editing guide](docs/browser-retiming.md)
 
 Drag a point on the speed graph to retime the coupling and its on-screen chart together. The browser and CLI share the Rust timing code. Imported movie sound can follow the same curve with varispeed playback. The online study is silent. To hear the parts click into place, [play the version with sound](https://github.com/bherbruck/ironshot/releases/download/retime-preview/mechanism.webm) or [open its editable project](https://github.com/bherbruck/ironshot/releases/download/retime-preview/mechanism.ironshot) in the viewer. Leave **Retime matching sound** enabled in the ramp editor to keep impacts in sync.

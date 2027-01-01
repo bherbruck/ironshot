@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod shader;
 mod topology;
 
 #[derive(Debug, Clone, Subcommand)]
@@ -23,6 +24,8 @@ pub(super) enum Command {
     Catalog(crate::catalog::Search),
     /// Inspect shell orientation, boundaries, duplicate faces and intersections.
     Topology(topology::Options),
+    /// Evaluate an exported Blender material at a UV or save a full channel.
+    Shader(shader::Options),
     /// Package EXR light groups as an offline browser mixer with PNG and film JSON export.
     Relight {
         file: PathBuf,
@@ -126,6 +129,7 @@ impl Command {
             Self::Catalog(search) => return search.run(),
             Self::Project(command) => return command.run(),
             Self::Topology(options) => return options.run(),
+            Self::Shader(options) => return options.run(),
             Self::Relight {
                 file,
                 output,

@@ -58,6 +58,7 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <button data-id="bearing" aria-pressed="true">Bearing</button>
 <button data-id="coupling" aria-pressed="false">F6 coupling</button>
 <button data-id="sweep" aria-pressed="false">F6 in motion</button>
+<button data-id="patina" aria-pressed="false">Patina</button>
 <button data-id="dial" aria-pressed="false">Machined dial</button>
 <button data-id="glass" aria-pressed="false">Glass</button>
 <button data-id="mesh" aria-pressed="false">Mesh lights</button>
@@ -100,6 +101,7 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <script>
 const notes = {
  sweep:"At each of four shutter times both engines render the moving assembly with 32 samples per pixel. Switch between compute, hardware ray queries and guided queries. Check the copper washer edges and screw heads.",
+ patina:"The enamel uses a Blender graph evaluated in Rust. Both renderers use the resulting textures. Inspect the thin gold vein, the beveled rim and the grip. The guide also compares the shader directly with Cycles before texture encoding.",
  retime:"Watch the coupling accelerate from half speed to double speed and back. Scrub across the lettering to see the largest differences. Both stills use the same fonts and H.264 source.",
  shutter:"The two cards cross at frame 37. Both engines average 16 samples over 125° before grading. The MP4 uses the Windows CLI and the WebM uses the browser exporter.",
  coated:"Compare the two hub coatings against Ironshot CPU. Both GPU modes trace the same 320 and 435 nm materials at frame 26. Watch the highlights around the upper flange.",
@@ -120,6 +122,7 @@ const version=document.getElementById("version");
 // [mean absolute error, RMS error, peak absolute error, first peak x, first peak y]
 // Verified against the decoded PNG pairs by web/tests/compare.mjs.
 const errors={
+ patina:{"native":[1.365,3.929,121,683,176],"query":[1.359,3.910,121,683,176]},
  retime:{"frame0":[0.725,7.62,233,483,486],"frame12":[0.726,7.62,233,483,486],"frame36":[0.724,7.62,233,483,486],"frame48":[0.725,7.624,233,483,486],"frame60":[0.728,7.62,233,483,486],"frame72":[0.723,7.607,233,519,484],"frame84":[0.731,7.672,233,510,484],"frame96":[0.726,7.676,233,510,484],"frame108":[0.724,7.672,233,510,484],"frame132":[0.728,7.673,233,510,484],"frame143":[0.727,7.673,233,510,484]},
  shutter:{"frame0":[0.094,0.727,53,930,133],"frame36":[0.209,0.767,28,498,69],"frame37":[0.237,0.83,28,222,75],"frame38":[0.265,0.975,38,512,105],"frame64":[0.32,1.502,53,318,111],"frame85":[0.282,0.883,32,141,62],"frame133":[0.248,0.729,28,697,74]},
  sweep:{"frame0":{"compute":[1.015,3.608,161,430,130],"query":[1.016,3.608,161,430,130],"guided":[1.033,3.646,161,430,130]},"frame26":{"compute":[0.777,2.864,99,419,170],"query":[0.775,2.862,99,419,170],"guided":[0.777,2.876,99,419,170]},"frame47":{"compute":[0.932,3.174,118,395,48],"query":[0.933,3.179,118,395,48],"guided":[0.933,3.18,118,395,48]},"frame72":{"compute":[0.885,2.936,102,351,122],"query":[0.885,2.938,102,351,122],"guided":[0.888,2.951,102,351,122]},"frame95":{"compute":[0.922,3.021,77,192,93],"query":[0.922,3.022,77,192,93],"guided":[0.924,3.036,77,192,93]},"frame120":{"compute":[0.844,3.165,157,311,83],"query":[0.844,3.166,157,311,83],"guided":[0.846,3.171,157,311,83]},"frame143":{"compute":[0.967,3.367,123,431,129],"query":[0.968,3.368,123,431,129],"guided":[0.984,3.408,123,431,129]}},
@@ -166,6 +169,7 @@ const byId=id=>document.getElementById(id);
 function select(scene,requested,mode){
  const id=Object.hasOwn(errors,scene)?scene:"bearing";
  const volume=id==="volume";
+ const patina=id==="patina";
  const rings=id==="rings";
  const coated=id==="coated";
  const cpuReference=volume||rings||coated;
@@ -205,7 +209,7 @@ function select(scene,requested,mode){
  const reference=motion?"Bloodshot":cpuReference?"Ironshot CPU":"Cycles";
  document.querySelector("figure").classList.toggle("portrait",volume);
  byId("reference").textContent=motion?"Bloodshot · Vulkan":cpuReference?"Ironshot · CPU":"Cycles · OptiX";
- byId("settings").textContent=sweep?"640 × 360 with 32":volume?"240 × 300 with 32":rings?"960 × 540 with 128":coated?"960 × 540 with 96":"1280 × 720 with 128";
+ byId("settings").textContent=sweep?"640 × 360 with 32":volume?"240 × 300 with 32":rings||patina?"960 × 540 with 128":coated?"960 × 540 with 96":"1280 × 720 with 128";
  byId("b").textContent=reference+" PNG";
  const frames=errors[id];
  const pose=byId("pose");
@@ -221,9 +225,9 @@ function select(scene,requested,mode){
  const keys=motion?Object.keys(options):Object.keys(names).filter(k=>Object.hasOwn(options,k));
  version.replaceChildren(...keys.map(k=>new Option(names[k]??"Frame "+k.slice(5),k)));
  version.value=key;
- byId("depth").textContent=coated||sweep?"five":cpuReference||id==="mesh"?"two":"eight";
- const guide=sweep?"compare/coupling-motion.md":retime?"browser-retiming.md":shutter?"browser-shutter.md":title?"compare/title.md":coated?"gpu-iridescence.md":motion?"compare/motion.md":rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
- document.querySelector("nav a").href=retime?"../#retime":shutter?"../#shutter":id==="coupling"||sweep?"../#coupling":coated||title?"../#coated":"../";
+ byId("depth").textContent=patina||coated||sweep?"five":cpuReference||id==="mesh"?"two":"eight";
+ const guide=patina?"blender-shaders.md":sweep?"compare/coupling-motion.md":retime?"browser-retiming.md":shutter?"browser-shutter.md":title?"compare/title.md":coated?"gpu-iridescence.md":motion?"compare/motion.md":rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ document.querySelector("nav a").href=patina?"../#patina":retime?"../#retime":shutter?"../#shutter":id==="coupling"||sweep?"../#coupling":coated||title?"../#coated":"../";
  byId("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+guide;
  const label=version.selectedOptions[0].textContent;
  byId("label").textContent="Ironshot · "+label;

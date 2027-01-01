@@ -23,6 +23,7 @@ try {
   for (const scene of [
     "bearing",
     "coupling",
+    "patina",
     "dial",
     "glass",
     "mesh",

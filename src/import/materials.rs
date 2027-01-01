@@ -4,6 +4,7 @@ use super::{
     ImportError::{self, Invalid, Property, UnsupportedExtension},
     Instance, Material,
 };
+use crate::shader::Graph;
 use crate::shading::{AlphaMode, Iridescence};
 use glam::{Affine2, Mat3, Vec2, Vec3};
 use serde_json::Value;
@@ -31,9 +32,9 @@ pub(super) struct FilmMap {
     pub affine: Affine2,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Surface {
     pub material: Material,
+    pub shader: Option<Box<Graph>>,
     pub rotation: Option<f32>,
     pub normal: NormalTransform,
     pub intensity: Option<FilmMap>,
@@ -50,6 +51,7 @@ impl Default for Surface {
                 ..Default::default()
             },
             rotation: None,
+            shader: None,
             normal: NormalTransform::default(),
             intensity: None,
             film: None,
@@ -139,20 +141,66 @@ pub(super) fn select_variant(
     Ok(())
 }
 
+pub(super) struct Surfaces {
+    pub entries: Vec<Surface>,
+    pub image_bytes: u64,
+}
+
 pub(super) fn read(
     document: &gltf::Document,
     required: &HashSet<String>,
-) -> Result<Vec<Surface>, ImportError> {
-    let surfaces = document
-        .materials()
-        .map(|m| decode(m, required, document.textures().len()))
-        .collect::<Result<Vec<_>, _>>()?;
+) -> Result<Surfaces, ImportError> {
+    // Validate the whole document before spending time baking any graph.
+    // Count each material once even when it occurs in many variants or nodes.
+    let mut texels = 4_194_304_u64;
+    let mut work = 250_000_000_u64;
+    let mut image_bytes = 0_u64;
+    let mut entries = Vec::with_capacity(document.materials().len());
+    for (index, mat) in document.materials().enumerate() {
+        let extras = mat
+            .extras()
+            .as_ref()
+            .map(|raw| serde_json::from_str::<Value>(raw.get()))
+            .transpose()
+            .map_err(|_| Property("material.extras"))?;
+        if let Some(value) = extras.as_ref().and_then(|v| v.get("ironshot_shader")) {
+            let error = |message| ImportError::Shader {
+                material: index,
+                message,
+            };
+            let graph = Graph::from_json(value).map_err(|e| error(e.to_string()))?;
+            let [width, height] = graph.size();
+            texels = texels
+                .checked_sub(u64::from(width) * u64::from(height))
+                .ok_or_else(|| error("document exceeds 4,194,304 shader texels".into()))?;
+            work = work
+                .checked_sub(graph.cost())
+                .ok_or_else(|| error("document exceeds 250 million shader operations".into()))?;
+            image_bytes =
+                image_bytes.saturating_add((graph.image_pixels() as u64).saturating_mul(4));
+            if image_bytes > super::images::RGBA_BUDGET {
+                return Err(error("source images exceed glTF texture budget".into()));
+            }
+            entries.push(Surface {
+                rotation: graph.rotation(),
+                shader: Some(Box::new(graph)),
+                ..Default::default()
+            });
+        } else {
+            entries.push(decode(
+                mat,
+                required,
+                document.textures().len(),
+                extras.as_ref(),
+            )?);
+        }
+    }
     if required.contains(ANISO) {
         for primitive in document.meshes().flat_map(|mesh| mesh.primitives()) {
             let material = primitive.material();
             if material
                 .index()
-                .is_some_and(|i| surfaces[i].rotation.is_some())
+                .is_some_and(|i| entries[i].shader.is_none() && entries[i].rotation.is_some())
                 && material.normal_texture().is_none()
                 && (primitive.get(&gltf::Semantic::Normals).is_none()
                     || primitive.get(&gltf::Semantic::Tangents).is_none())
@@ -163,7 +211,10 @@ pub(super) fn read(
             }
         }
     }
-    Ok(surfaces)
+    Ok(Surfaces {
+        entries,
+        image_bytes,
+    })
 }
 
 fn scalar(
@@ -238,6 +289,7 @@ fn decode(
     mat: gltf::Material<'_>,
     required: &HashSet<String>,
     textures: usize,
+    extras: Option<&Value>,
 ) -> Result<Surface, ImportError> {
     let pbr = mat.pbr_metallic_roughness();
     let [r, g, b, opacity] = pbr.base_color_factor();
@@ -367,15 +419,12 @@ fn decode(
             }
         }
     }
-    if let Some(extras) = mat.extras() {
-        read_extras(
-            &mut material,
-            extras.get(),
-            mat.extension_value(ANISO).is_none(),
-        )?;
+    if let Some(extras) = extras {
+        read_extras(&mut material, extras, mat.extension_value(ANISO).is_none())?;
     }
     Ok(Surface {
         material,
+        shader: None,
         rotation,
         normal,
         intensity,
@@ -385,10 +434,7 @@ fn decode(
 
 // Preserve the world-space tangent and nonstandard scattering controls
 // written by our GLB exporter. Standard anisotropy takes precedence.
-fn read_extras(m: &mut Material, raw: &str, read_axis: bool) -> Result<(), ImportError> {
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return Ok(());
-    };
+fn read_extras(m: &mut Material, value: &Value, read_axis: bool) -> Result<(), ImportError> {
     let Some(data) = value.get("ironshot").filter(|v| v.is_object()) else {
         return Ok(());
     };

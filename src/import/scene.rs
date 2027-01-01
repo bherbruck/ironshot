@@ -21,7 +21,7 @@ use std::{
 };
 
 pub(super) struct Resources<'a> {
-    pub surfaces: &'a [materials::Surface],
+    pub surfaces: materials::Surfaces,
     pub buffers: &'a [Vec<u8>],
     pub root: Option<&'a std::path::Path>,
 }
@@ -42,6 +42,9 @@ pub(super) fn assemble(
     } = resources;
     let mut rig = Rig::default();
     let mut maps = super::images::Maps::new(buffers, root);
+    maps.reserve(surfaces.image_bytes)?;
+    let mut surfaces = surfaces.entries;
+    let default_surface = materials::Surface::default();
     if scene.nodes().len() > document.nodes().len() {
         return Err(Invalid("repeated glTF scene root"));
     }
@@ -125,14 +128,13 @@ pub(super) fn assemble(
             let indices = primitive.indices().map_or(vertices, |a| a.count());
             budget.instance(vertices, indices)?;
             let mat = primitive.material();
-            let surface = mat.index().map(|i| surfaces[i]).unwrap_or_default();
             // Resolve a primitive once across all requested finishes. The
             // render mesh and atlas must remain identical when a host swaps
             // materials, seeks an animation or reuses an instanced part.
             let binding = match bindings.entry((mesh.index(), primitive.index())) {
                 Entry::Occupied(slot) => slot.into_mut(),
                 Entry::Vacant(slot) => {
-                    let mut sources = uv::Sources::new(maps.get(document, &mat, &surface)?);
+                    let mut sources = uv::Sources::new(maps.get(document, &mat, &mut surfaces)?);
                     if alternatives.is_some() {
                         for mapping in primitive.mappings() {
                             let alt = mapping.material();
@@ -141,7 +143,7 @@ pub(super) fn assemble(
                                 .ok_or(Invalid("missing glTF variant material"))?;
                             if let btree_map::Entry::Vacant(slot) = sources.variants.entry(index) {
                                 budget.bytes(1, size_of::<uv::SourceMaps>() + 256)?;
-                                slot.insert(maps.get(document, &alt, &surfaces[index])?);
+                                slot.insert(maps.get(document, &alt, &mut surfaces)?);
                             }
                         }
                     }
@@ -171,6 +173,7 @@ pub(super) fn assemble(
                     )?)
                 }
             };
+            let surface = mat.index().map_or(&default_surface, |i| &surfaces[i]);
             let mut instance = binding.instance(surface.material, None, world);
             if target_count > 0 || node.skin().is_some() {
                 let deformation = Deformation::read(
@@ -198,7 +201,7 @@ pub(super) fn assemble(
                     let index = alt
                         .index()
                         .ok_or(Invalid("missing glTF variant material"))?;
-                    let finish = surfaces[index];
+                    let finish = &surfaces[index];
                     let mut part = binding.instance(finish.material, Some(index), world);
                     part.id = id;
                     if let Some(angle) = finish.rotation {

@@ -139,6 +139,7 @@ header {
 }
 .scene {
   max-width: 38vw;
+  min-width: 0;
 }
 .scene svg:first-child {
   position: absolute;
@@ -146,6 +147,9 @@ header {
   color: #95a3b5;
 }
 .scene select {
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
   padding-left: 36px;
 }
 .spacer {

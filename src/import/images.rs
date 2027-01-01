@@ -21,7 +21,7 @@ use crate::texture::{Filter, Texture, TextureMap, TextureSet, Wrap};
 const WEB: bool = cfg!(target_arch = "wasm32");
 const MAX_EDGE: u32 = if WEB { 4096 } else { 8192 };
 const MAX_ENCODED: usize = if WEB { 32 << 20 } else { 128 << 20 };
-const RGBA_BUDGET: u64 = if WEB { 64 << 20 } else { 512 << 20 };
+pub(super) const RGBA_BUDGET: u64 = if WEB { 64 << 20 } else { 512 << 20 };
 const TOO_LARGE: ImportError = Invalid("glTF texture budget exceeded");
 
 /// Share image bytes between different maps and samplers, and complete
@@ -53,13 +53,35 @@ impl<'a> Maps<'a> {
         &mut self,
         document: &gltf::Document,
         material: &gltf::Material<'_>,
-        surface: &super::materials::Surface,
+        surfaces: &mut [super::materials::Surface],
     ) -> Result<SourceMaps, ImportError> {
         let Some(index) = material.index() else {
             return Ok(SourceMaps::default());
         };
         if let Some(cached) = self.materials.get(&index) {
             return Ok(cached.clone());
+        }
+        let surface = &mut surfaces[index];
+        if let Some(graph) = surface.shader.take() {
+            // Both the factors and every sampler replace the fallback. No
+            // fallback image I/O, UV selection or normal transform survives.
+            let error = |message| ImportError::Shader {
+                material: index,
+                message,
+            };
+            let [width, height] = graph.size();
+            let bytes = u64::from(width) * u64::from(height) * 4;
+            if bytes.saturating_mul(graph.max_maps() as u64) > self.available() {
+                return Err(error("baking would exceed the glTF texture budget".into()));
+            }
+            let (material, set) = graph.bake().map_err(|e| error(e.to_string()))?;
+            if !material.is_valid() || !set.is_valid() {
+                return Err(error("invalid baked material".into()));
+            }
+            surface.material = material;
+            let maps = self.baked_maps(set)?;
+            self.materials.insert(index, maps.clone());
+            return Ok(maps);
         }
         let pbr = material.pbr_metallic_roughness();
         let normal = material.normal_texture();
@@ -124,6 +146,33 @@ impl<'a> Maps<'a> {
         };
         self.materials.insert(index, maps.clone());
         Ok(maps)
+    }
+
+    // Charge the actual output, since constant channels can fold into
+    // factors. Such channels do not require a TEXCOORD_0 attribute.
+    fn baked_maps(&mut self, set: TextureSet) -> Result<SourceMaps, ImportError> {
+        let mut bytes = 0_u64;
+        let mut uv = |map: Option<&TextureMap>| {
+            map.map(|map| {
+                bytes += map.texture.rgba().len() as u64;
+                0
+            })
+        };
+        let channels = Channels {
+            base: uv(set.base_color.as_ref()),
+            metal: uv(set.metallic_roughness.as_ref()),
+            emission: uv(set.emission.as_ref()),
+            normal: uv(set.normal.as_ref()),
+            transmission: uv(set.transmission_texture()),
+            thickness: uv(set.thickness_texture()),
+            intensity: uv(set.iridescence_texture()),
+            film: uv(set.iridescence_thickness_texture()),
+        };
+        self.reserve(bytes)?;
+        Ok(SourceMaps {
+            maps: (!set.is_empty()).then(|| Arc::new(set)),
+            channels,
+        })
     }
 
     fn info(

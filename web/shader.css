@@ -1,0 +1,280 @@
+#shaderDialog {
+  --edge: clamp(16px, 3vw, 26px);
+  width: min(650px, 96vw);
+  max-width: 96vw;
+  max-height: 94dvh;
+  padding: 0;
+  border: 1px solid #414b59;
+  background: #151b25;
+  color: var(--text);
+  border-radius: 15px;
+  box-shadow: 0 24px 96px #0009;
+  overflow: hidden;
+}
+#shaderDialog::backdrop {
+  background: #05080ebf;
+}
+#shaderForm {
+  display: grid;
+  max-height: calc(94dvh - 2px);
+  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  font-size: 13px;
+}
+#shaderDialog .shaderHead,
+#shaderDialog .shaderHeading,
+#shaderDialog .shaderActions,
+#shaderDialog #shaderFeeds {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#shaderDialog .shaderHead {
+  padding: 18px var(--edge) 16px;
+}
+#shaderDialog .shaderHead div {
+  min-width: 0;
+}
+#shaderDialog h2,
+#shaderDialog h3 {
+  margin: 0;
+  letter-spacing: -0.025em;
+}
+#shaderDialog h2 {
+  font-size: 21px;
+}
+#shaderDialog h3 {
+  font-size: 16px;
+}
+#shaderDialog #shaderFile {
+  margin-top: 3px;
+  display: block;
+  color: var(--dim);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+#shaderDialog #shaderCancel {
+  padding: 0;
+  width: 36px;
+  font-size: 24px;
+  font-weight: 400;
+  color: var(--dim);
+  flex: none;
+}
+#shaderDialog .shaderPick {
+  padding: 0 var(--edge) 18px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+}
+#shaderDialog label {
+  font-size: 12px;
+  color: #b4c1d1;
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+#shaderDialog :is(select, input),
+#shaderDialog .shaderActions button {
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  border-radius: 6px;
+  height: 36px;
+  border: 1px solid #394456;
+  background: #202a37;
+  padding: 5px 9px;
+  min-width: 0;
+}
+#shaderDialog :is(select, input) {
+  width: 100%;
+}
+#shaderDialog select {
+  appearance: auto;
+}
+#shaderDialog input {
+  font-family: var(--mono);
+  height: 33px;
+  color: #f1f4f9;
+  background: #171f2a;
+}
+#shaderDialog input[type="color"] {
+  padding: 1px 3px;
+  width: 54px;
+  flex: none;
+  cursor: pointer;
+}
+#shaderDialog input[type="checkbox"] {
+  margin: 0;
+  width: 18px;
+  accent-color: var(--accent);
+}
+#shaderDialog #shaderBody {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: #465365 transparent;
+  background: #101620;
+  padding: 17px var(--edge);
+}
+#shaderDialog .shaderHeading {
+  align-items: baseline;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+#shaderDialog #shaderInfo {
+  font: 12px var(--mono);
+  color: #abb7c9;
+}
+#shaderDialog #shaderRamp:not(:empty) {
+  margin-bottom: 15px;
+}
+#shaderDialog .shaderStrip {
+  --checker: conic-gradient(#555d68 25%, #2e3642 0 50%, #555d68 0 75%, #2e3642 0);
+  background-size:
+    auto,
+    16px 16px;
+  position: relative;
+  height: clamp(38px, 7vh, 64px);
+  border-radius: 8px;
+  margin: 5px 5px 19px;
+  box-shadow: inset 0 0 0 1px #ffffff30;
+}
+#shaderDialog .shaderStrip i {
+  position: absolute;
+  bottom: -6px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid white;
+  box-shadow: 0 1px 5px #000c;
+  transform: translateX(-50%);
+}
+#shaderDialog .shaderStop {
+  display: grid;
+  grid-template-columns: minmax(132px, 1.65fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 7px;
+  color: #b4c1d1;
+  font-size: 12px;
+}
+#shaderDialog .shaderStop > div,
+#shaderDialog #shaderSockets > div > div {
+  display: flex;
+  min-width: 0;
+  gap: 6px;
+}
+#shaderDialog .shaderStop:focus-within > div {
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px #ff967f;
+}
+#shaderDialog #shaderSockets {
+  display: grid;
+  gap: 8px;
+  color: #b4c1d1;
+}
+#shaderDialog #shaderSockets > div {
+  display: grid;
+  grid-template-columns: minmax(94px, 34%) minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+#shaderDialog #shaderFeeds:not(:empty) {
+  border-top: 1px solid var(--line);
+  padding-top: 13px;
+  margin-top: 15px;
+  justify-content: start;
+  flex-wrap: wrap;
+  color: var(--dim);
+}
+#shaderDialog #shaderBody button {
+  min-height: 32px;
+  height: auto;
+  padding: 6px 10px;
+  font-size: 12px;
+  white-space: normal;
+  color: #a9d5eb;
+  background: #203545;
+}
+#shaderDialog #shaderBody button:hover {
+  background: #2e4c61;
+}
+#shaderDialog #shaderStatus {
+  padding: 12px var(--edge);
+  border-top: 1px solid var(--line);
+  line-height: 1.4;
+  max-height: 12vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: #aebcce;
+}
+#shaderDialog #shaderStatus[data-error] {
+  color: #ffab8c;
+}
+#shaderDialog .shaderActions {
+  padding: 0 var(--edge) 18px;
+}
+#shaderDialog .shaderActions button {
+  font-size: 13px;
+  font-weight: 600;
+}
+#shaderDialog .shaderActions button:enabled:hover {
+  border-color: #ff9a7d;
+}
+#shaderDialog .shaderActions button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+#shaderDialog .shaderActions #shaderDownload {
+  margin-left: auto;
+}
+#shaderDialog .shaderActions #shaderApply {
+  padding-inline: 22px;
+  color: #251512;
+  border-color: transparent;
+  background: var(--accent);
+}
+#shaderDialog .shaderActions #shaderApply:hover {
+  background: #ff8468;
+}
+@media (max-width: 545px) {
+  #shaderDialog .shaderActions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #shaderDialog .shaderActions #shaderDownload {
+    margin-left: 0;
+  }
+  #shaderDialog .shaderActions button {
+    padding-inline: 3px;
+  }
+  #shaderDialog .shaderStop {
+    gap: 6px;
+    grid-template-columns: 1.6fr 1fr 0.9fr;
+  }
+  #shaderDialog input {
+    padding-inline: 4px;
+    font-size: 13px;
+  }
+  #shaderDialog input[type="color"] {
+    width: 36px;
+  }
+  #shaderDialog #shaderSockets > div {
+    grid-template-columns: 1fr;
+    gap: 3px;
+  }
+  #shaderDialog #shaderBody {
+    padding-block: 12px;
+  }
+}
+@media (max-height: 480px) {
+  #shaderDialog {
+    overflow-y: auto;
+  }
+  #shaderForm {
+    max-height: none;
+    display: block;
+  }
+}

@@ -67,6 +67,8 @@ pub mod raster;
 mod renderer;
 pub mod rigid;
 mod scene;
+#[cfg(feature = "import")]
+pub mod shader;
 pub mod shading;
 pub mod simulation;
 pub mod smoke;

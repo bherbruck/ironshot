@@ -17,6 +17,11 @@ render() {
 docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
     project still /usr/share/doc/ironshot/bloodshot/retime.json --at @rush -o rush.png
 file "$tmp/rush.png" | grep -F 'PNG image data, 960 x 540'
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
+    shader /usr/share/doc/ironshot/patina.glb --material Patina --channel roughness -o patina.png
+file "$tmp/patina.png" | grep -F 'PNG image data, 512 x 512'
+render /usr/share/doc/ironshot/patina.glb --clip 0 --gltf-camera 0 --frames 144 --at 60 -o control.png
+test -s "$tmp/control.png"
 render -o test.png
 file "$tmp/test.png" | grep -F 'PNG image data, 128 x 72'
 render /usr/share/doc/ironshot/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --at 26 -o coupling.png

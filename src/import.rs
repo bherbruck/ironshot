@@ -16,6 +16,9 @@
 //! for WebAssembly and 512 MiB for native builds, separate from images.
 //! Mixed UV sets are reduced to one render channel. Affine relations use
 //! sampler transforms. Other layouts are resampled into padded face atlases.
+//! A material's `extras.ironshot_shader` replaces its glTF fallback finish.
+//! Graph maps use TEXCOORD_0 and share a document limit of 4,194,304 texels
+//! and 250 million estimated operations. Only selected finishes are baked.
 
 mod budget;
 mod buffers;
@@ -59,6 +62,8 @@ pub enum ImportError {
     UnsupportedExtension(String),
     #[error("invalid glTF material property: {0}")]
     Property(&'static str),
+    #[error("glTF material {material} extras.ironshot_shader: {message}")]
+    Shader { material: usize, message: String },
     #[error("glTF texture needs TEXCOORD_{0}")]
     MissingUv(u32),
     #[error("glTF scene {requested} does not exist ({available} scenes available)")]
@@ -144,7 +149,7 @@ pub fn gltf_scene_with_buffers(
 struct Parsed {
     document: gltf::Document,
     blob: Option<Vec<u8>>,
-    surfaces: Vec<materials::Surface>,
+    surfaces: materials::Surfaces,
 }
 
 fn parse(bytes: &[u8], variant: Option<usize>) -> Result<Parsed, ImportError> {
