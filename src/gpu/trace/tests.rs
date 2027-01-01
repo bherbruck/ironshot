@@ -4,6 +4,7 @@ use glam::{Mat4, Vec3};
 
 mod dispersion;
 mod emitters;
+mod guiding;
 mod hardware;
 
 #[test]

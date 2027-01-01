@@ -390,6 +390,7 @@ class SequenceRenderer {
     player.pose(timeline.phase(frame), aspect, view.yaw, view.pitch, view.zoom, view.ortho);
     if (traceDevice) {
       traceDevice.bounces(project.state.studio.bounces);
+      traceDevice.guiding(project.state.studio.guiding ?? 0);
       if (!view.ortho) player.lens(view.aperture / 100, view.focus / 100);
     }
     return player;

@@ -513,6 +513,13 @@ impl WebGpu {
         self.0.bounces(depth)?;
         Ok(())
     }
+    pub fn guiding(&mut self, paths: u32) -> Result<(), JsValue> {
+        self.0.guiding(paths)?;
+        Ok(())
+    }
+    pub fn guiding_cells(&self) -> usize {
+        self.0.guiding_cells()
+    }
     pub fn refine(&mut self, player: &Player, width: u32, height: u32) -> Result<u32, JsValue> {
         Ok(self.0.draw(
             &player.shot.scene,

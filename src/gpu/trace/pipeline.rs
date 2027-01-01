@@ -97,8 +97,17 @@ const SCATTERING: usize = 4;
 const FIBERS: usize = 8;
 const OPENPBR: usize = 16;
 const IRIDESCENCE: usize = 32;
-const GRIDS: usize = 64;
+const GUIDING: usize = 64;
+// The high digits select no grids, two slots, or eight slots.
+const GRIDS: usize = 128;
 const VARIANTS: usize = 3 * GRIDS;
+
+// Keep the two lazy caches off the stack, including during browser clones.
+type PipelineCache = Box<[OnceLock<wgpu::ComputePipeline>]>;
+
+fn pipeline_cache() -> PipelineCache {
+    (0..VARIANTS).map(|_| OnceLock::new()).collect()
+}
 
 fn variant(world: &World) -> usize {
     usize::from(world.dispersive) * SPECTRAL
@@ -107,6 +116,7 @@ fn variant(world: &World) -> usize {
         + usize::from(!world.bindings.fibers.is_empty()) * FIBERS
         + usize::from(!world.bindings.openpbr.is_empty()) * OPENPBR
         + usize::from(world.iridescent) * IRIDESCENCE
+        + usize::from(world.guide.is_some()) * GUIDING
         + match world.volumes.len() {
             0 => 0,
             1 | 2 => GRIDS,
@@ -118,9 +128,9 @@ fn variant(world: &World) -> usize {
 pub(super) struct Pipelines {
     pub ray_query: bool,
     module: wgpu::ShaderModule,
-    integrate: [OnceLock<wgpu::ComputePipeline>; VARIANTS],
+    integrate: PipelineCache,
     #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
-    capture: [OnceLock<wgpu::ComputePipeline>; VARIANTS],
+    capture: PipelineCache,
     resolve: wgpu::RenderPipeline,
     sobol: wgpu::TextureView,
 }
@@ -152,7 +162,7 @@ impl Pipelines {
         })
     }
 
-    fn source(ray_query: bool, index: usize) -> String {
+    fn source(ray_query: bool, index: usize, capture: bool) -> String {
         let traversal = match ray_query {
             #[cfg(not(target_arch = "wasm32"))]
             true => include_str!("query.wgsl"),
@@ -222,6 +232,20 @@ impl Pipelines {
             });
             source.push_str(include_str!("volume.wgsl"));
         }
+        // Expand these last so that optional modules can also call the
+        // recorder and use the same guide as the ordinary beauty pass.
+        if capture {
+            source.push('\n');
+            source.push_str(include_str!("capture.wgsl"));
+        }
+        if index & GUIDING != 0 {
+            source.push('\n');
+            source.push_str(include_str!("guiding.wgsl"));
+            source = source.replace("// @guiding ", "");
+        }
+        if capture {
+            source = source.replace("// @capture ", "");
+        }
         source
     }
 
@@ -238,9 +262,7 @@ impl Pipelines {
         if let Some(pipeline) = slot.get() {
             return Ok(pipeline);
         }
-        let mut source = Self::source(self.ray_query, index).replace("// @capture ", "");
-        source.push('\n');
-        source.push_str(include_str!("capture.wgsl"));
+        let source = Self::source(self.ray_query, index, true);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -261,9 +283,9 @@ impl Pipelines {
     pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot path tracing"),
-            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, 0).into()),
+            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, 0, false).into()),
         });
-        let mut integrate = [const { OnceLock::new() }; VARIANTS];
+        let mut integrate = pipeline_cache();
         integrate[0] = OnceLock::from(Self::compute(device, &module, 0));
         let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Resolve accumulated radiance"),
@@ -327,7 +349,7 @@ impl Pipelines {
             module,
             integrate,
             #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
-            capture: [const { OnceLock::new() }; VARIANTS],
+            capture: pipeline_cache(),
             resolve,
             sobol,
         }
@@ -348,12 +370,12 @@ impl Pipelines {
         let mut globals = Globals::new(scene, settings, world, image);
         let index = variant(world);
         let integrate = self.integrate[index].get_or_init(|| {
-            if index & (FIBERS | OPENPBR | IRIDESCENCE) == 0 && index < GRIDS {
+            if index & (FIBERS | OPENPBR | IRIDESCENCE | GUIDING) == 0 && index < GRIDS {
                 return Self::compute(device, &self.module, index);
             }
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Ironshot layered, iridescent, fibre and volume paths"),
-                source: wgpu::ShaderSource::Wgsl(Self::source(self.ray_query, index).into()),
+                label: Some("Ironshot specialized paths"),
+                source: wgpu::ShaderSource::Wgsl(Self::source(self.ray_query, index, false).into()),
             });
             Self::compute(device, &module, index)
         });
@@ -409,35 +431,37 @@ impl Pipelines {
             contents: bytemuck::bytes_of(globals),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let inputs = [
+            entry(0, &uniform),
+            entry(1, &world.objects),
+            entry(2, &world.lights),
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: world.acceleration.binding(),
+            },
+            entry(4, &world.triangles),
+            entry(5, &image.sum),
+            entry(6, &image.picks),
+            entry(9, &world.atlas),
+            entry(10, &world.dome),
+            texture(11, &world.distribution.view),
+            texture(12, &self.sobol),
+            texture(13, &world.emitters.view),
+        ];
+        let guided;
+        let entries: &[_] = if let Some(guide) = &world.guide {
+            guided = inputs
+                .into_iter()
+                .chain([texture(14, guide)])
+                .collect::<Vec<_>>();
+            &guided
+        } else {
+            &inputs
+        };
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Trace inputs"),
             layout: &integrate.get_bind_group_layout(0),
-            entries: &[
-                entry(0, &uniform),
-                entry(1, &world.objects),
-                entry(2, &world.lights),
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: world.acceleration.binding(),
-                },
-                entry(4, &world.triangles),
-                entry(5, &image.sum),
-                entry(6, &image.picks),
-                entry(9, &world.atlas),
-                entry(10, &world.dome),
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(&world.distribution.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(&self.sobol),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: wgpu::BindingResource::TextureView(&world.emitters.view),
-                },
-            ],
+            entries,
         });
         let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Integrate"),
@@ -507,6 +531,13 @@ fn entry(binding: u32, buffer: &Buffer) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
+fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
+}
+
 pub(super) struct Pass<'a> {
     pub device: &'a Device,
     pub scene: &'a Scene,
@@ -517,4 +548,53 @@ pub(super) struct Pass<'a> {
     pub submit: Option<&'a wgpu::Queue>,
     pub first: u32,
     pub count: u32,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use wgpu::naga::{
+        front::wgsl,
+        valid::{Capabilities, ValidationFlags, Validator},
+    };
+
+    #[test]
+    fn guiding_variants_validate_and_expose_only_live_bindings() {
+        // Exercise both traversals without requiring a ray-query adapter.
+        // WGPU infers the bind group layout from resources used by integrate.
+        for (query, index, capture) in [
+            (false, 0, false),
+            (false, GUIDING, false),
+            (false, GUIDING | OPENPBR | GRIDS, true),
+            (true, GUIDING, true),
+            (true, VARIANTS - 1, false),
+            (false, VARIANTS - 1, true),
+            (true, VARIANTS - 1 - GUIDING, true),
+        ] {
+            let source = Pipelines::source(query, index, capture);
+            let module = wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            let mut caps = Capabilities::default();
+            if query {
+                caps |= Capabilities::RAY_QUERY;
+            }
+            let info = Validator::new(ValidationFlags::all(), caps)
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            let integrate = module
+                .entry_points
+                .iter()
+                .position(|e| e.name == "integrate")
+                .unwrap();
+            let uses = info.get_entry_point(integrate);
+            let guide = module
+                .global_variables
+                .iter()
+                .find(|(_, var)| var.binding.is_some_and(|b| b.group == 0 && b.binding == 14));
+            assert_eq!(guide.is_some(), index & GUIDING != 0);
+            if let Some((handle, _)) = guide {
+                assert!(!uses[handle].is_empty());
+            }
+        }
+    }
 }

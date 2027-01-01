@@ -320,6 +320,9 @@ fn openpbr_evaluate(direction:vec3f)->OpenResponse {
 // u = (lobe selection, azimuth, squared disk radius). A visible GGX
 // normal can send a ray below the horizon. Reject without resampling.
 fn openpbr_sample(u:vec3f)->vec3f {
+    // @guiding if surface_guide.strength>0. && random()<surface_guide.strength {
+    // @guiding     return guide_sample(surface_guide,u.x,u.yz);
+    // @guiding }
     let angle=TURN*u.y;
     let disk=vec2f(cos(angle),sin(angle))*sqrt(u.z);
     let weights=op.weights;

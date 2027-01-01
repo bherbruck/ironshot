@@ -6,6 +6,9 @@ use glam::{IVec3, Vec2, Vec3};
 use rayon::prelude::*;
 use std::{collections::HashMap, f32::consts::PI};
 
+#[cfg(feature = "gpu")]
+mod packed;
+
 const SIDE: usize = 16;
 const BINS: usize = SIDE * SIDE;
 const MAX_CELLS: usize = 8192;
@@ -13,7 +16,7 @@ const CHUNK: u32 = 128;
 
 /// Options for [PreparedScene::with_guiding]. The guide changes where
 /// rays are sent. It never supplies cached colors to the image.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Guiding {
     /// Additional training paths across the whole view. Zero disables.
     pub paths: u32,

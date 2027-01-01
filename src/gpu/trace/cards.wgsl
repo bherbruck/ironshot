@@ -62,6 +62,8 @@ fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32,skip:u32)->v
         attenuation=exp(-s.extinction*t);
         // @grid attenuation*=grid_shadow(Ray(s.origin,l),t,true);
         e=evaluate(m,b,local);
+        // All non-delta surface NEE (area, mesh and dome) shares this path.
+        // @guiding if pdf>0. {e.pdf=guide_pdf(surface_guide,l,e.pdf);}
     } else if s.through && local.z<0. && front<0. {
         if trace_except(Ray(s.other,l),0.,t,true,skip).index!=MISS {return vec3f(0.);}
         // @grid attenuation=grid_shadow(Ray(s.other,l),t,true);

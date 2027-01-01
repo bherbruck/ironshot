@@ -1,4 +1,4 @@
-# CPU path guiding
+# CPU and GPU path guiding
 
 Path guiding helps when much of a scene's light arrives through a small
 opening or bounces off a bright surface outside the frame. A separate
@@ -19,7 +19,7 @@ values before tone mapping. No denoising is applied.
 
 ## Use the guide
 
-For command-line rendering, add `--guide 65536` to a CPU trace with
+For command-line rendering, add `--guide 65536` to a CPU or GPU trace with
 positive samples and at least one bounce. In Rust, train the prepared
 scene before rendering the frame.
 
@@ -76,7 +76,35 @@ order. A render uses the frozen distributions throughout, including
 adaptive and progressive batches. Training samples are excluded from
 the image and from the reported final sample count.
 
-## Measured example
+## Use guiding on a GPU
+
+```sh
+ironshot --gpu --trace 32 --bounces 3 --guide 65536 --studio strip -o guided.png
+ironshot --gpu --ray-query --trace 64 --guide 65536 --multilayer --lighting-passes -o guided.exr
+cargo run --release --no-default-features --features gpu --example guiding -- bounce.ppm 32 gpu 1024
+```
+
+In [the viewer](https://bherbruck.github.io/ironshot/), choose **WebGPU**, enable path tracing in **Studio**, then open **Camera & light paths → Path guiding**. Use a positive bounce count. Start with 4,096 training paths. Pause to refine. The status reports how many distributions were useful. The project saves the training budget per scene. The browser offers up to 65,536 paths and defaults to **Off**. Training can briefly pause the UI, particularly on animated shots.
+
+In Rust, set `GpuPathTracer::guiding` to `Some(Guiding::default())` before rendering. Call `guiding_cells()` after the first pass. Both compute traversal and native ray queries sample the trained distributions. The CPU traces the training paths. The GPU reads the frozen table from an integer texture, with one distribution per spatial cell and normal orientation. The shader mixes it with the surface sampler for eligible reflections, including opaque layered finishes. Multiple importance sampling uses the mixture density. Glossy filtering continues to use the original material density.
+
+Training happens again after a change to the scene, attachments, camera, seed, bounce depth, transparency, filter or guiding options. Repeated passes at the same settings reuse the distribution, including after an accumulation reset. Empty guides use the standard shader. Changing only the number of final samples does not invalidate the guide.
+
+### A difficult indirect-light scene
+
+![The same relief with standard sampling at left and path guiding at right](guided-bounce.png)
+
+Both halves use 32 final paths per pixel. The GPU example measures linear RGB root mean squared error against a separately seeded standard render at 1,024 samples per pixel. The reference still contains noise. On an RTX 4090 with Vulkan, error fell from 0.5773 to 0.4260, a 26.2% reduction. The guide used 131,072 training paths and populated 79 cells.
+
+| 192 × 128 view | Elapsed time across four runs |
+| --- | ---: |
+| Standard sampling | 8.13–8.23 ms |
+| Guided, including training and upload | 23.45–26.90 ms |
+| Guided, reusing the table with a fresh accumulation | 5.06–5.10 ms |
+
+Both shaders were warmed before timing. Times include readback. First use can take much longer during shader compilation. Compare total time for your shot, especially if the camera moves between frames. This test measures equal final sample counts. It does not establish a general speedup.
+
+## CPU measurements
 
 [See both samplers at 32 samples per pixel](https://github.com/bherbruck/ironshot/releases/download/passes-preview/ironshot-guiding.png). For this 224 × 152 scene, we compared each half with the standard sampler at 1,024 samples per pixel. Set `RAYON_NUM_THREADS=8` and run the example above with 20, 32 and 1024 as the final argument.
 

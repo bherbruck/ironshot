@@ -126,6 +126,22 @@ impl SurfaceRenderer {
         }
     }
 
+    pub(super) fn guiding(&mut self, paths: u32) -> Result<(), String> {
+        if paths > 65_536 {
+            return Err("Choose up to 65,536 training paths".into());
+        }
+        let tracer = self.tracer.as_mut().map_err(|e| e.clone())?;
+        tracer.guiding = (paths > 0).then_some(crate::trace::Guiding {
+            paths,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    pub(super) fn guiding_cells(&self) -> usize {
+        self.tracer.as_ref().map_or(0, GpuPathTracer::guiding_cells)
+    }
+
     pub(super) fn bounces(&mut self, depth: u32) -> Result<(), String> {
         if depth > 32 {
             return Err("Maximum path depth is 32 bounces".into());

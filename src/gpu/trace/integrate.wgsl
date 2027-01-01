@@ -51,6 +51,9 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
     var eta_compensation = 1.;
     var opaque_bounces = 0u;
     for (var depth = 0u; depth <= globals.counts.z; depth++) {
+        // The guide belongs to this vertex only. A medium, terminal hit or
+        // spectral replay must never inherit a previous surface proposal.
+        // @guiding surface_guide=GuideProposal();
         var absorption = vec3f(0.);
         var extinction = vec3f(0.);
         var incident_ior = 1.;
@@ -181,6 +184,12 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         phase_pdf=0.;
         // @fiber fiber_travel=0.;
         let min_slope=filter_slope(min_pdf);
+        // Match CPU training eligibility after applying all surface maps.
+        // The opaque layered override shares the reflection proposal.
+        // @guiding if depth<globals.counts.z && transmission==0. && m.medium.x!=-1. &&
+        // @guiding    m.albedo.w<0.5 && peak(m.albedo.rgb)>0. && !(m.medium.x>0. && m.medium.y>0.) {
+        // @guiding     surface_guide=guide_lookup(origin,n);
+        // @guiding }
         // Lighting sampled at a second scattering point is indirect.
         // @capture aov_indirect=select(0u,1u,depth>0u);
         if transmission > 0. && random() < transmission {
@@ -271,6 +280,15 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             weight *= event.weight;
             ray = Ray(origin,event.direction);
         }
+        // Both scatter routines return throughput divided by the material
+        // density. Replace that denominator for either proposal, leaving
+        // the physical lobe width used by glossy filtering unchanged. The
+        // next card, mesh or environment hit competes against this mixture.
+        // @guiding if surface_guide.strength>0. {
+        // @guiding     let mixture=guide_pdf(surface_guide,ray.d,pdf);
+        // @guiding     weight*=pdf/mixture;
+        // @guiding     pdf=mixture;
+        // @guiding }
         // @grid }
         // Trace one final visibility ray for direct illumination. In particular,
         // a path trapped by total internal reflection cannot see the sky.

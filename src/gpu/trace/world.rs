@@ -104,6 +104,8 @@ pub(crate) struct World {
     pub lights: Buffer,
     pub atlas: Buffer,
     pub dome: Buffer,
+    pub guide: Option<wgpu::TextureView>,
+    pub guide_cells: usize,
     pub(super) distribution: Distribution,
     pub(super) emitters: emitters::Table,
     pub dispersive: bool,
@@ -419,6 +421,8 @@ impl World {
             };
         Ok(Self {
             emitters,
+            guide: None,
+            guide_cells: 0,
             bindings: bindings.clone(),
             volumes: volumes.to_vec(),
             dispersive,

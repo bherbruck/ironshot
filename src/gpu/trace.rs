@@ -36,6 +36,7 @@ mod capture;
 pub(crate) use capture::LightExport;
 mod emitters;
 mod fiber;
+mod guiding;
 #[cfg(not(target_arch = "wasm32"))]
 mod hardware;
 mod importance;
@@ -65,6 +66,7 @@ struct Bindings {
 
 #[derive(Clone, Copy, PartialEq)]
 struct Settings {
+    guiding: Option<crate::trace::Guiding>,
     transparent: bool,
     camera: Camera,
     bounces: u32,
@@ -120,6 +122,10 @@ pub struct GpuPathTracer {
     /// interactions are broadened. Defaults to 1.0. This reduces noise at the
     /// cost of softer caustics. Set to zero to disable path regularization.
     pub glossy_filter: f32,
+    /// Train a diffuse path guide on the CPU and sample it in the GPU integrator.
+    /// Training runs once per view. Further progressive passes share its table.
+    /// Defaults to disabled, which uses the original shader and allocates no table.
+    pub guiding: Option<crate::trace::Guiding>,
     device: Device,
     queue: Queue,
     adapter_name: Option<String>,
@@ -276,6 +282,7 @@ impl GpuPathTracer {
             bounces,
             seed: 0,
             glossy_filter: 1.,
+            guiding: None,
             adapter_name: None,
             settings: None,
             world: None,
@@ -384,16 +391,14 @@ impl GpuPathTracer {
             return Err(GpuError::Target.into());
         }
         let settings = Settings {
+            guiding: self.guiding,
             transparent: self.transparent,
             camera: *camera,
             seed: self.seed,
             bounces: self.bounces,
             glossy_filter: self.glossy_filter,
         };
-        if self.settings != Some(settings) {
-            self.settings = Some(settings);
-            self.reset();
-        }
+        let mut changed = self.settings != Some(settings);
         if self.world.as_ref().is_none_or(|w| {
             w.bindings != self.bindings
                 || !volume::same(&w.volumes, &self.volumes)
@@ -408,14 +413,21 @@ impl GpuPathTracer {
                 &self.bindings,
                 &self.volumes,
             )?);
-            self.reset();
+            changed = true;
+            self.settings = None;
         }
         if self.image.as_ref().is_none_or(|i| {
             i.attachments.depth.size() != size
                 || (self.transparent && i.picks.size() < i.sum.size())
         }) {
             self.image = Some(Image::new(&self.device, size, self.transparent)?);
+            changed = true;
+        }
+        if changed {
             self.reset();
+            self.settings = None;
+            self.update_guide(scene, settings, size.width as f32 / size.height as f32)?;
+            self.settings = Some(settings);
         }
         Ok(settings)
     }

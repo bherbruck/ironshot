@@ -20,6 +20,115 @@ fn render(dir: &Path, args: &[&str]) {
 }
 
 #[test]
+fn path_guiding_checks_the_training_budget_and_backend_before_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let reject = |args: &[&str], expected: &str| {
+        let run = Command::new(env!("CARGO_BIN_EXE_ironshot"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success() && stderr.contains(expected),
+            "{args:?}: {stderr}"
+        );
+    };
+    for budget in ["0", "10000001"] {
+        reject(&["--gpu", "--trace", "1", "--guide", budget], "--guide");
+    }
+    reject(&["--guide", "1"], "positive --trace");
+    reject(
+        &["--gpu", "--trace", "0", "--guide", "1"],
+        "positive --trace",
+    );
+    reject(
+        &["--gpu", "--trace", "1", "--guide", "1", "--bounces", "0"],
+        "at least one bounce",
+    );
+    reject(
+        &["--gpu", "--cycles", "--trace", "1", "--guide", "1"],
+        "--cycles",
+    );
+    reject(
+        &["--gpu", "--trace", "1", "--guide", "1", "-o", "scene.blend"],
+        "--guide requires rendered output",
+    );
+    // This reaches backend selection with a valid guide, without an adapter.
+    reject(
+        &["--gpu", "--trace", "1", "--guide", "10000000", "--adaptive"],
+        "GPU adaptive sampling needs --cycles",
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn project_commands_forward_guiding_and_bounces() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("shot.json"),
+        r#"{"size":[24,16],"tracks":[[{"start":0,"end":1,"material":"plastic"}]]}"#,
+    )
+    .unwrap();
+    let run = |command: &str, bounces: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ironshot"))
+            .current_dir(dir.path())
+            .args([
+                "project",
+                command,
+                "shot.json",
+                "--trace",
+                "1",
+                "--guide",
+                "128",
+            ])
+            .args(["--bounces", bounces, "-o", "guided.png"])
+            .output()
+            .unwrap()
+    };
+    let invalid = run("render", "0");
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("at least one bounce"));
+    let valid = run("still", "1");
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    assert!(
+        fs::read(dir.path().join("guided.png"))
+            .unwrap()
+            .starts_with(b"\x89PNG")
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a GPU"]
+fn gpu_path_guiding_renders_a_native_still() {
+    let dir = tempfile::tempdir().unwrap();
+    render(
+        dir.path(),
+        &[
+            "--gpu",
+            "--trace",
+            "2",
+            "--guide",
+            "512",
+            "--material",
+            "plastic",
+            "-o",
+            "guided.png",
+        ],
+    );
+    assert!(
+        fs::read(dir.path().join("guided.png"))
+            .unwrap()
+            .starts_with(b"\x89PNG")
+    );
+}
+
+#[test]
 fn sequence_seeking_gif_timing_and_model_input() {
     let dir = std::env::temp_dir().join(format!(
         "ironshot-test-{}-{}",

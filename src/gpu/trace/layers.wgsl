@@ -18,6 +18,7 @@ fn layered_transfer(s:Surface,l:vec3f,t:f32,pdf:f32,skip:u32)->vec3f {
     var value=e.value*exp(-s.extinction*t);
     // @grid value*=grid_shadow(shadow,t,true);
     if pdf==0. {return value;}
+    // @guiding if surface_guide.strength>0. {return value*(mis(pdf,guide_pdf(surface_guide,l,e.pdf))/pdf);}
     return value*(mis(pdf,e.pdf)/pdf);
 }
 

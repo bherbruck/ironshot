@@ -156,6 +156,13 @@ try {
       await page.click("#tune");
       await page.locator("#bounces").fill("3");
       assert.equal(await page.textContent("#depth"), "3");
+      await page.selectOption("#quality", "32");
+      await page.selectOption("#guiding", "4096");
+      await page.waitForFunction(() => document.querySelector("#guideHelp").textContent.includes("Trained"));
+      await page.locator("#bounces").fill("0");
+      assert.ok(await page.isDisabled("#guiding"));
+      await page.locator("#bounces").fill("3");
+      await page.selectOption("#guiding", "0");
       await page.click("#pickFocus");
       await page.locator("#viewport").click({ position: { x: 210, y: 321 } });
       assert.equal(await page.inputValue("#aperture"), "2");

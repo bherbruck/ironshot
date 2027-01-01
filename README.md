@@ -6,7 +6,7 @@ Ironshot is a standalone rendering and animation engine built in Rust. It runs i
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/compositions-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/compositions-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/compositions-preview/ironshot.html) · [Watch the edit](https://github.com/bherbruck/ironshot/releases/download/compositions-preview/coating.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/compositions-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/compositions-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/ironshot.html) · [Watch the edit](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/swipe.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/shutter-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
@@ -46,7 +46,7 @@ With the same video and fonts, mean RGB error against Bloodshot 0.1.2 ranged fro
 
 Across those same eight frames, Chrome exports from the original MP4 edit differed from Bloodshot by 0.54 to 1.11 RGB levels on average out of 255, and from the Windows CLI by 0.37 to 0.62. These checks measure compositing with a shared movie. To repeat them, follow the [browser test setup](docs/browser-graphics.md#check-a-viewer-build) and run `node web/tests/graphics.mjs dist/ironshot.html --compare` with H.264 support.
 
-**[Try motion blur](https://bherbruck.github.io/ironshot/#shutter)** · [Compare sharp and blurred frames](docs/browser-shutter.md) · [Open the source project](examples/bloodshot/shutter.json)
+**[Try motion blur](https://bherbruck.github.io/ironshot/#shutter)** · [Compare sharp and blurred frames](docs/browser-shutter.md) · [Open the source project](examples/bloodshot/shutter.json) · [Download the project](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/swipe.ironshot) · [Watch the swipe](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/swipe.mp4)
 
 At the **swipe** marker, choose **Shutter** and switch between one and 16 samples. The viewer uses a single sample while playing and restores the saved exposure on pause and export. The [seven-frame comparison](docs/browser-shutter.md#reproduce-the-comparison) covers the original H.264 media in Chrome, native Ironshot and Bloodshot 0.1.2.
 
@@ -107,7 +107,11 @@ Try [hardware ray queries](docs/ray-query.md) on supported native devices. Vulka
 
 [Watch the 48-frame storm](https://github.com/bherbruck/ironshot/releases/download/lighting-preview/ironshot-storm.gif) · [Animate trees and arcs](docs/nature.md) · [Simulate shallow water](docs/water.md) · [Sculpt sparse fields](docs/sparse.md)
 
-Use [emissive meshes](docs/gpu-lights.md) to light a shot on the GPU. Both path tracers support [glass dispersion](docs/dispersion.md). Use [CPU path guiding](docs/guiding.md) for difficult indirect light and [multilayer EXR](docs/passes.md) for object mattes, motion vectors and custom passes. Read the [glTF material notes](docs/import.md) for transfer limits. For longer edits, [partition and resume a render](docs/batch.md) or [mix and measure audio](docs/audio.md).
+Use [emissive meshes](docs/gpu-lights.md) to light a shot on the GPU. Both path tracers support [glass dispersion](docs/dispersion.md). Use [CPU and GPU path guiding](docs/guiding.md) for difficult indirect light and [multilayer EXR](docs/passes.md) for object mattes, motion vectors and custom passes. Read the [glTF material notes](docs/import.md) for transfer limits. For longer edits, [partition and resume a render](docs/batch.md) or [mix and measure audio](docs/audio.md).
+
+[![Standard and guided GPU renders of a relief with reflected light](docs/guided-bounce.png)](docs/guiding.md#use-guiding-on-a-gpu)
+
+Both halves use 32 samples per pixel. In [this indirect-light test](docs/guiding.md#a-difficult-indirect-light-scene), guiding reduced linear RGB error by 26.2%. The first render took longer to train the guide. Choose **Studio → Camera & light paths → Path guiding** in WebGPU mode to try it.
 
 Explore [animated shaders](examples/animated_shader.rs), [rigid-body collision detection](docs/rigid.md) and [pressure-projected liquid](docs/liquid.md) in Rust.
 

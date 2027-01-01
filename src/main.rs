@@ -24,7 +24,7 @@ use ironshot::{
     import,
     product::{Rig, ground},
     shading::Hdri,
-    trace::{AdaptiveSampling, Bvh, passes::LightPasses},
+    trace::{AdaptiveSampling, Bvh, Guiding, passes::LightPasses},
 };
 use std::{
     f32::consts::TAU,
@@ -208,8 +208,12 @@ struct Args {
     /// Broaden glossy paths after diffuse scattering (GPU tracer, 0 disables).
     #[arg(long, requires = "gpu", conflicts_with = "cycles")]
     glossy_filter: Option<f32>,
-    /// Train a diffuse path guide with this many extra CPU paths per shot.
-    #[arg(long,conflicts_with_all=["gpu","cycles"],value_parser=clap::value_parser!(u32).range(1..=10_000_000))]
+    /// Train a diffuse path guide for CPU or GPU tracing.
+    ///
+    /// Use 1–10,000,000 extra CPU training paths across the view. Requires
+    /// positive --trace samples and at least one bounce. Unavailable in Cycles.
+    #[arg(long, value_name = "PATHS", conflicts_with = "cycles",
+        value_parser = clap::value_parser!(u32).range(1..=10_000_000))]
     guide: Option<u32>,
     /// Launch this many photons for CPU refractive caustics.
     #[arg(long, conflicts_with_all=["gpu","cycles"],value_parser=clap::value_parser!(u32).range(1..=10_000_000))]
@@ -314,7 +318,7 @@ enum Backend {
     Cpu {
         bvh: Box<Bvh>,
         adaptive: bool,
-        guide: Option<u32>,
+        guiding: Option<Guiding>,
         caustics: Option<ironshot::trace::Caustics>,
         tracer: PathTracer,
     },
@@ -331,6 +335,10 @@ impl Backend {
             !(args.adaptive && args.gpu),
             "GPU adaptive sampling needs --cycles"
         );
+        let guiding = args.guide.map(|paths| Guiding {
+            paths,
+            ..Guiding::default()
+        });
         if args.gpu {
             #[cfg(feature = "gpu")]
             {
@@ -358,6 +366,7 @@ impl Backend {
                     if let Some(strength) = args.glossy_filter {
                         gpu.glossy_filter = strength;
                     }
+                    gpu.guiding = guiding;
                     eprintln!("GPU tracer: {}", gpu.adapter_name().unwrap_or("unknown"));
                     return Ok(Self::Compute(Box::new(gpu)));
                 }
@@ -380,7 +389,7 @@ impl Backend {
             return Ok(Self::Cpu {
                 bvh,
                 adaptive: args.adaptive,
-                guide: args.guide,
+                guiding,
                 caustics: args.caustics.map(|photons| ironshot::trace::Caustics {
                     photons,
                     radius: args.caustic_radius.unwrap_or(0.),
@@ -452,7 +461,7 @@ impl Backend {
                 tracer,
                 bvh,
                 adaptive,
-                guide,
+                guiding,
                 caustics,
             } => {
                 tracer.seed = seed;
@@ -463,15 +472,8 @@ impl Backend {
                 if let Some(options) = *caustics {
                     prepared = prepared.with_caustics(options);
                 }
-                if let Some(paths) = *guide {
-                    prepared = prepared.with_guiding(
-                        cam,
-                        target.aspect(),
-                        ironshot::trace::Guiding {
-                            paths,
-                            ..Default::default()
-                        },
-                    );
+                if let Some(options) = *guiding {
+                    prepared = prepared.with_guiding(cam, target.aspect(), options);
                 }
                 let settings = adaptive.then(AdaptiveSampling::default);
                 match capture {
@@ -791,7 +793,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
     }
     ensure!(
         args.guide.is_none() || (args.trace > 0 && args.bounces != Some(0)),
-        "--guide needs positive CPU samples and bounces"
+        "--guide requires positive --trace samples and at least one bounce"
     );
     let ext = args
         .output
@@ -845,6 +847,11 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
     );
     let save_blend = ext.eq_ignore_ascii_case("blend");
     let save_glb = ext.eq_ignore_ascii_case("glb");
+    let wav = ext.eq_ignore_ascii_case("wav");
+    ensure!(
+        args.guide.is_none() || !(save_blend || save_glb || wav),
+        "--guide requires rendered output"
+    );
     ensure!(
         !args.keep_variants || save_glb,
         "--keep-variants requires GLB output"
@@ -933,7 +940,6 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         args.sound.is_empty() || args.audio.is_empty(),
         "use project sound tracks or --audio"
     );
-    let wav = ext.eq_ignore_ascii_case("wav");
     if let Some(path) = args.mix.as_deref() {
         ensure!(
             args.sound_mix.is_none(),

@@ -78,6 +78,23 @@ test("project sections round trip as raw bytes and reject damage", async () => {
   await assert.rejects(ViewerProject.unpack(new Blob([bytes])), /version/);
 });
 
+test("path guiding budgets round trip and reject unsupported values", async () => {
+  const open = (guiding) =>
+    ViewerProject.unpack(
+      ViewerProject.pack(
+        { ...projectState, studio: { ...projectState.studio, guiding } },
+        Uint8Array.of(1),
+        Uint8Array.of(2),
+      ),
+    );
+  for (const paths of [0, 4096, 16384, 65536]) {
+    assert.equal((await open(paths)).state.studio.guiding, paths);
+  }
+  for (const paths of [null, -1, "4096", 1000000]) {
+    await assert.rejects(open(paths), /guiding/);
+  }
+});
+
 test("project reader applies byte budgets before reading asset sections", async () => {
   const bytes = new Uint8Array(await ViewerProject.pack(projectState).arrayBuffer());
   for (const [field, pattern] of [

@@ -102,6 +102,15 @@ pub(crate) struct Job {
     /// Path samples per pixel for 3D shots.
     #[arg(long)]
     trace: Option<u32>,
+    /// Indirect scattering events per path (default 2 in Ironshot, 8 in Cycles).
+    #[arg(long)]
+    bounces: Option<u32>,
+    /// Train a diffuse path guide for CPU or GPU tracing.
+    ///
+    /// Use 1–10,000,000 extra CPU training paths per 3D view. Requires
+    /// positive --trace samples and at least one bounce. Unavailable in Cycles.
+    #[arg(long, value_name = "PATHS", conflicts_with = "cycles")]
+    guide: Option<u32>,
     /// Use GPU rasterization or tracing.
     #[arg(long)]
     gpu: bool,
@@ -503,6 +512,8 @@ impl Job {
             ("--height", self.height),
             ("--shutter", self.shutter.map(u32::from)),
             ("--trace", self.trace),
+            ("--bounces", self.bounces),
+            ("--guide", self.guide),
         ] {
             if let Some(n) = value {
                 argv.push(name.into());

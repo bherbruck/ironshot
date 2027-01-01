@@ -194,6 +194,8 @@ The aperture diameter and axial focus distance use the camera-to-target distance
 
 Two bounces is the default. Try four or more for glass and multiple reflections, or zero to examine direct lighting. **Environment** scales ambient illumination and the studio dome or imported panorama. It leaves the light cards and directional lights unchanged. **Exposure** adjusts the final image in stops.
 
+For indirect light, try [Path guiding](guiding.md#use-guiding-on-a-gpu) under **Camera & light paths**. The CPU trains the guide for WebGPU. Start with 4,096 paths and compare the full time to refine a paused view.
+
 Choose **Strip lights** for narrow reflections on machined edges. A tall warm light faces the front of the model and a cooler light catches the opposite rim. Use **Rotation** to move the highlights across the surface.
 
 ## Animate the camera

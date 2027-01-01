@@ -696,6 +696,7 @@ class ViewerProject {
       "film-softbox",
     ].includes(look?.light) &&
       (look.light !== "hdri" || hdrSize), "lighting");
+    require(!Object.hasOwn(look, "guiding") || [0, 4096, 16384, 65536].includes(look.guiding), "guiding");
     require(typeof look.floor === "boolean" &&
       typeof look.finish === "string" &&
       integer(look.part, 0xffffffff) &&

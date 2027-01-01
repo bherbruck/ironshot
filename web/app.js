@@ -173,6 +173,8 @@
     $("animationSamples").disabled = !enabled;
     if (!enabled) $("animationSamples").value = "0";
     $("bounces").disabled = !enabled;
+    $("guiding").disabled = !enabled || Number($("bounces").value) === 0;
+    $("guideHelp").hidden = $("guiding").disabled || $("guiding").value === "0";
     const lensEnabled = enabled && $("projection").selectedIndex === 0;
     for (const id of ["aperture", "focus", "pickFocus"]) $(id).disabled = !lensEnabled;
     $("lensHelp").textContent = !enabled
@@ -288,6 +290,12 @@
     cameraChanged();
   }
   function reportSamples(samples, limit) {
+    if (device && !sourceTimeline && !$("guideHelp").hidden && samples === limit) {
+      const cells = device.guiding_cells();
+      $("guideHelp").textContent = cells
+        ? `Trained ${cells} directional distributions on the CPU for this view.`
+        : "No useful directions found. Using standard sampling.";
+    }
     progress.hidden = false;
     progress.value =
       samples === limit ? `Path traced · ${limit} spp` : `Tracing · ${samples} / ${limit} spp`;
@@ -442,7 +450,10 @@
     if (!view.ortho && !quality.disabled && Number(quality.value) > 0) {
       engine.lens(view.aperture / 100, view.focus / 100);
     }
-    if (!$("bounces").disabled) device.bounces(Number($("bounces").value));
+    if (!$("bounces").disabled) {
+      device.bounces(Number($("bounces").value));
+      device.guiding(Number($("guiding").value));
+    }
   }
   function paintCpu(width, height) {
     if (cpu.width !== width) cpu.width = width;
@@ -794,6 +805,7 @@
         ev: Number($("ev").value),
         floor: $("floor").checked,
         bounces: Number($("bounces").value),
+        ...($("guiding").value !== "0" && { guiding: Number($("guiding").value) }),
         finish: baseFinish,
         part: Number(part.value),
         parts: Array.from(part.options)
@@ -1053,6 +1065,7 @@
     part.value = String(studio.part);
     syncFinish();
     $("floor").checked = studio.floor;
+    $("guiding").value = String(studio.guiding ?? 0);
     for (const field of ["light", "angle", "ev", "strength", "bounces"])
       $(field).value = studio[field];
     followCamera(state.camera);
@@ -1549,7 +1562,11 @@
     };
     $("optics").oninput = (event) => {
       optics();
-      if (event.target.id === "bounces") queueDraw();
+      if (event.target.id === "bounces" || event.target.id === "guiding") {
+        syncTracingControls();
+        $("guideHelp").textContent = "Training runs on the CPU once per view. Enable for difficult indirect light.";
+        queueDraw();
+      }
       else cameraChanged();
     };
     function startPick(kind) {

@@ -7,6 +7,7 @@ struct Lobe {
 }
 struct Evaluation { value: vec3f, pdf: f32 }
 struct Scatter { direction: vec3f, weight: vec3f, pdf: f32 }
+// @guiding var<private> surface_guide:GuideProposal;
 
 // A low-density scatter spreads a ray over a wide solid angle. Resolving
 // a narrow specular peak afterwards has high variance. Use a minimum GGX
@@ -107,6 +108,15 @@ fn visible_normal(view: vec3f, alpha: vec2f, disk: vec2f) -> vec3f {
 }
 
 fn scatter(m:Material,b:Lobe)->Scatter {
+    // Draw an independent component choice. Each branch then consumes
+    // three variates and evaluates the full BSDF, including the coat.
+    // @guiding if surface_guide.strength>0. && random()<surface_guide.strength {
+    // @guiding     let jitter=vec2f(random(),random());
+    // @guiding     let dir=guide_sample(surface_guide,random(),jitter);
+    // @guiding     let l=transpose(b.basis)*dir;
+    // @guiding     let e=evaluate(m,b,l);
+    // @guiding     return Scatter(dir,e.value*(l.z/max(e.pdf,1e-20)),e.pdf);
+    // @guiding }
     let disk=sample_disk();
     let choice=random();
     var l=vec3f(disk,sqrt(max(0.,1.-dot(disk,disk))));
