@@ -5,6 +5,8 @@
 //! attenuation over the actual traced distance. Thickness maps, vertex colors,
 //! and alpha are ignored. Both loaders evaluate rest weights and skins.
 //! Use [load_animated] for node transforms, joint motion and morph weights.
+//! [GltfOptions] selects a scene and exposes its cameras. Imported directional,
+//! point and spot lights follow their node transforms when seeking a clip.
 //! Morph deltas can be dense or sparse. Other accessors must be dense.
 //! A primitive supports up to 1024 morph targets and eight joint sets.
 //! The cumulative geometry and animation allocation budget is 128 MiB
@@ -19,6 +21,8 @@ mod images;
 mod materials;
 mod motion;
 mod obj;
+mod options;
+mod rig;
 mod scene;
 mod stl;
 mod uv;
@@ -29,6 +33,8 @@ use thiserror::Error;
 
 pub use motion::{Motion, gltf_animated, load_animated};
 pub use obj::obj;
+pub use options::{GltfOptions, GltfScene};
+pub use rig::GltfCamera;
 pub use stl::stl;
 
 #[derive(Debug, Error)]
@@ -47,6 +53,10 @@ pub enum ImportError {
     Property(&'static str),
     #[error("glTF texture needs TEXCOORD_{0}")]
     MissingUv(u32),
+    #[error("glTF scene {requested} does not exist ({available} scenes available)")]
+    Scene { requested: usize, available: usize },
+    #[error("glTF camera {requested} does not exist ({available} camera nodes available)")]
+    Camera { requested: usize, available: usize },
     #[error("glTF clip {requested} does not exist ({available} clips available)")]
     Clip { requested: usize, available: usize },
     #[error("glTF texture decode failed: {0}")]
@@ -78,11 +88,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<Scene, ImportError> {
             scene.push(Instance::new(mesh, Material::default()));
             Ok(scene)
         }
-        "glb" | "gltf" => {
-            let doc = parse(&read_gltf(path)?)?;
-            let root = directory(path);
-            scene::import(doc, |uri, len| buffers::read(root, uri, len), Some(root))
-        }
+        "glb" | "gltf" => Ok(GltfOptions::default().load(path)?.scene),
         _ => Err(ImportError::Format),
     }
 }
@@ -108,11 +114,7 @@ fn directory(path: &Path) -> &Path {
 /// Read the default (or first) scene of a self-contained GLB or glTF
 /// from memory. This function never resolves external resources.
 pub fn gltf_scene(bytes: &[u8]) -> Result<Scene, ImportError> {
-    gltf_scene_with_buffers(bytes, |_, _| {
-        Err(ImportError::Invalid(
-            "in-memory glTF must contain all buffers",
-        ))
-    })
+    Ok(GltfOptions::default().from_slice(bytes)?.scene)
 }
 
 /// Supply external geometry for a glTF scene directly from the host. The
@@ -122,7 +124,9 @@ pub fn gltf_scene_with_buffers(
     bytes: &[u8],
     external: impl FnMut(&str, usize) -> Result<Vec<u8>, ImportError>,
 ) -> Result<Scene, ImportError> {
-    scene::import(parse(bytes)?, external, None)
+    Ok(GltfOptions::default()
+        .from_slice_with_buffers(bytes, external)?
+        .scene)
 }
 
 struct Parsed {
@@ -185,6 +189,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, ImportError> {
     if raw.scenes.is_empty() {
         return Err(ImportError::Invalid("glTF has no scene"));
     }
+    rig::validate(&raw)?;
     // gltf-json 1.4's extension allowlist omits volume and the material
     // extensions we interpret. Check our set before inspecting resources
     // that may only be meaningful to an unsupported decoder.

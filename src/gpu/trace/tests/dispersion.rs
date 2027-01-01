@@ -103,7 +103,10 @@ fn centroid(frame: &Frame) -> Vec3 {
 #[test]
 #[ignore = "requires a GPU"]
 fn prism_and_nested_glass_follow_snell_at_one_wavelength_per_band() {
-    let mut tracer = GpuPathTracer::headless(256, 2).unwrap();
+    check_prism(GpuPathTracer::headless(256, 2).unwrap());
+}
+
+pub(super) fn check_prism(mut tracer: GpuPathTracer) {
     tracer.seed = 107;
     let mut frame = Frame::new(160, 1).unwrap();
     frame.enable_linear();

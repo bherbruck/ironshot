@@ -1,11 +1,15 @@
 *
 !Cargo.toml
 !Cargo.lock
+!build.rs
 !LICENSE
 !src/
 !examples/
 examples/*
-!examples/titles.rs
+!examples/*.rs
+!docs/
+docs/*
+!docs/*.md
 !examples/showreel.json
 !container/
 !dist/

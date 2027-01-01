@@ -9,6 +9,8 @@ ironshot --frames 48 --multilayer --exr-sequence --matte-samples 16 -o layers
 
 Open the [sample EXR](https://github.com/bherbruck/ironshot/releases/download/passes-preview/ironshot-passes.exr) in Blender's compositor. In a Cryptomatte node, select Image as the source, choose the file and the object layer, then pick a part. The [example matte](https://github.com/bherbruck/ironshot/releases/download/passes-preview/ironshot-matte.png) isolates `Part.1`. These files follow the [Cryptomatte specification](https://github.com/Psyop/Cryptomatte/blob/master/specification/cryptomatte_specification.pdf) for object IDs and embedded manifests.
 
+For a raw CPU trace add `--trace 32 --lighting-passes` to `--multilayer`. The [ten lighting contributions](lighting-passes.md) sum to Combined in linear RGB. This changes Emit to the sampled emission contribution. Keep denoising off when testing the sum.
+
 ## Channels
 
 The file contains one flat EXR part. All names below have a `ViewLayer.` prefix.

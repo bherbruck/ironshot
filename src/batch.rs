@@ -154,8 +154,11 @@ fn key(args: &Args, matches: &ArgMatches) -> Result<String> {
         digest.update(serde_json::to_vec(&(id, values))?);
     }
     let mut files = BTreeSet::new();
+    if let Some(path) = &args.composite {
+        files.extend(super::composite::dependencies(path)?);
+    }
     files.extend(
-        [&args.font, &args.lut, &args.hdri]
+        [&args.font, &args.lut, &args.hdri, &args.composite]
             .into_iter()
             .flatten()
             .cloned(),

@@ -72,12 +72,7 @@ struct Object {
     surface: [f32; 4],
     keys: [u32; 4],
 }
-#[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct Light {
-    direction: [f32; 4],
-    radiance: [f32; 4],
-}
+use super::light::Light;
 
 // Each pass keeps its own snapshot. Hosts can encode multiple camera views
 // in one submission without later queue writes overwriting an earlier pose.
@@ -92,7 +87,7 @@ pub(super) fn snapshot(
     let light = &scene.lighting;
     let limit = device.limits().max_storage_buffer_binding_size as usize;
     if scene.instances.len().max(1) > limit / size_of::<Object>()
-        || light.lights.len().max(1) > limit / size_of::<Light>()
+        || (light.lights.len() + light.punctual.len()).max(1) > limit / size_of::<Light>()
     {
         return Err(GpuError::Limit("storage buffer binding size"));
     }
@@ -116,7 +111,7 @@ pub(super) fn snapshot(
             profile,
             0.,
         ],
-        counts: [light.lights.len() as u32, 0, 0, 0],
+        counts: [(light.lights.len() + light.punctual.len()) as u32, 0, 0, 0],
         background: light.background.extend(1.).to_array(),
     };
     let mut objects: Vec<_> = scene
@@ -134,14 +129,7 @@ pub(super) fn snapshot(
             }
         })
         .collect();
-    let mut lights: Vec<_> = light
-        .lights
-        .iter()
-        .map(|l| Light {
-            direction: l.direction.extend(0.).to_array(),
-            radiance: l.radiance.extend(0.).to_array(),
-        })
-        .collect();
+    let mut lights = Light::delta(light);
     // A runtime-sized WGSL array must bind at least one element.
     if objects.is_empty() {
         objects.push(Object::zeroed())

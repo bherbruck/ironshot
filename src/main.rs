@@ -2,6 +2,8 @@
 mod audio;
 mod batch;
 mod blend;
+mod catalog;
+mod composite;
 mod inspect;
 mod output;
 mod plate;
@@ -19,7 +21,7 @@ use ironshot::{
     import,
     product::{Rig, ground},
     shading::Hdri,
-    trace::{AdaptiveSampling, Bvh},
+    trace::{AdaptiveSampling, Bvh, passes::LightPasses},
 };
 use std::{
     f32::consts::TAU,
@@ -87,6 +89,9 @@ struct Args {
     /// Write native surface, motion and Cryptomatte passes or authored .blend passes.
     #[arg(long)]
     multilayer: bool,
+    /// Include additive direct and indirect lighting in a raw CPU multilayer EXR.
+    #[arg(long, requires = "multilayer", conflicts_with_all=["denoise","temporal","gpu","cycles"])]
+    lighting_passes: bool,
     /// Camera samples per shutter tap for native object mattes (default 8).
     #[arg(long, requires="multilayer",value_parser=clap::value_parser!(u32).range(1..=64))]
     matte_samples: Option<u32>,
@@ -139,6 +144,12 @@ struct Args {
     /// Use a glTF animation clip (zero-based) instead of a turntable.
     #[arg(long, requires = "input", conflicts_with = "z_up")]
     clip: Option<usize>,
+    /// Select a zero-based scene within glTF or GLB.
+    #[arg(long, requires = "input")]
+    gltf_scene: Option<usize>,
+    /// Use the indexed camera in the selected glTF scene, following its animation.
+    #[arg(long, requires="input", conflicts_with_all=["z_up","ortho","zoom","pitch","bake_motion"])]
+    gltf_camera: Option<usize>,
     /// Optical zoom relative to automatic framing.
     #[arg(long, default_value_t = 1.)]
     zoom: f32,
@@ -151,6 +162,9 @@ struct Args {
     /// Use GPU rasterization or, with --trace, compute path tracing.
     #[arg(long)]
     gpu: bool,
+    /// Request experimental native hardware ray queries, falling back to GPU compute.
+    #[arg(long, requires = "gpu", conflicts_with = "cycles")]
+    ray_query: bool,
     /// Use local Blender Cycles (set IRONSHOT_BLENDER if blender is not on PATH).
     #[arg(long, conflicts_with = "bevel")]
     cycles: bool,
@@ -214,6 +228,9 @@ struct Args {
     /// Apply a display-referred 1D or 3D .cube color table.
     #[arg(long)]
     lut: Option<PathBuf>,
+    /// Apply a scene-linear compositing graph from a JSON file after titles.
+    #[arg(long, conflicts_with_all=["multilayer", "bench"])]
+    composite: Option<PathBuf>,
     /// Lens radius in scene units.
     #[arg(long, conflicts_with = "ortho")]
     aperture: Option<f32>,
@@ -293,7 +310,21 @@ impl Backend {
                     "GPU tracing allows up to 4096 paths per pixel"
                 );
                 if args.trace > 0 {
-                    let mut gpu = GpuPathTracer::headless(args.trace, args.bounces.unwrap_or(2))?;
+                    let depth = args.bounces.unwrap_or(2);
+                    let mut gpu = if args.ray_query {
+                        let tracer = GpuPathTracer::headless_with_ray_query(args.trace, depth)?;
+                        eprintln!(
+                            "Ray queries: {}",
+                            if tracer.uses_ray_query() {
+                                "hardware"
+                            } else {
+                                "unavailable, using compute traversal"
+                            }
+                        );
+                        tracer
+                    } else {
+                        GpuPathTracer::headless(args.trace, depth)?
+                    };
                     if let Some(strength) = args.glossy_filter {
                         gpu.glossy_filter = strength;
                     }
@@ -336,6 +367,17 @@ impl Backend {
     }
 
     fn draw(&mut self, scene: &Scene, cam: &Camera, target: &mut Frame, seed: u32) -> Result<()> {
+        self.render(scene, cam, target, seed, false).map(drop)
+    }
+
+    fn render(
+        &mut self,
+        scene: &Scene,
+        cam: &Camera,
+        target: &mut Frame,
+        seed: u32,
+        split: bool,
+    ) -> Result<Option<LightPasses>> {
         match self {
             Self::Cycles(renderer) => {
                 renderer.settings.seed = seed;
@@ -377,6 +419,13 @@ impl Backend {
                         },
                     );
                 }
+                if split {
+                    return Ok(Some(prepared.render_lighting(
+                        cam,
+                        target,
+                        adaptive.then(AdaptiveSampling::default),
+                    )?));
+                }
                 if *adaptive {
                     prepared.render_adaptive(cam, target, AdaptiveSampling::default());
                 } else {
@@ -384,7 +433,7 @@ impl Backend {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -410,7 +459,40 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
         !(args.gpu && args.trace == 0 && (args.studio.is_some() || args.hdri.is_some())),
         "area lights and HDRI require --trace N on GPU"
     );
-    let (mut scene, motion) = match (&args.input, args.clip) {
+    let mut authored = None;
+    let mut has_lighting = false;
+    let (mut scene, mut motion) = match (&args.input, args.clip) {
+        (Some(path), clip)
+            if args.gltf_scene.is_some()
+                || args.gltf_camera.is_some()
+                || path.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("glb") || e.eq_ignore_ascii_case("gltf")
+                }) =>
+        {
+            let loaded = import::GltfOptions {
+                scene: args.gltf_scene,
+                clip,
+            }
+            .load(path)?;
+            has_lighting = loaded.has_lighting;
+            if let Some(index) = args.gltf_camera {
+                let lens = loaded.cameras.get(index).with_context(|| {
+                    format!(
+                        "camera {index} unavailable ({} cameras in scene)",
+                        loaded.cameras.len()
+                    )
+                })?;
+                if let Some(ratio) = lens.aspect_ratio
+                    && (ratio - aspect).abs() > 1e-4
+                {
+                    eprintln!(
+                        "Using output aspect {aspect:.4} instead of glTF camera aspect {ratio:.4}"
+                    );
+                }
+                authored = Some(lens.camera);
+            }
+            (loaded.scene, loaded.motion)
+        }
         (Some(path), Some(clip)) => {
             let (scene, motion) = import::load_animated(path, clip)?;
             (scene, Some(motion))
@@ -421,11 +503,23 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
         ),
         _ => (demo::scene()?, None),
     };
-    if args.input.is_some() {
+    if args.input.is_some() && !has_lighting {
         scene.lighting.studio = Some(ironshot::Studio {
             intensity: 0.35,
             rotation: 0.,
         });
+    }
+    if args.z_up && has_lighting {
+        let transform = ironshot::cad::UpAxis::Z.matrix();
+        for sun in &mut scene.lighting.lights {
+            sun.direction = transform.transform_vector3(sun.direction);
+        }
+        for lamp in &mut scene.lighting.punctual {
+            lamp.position = transform.transform_point3(lamp.position);
+            if let Some(spot) = &mut lamp.spot {
+                spot.direction = transform.transform_vector3(spot.direction);
+            }
+        }
     }
     for part in &mut scene.instances {
         if args.z_up {
@@ -461,7 +555,9 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
         None => scene.bounds(),
     }
     .context("no visible geometry")?;
-    let mut camera = if args.input.is_some() {
+    let mut camera = if let Some(lens) = authored {
+        lens
+    } else if args.input.is_some() {
         Camera::fit(lo, hi, aspect)
     } else {
         demo::camera(aspect)
@@ -473,7 +569,9 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
         args.zoom.is_finite() && args.zoom > 0. && args.pitch.is_finite(),
         "zoom must be positive and camera angles must be finite"
     );
-    camera = camera.orbit(0., args.pitch.to_radians());
+    if authored.is_none() {
+        camera = camera.orbit(0., args.pitch.to_radians());
+    }
     if args.zoom != 1. {
         camera.projection = camera.projection.zoomed(args.zoom);
     }
@@ -485,6 +583,11 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
         camera.is_valid(),
         "invalid camera, focus distance or lens radius"
     );
+    if (args.hdri.is_some() || args.studio.is_some())
+        && let Some(clip) = &mut motion
+    {
+        clip.unbind_lights();
+    }
     if let Some(set) = args.studio {
         let rig = match set {
             Set::Strip => Rig::Strip,
@@ -502,6 +605,7 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
             .with_strength(args.strength.unwrap_or(1.))?;
         scene.lighting.hdri = Some(std::sync::Arc::new(env));
         scene.lighting.lights.clear();
+        scene.lighting.punctual.clear();
         scene.lighting.studio = None;
         scene.lighting.ambient = Vec3::ZERO;
     }
@@ -562,6 +666,14 @@ fn main() -> Result<()> {
             "--abbe requires a finite nonnegative value and native tracing or GLB output"
         );
     }
+    ensure!(
+        !args.ray_query || args.trace > 0,
+        "--ray-query needs --gpu and positive --trace samples"
+    );
+    ensure!(
+        !args.lighting_passes || args.trace > 0,
+        "--lighting-passes needs a positive --trace sample count"
+    );
     if args.multilayer {
         ensure!(
             ext.eq_ignore_ascii_case("exr") || args.exr_sequence,
@@ -636,6 +748,11 @@ fn main() -> Result<()> {
     );
     let wav = ext.eq_ignore_ascii_case("wav");
     ensure!(
+        args.composite.is_none() || !(save_blend || save_glb || wav),
+        "a compositing graph requires rendered output"
+    );
+    let graph = args.composite.as_deref().map(composite::read).transpose()?;
+    ensure!(
         args.lufs.is_none()
             || ((!args.sound.is_empty() || !args.audio.is_empty())
                 && (wav || ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov"))
@@ -673,7 +790,16 @@ fn main() -> Result<()> {
     let pose = |scene: &mut Scene, time: Duration| -> Result<Camera> {
         let phase = (time.as_secs_f64() / period).fract() as f32;
         if let Some(clip) = &motion {
-            clip.try_pose(scene, phase * clip.duration())?;
+            let seconds = phase * clip.duration();
+            clip.try_pose(scene, seconds)?;
+            if let Some(index) = args.gltf_camera {
+                let mut lens = clip.camera_at(index, seconds)?;
+                lens.lens_radius = base.lens_radius;
+                lens.focus_distance = base.focus_distance;
+                return Ok(lens);
+            }
+            Ok(base)
+        } else if args.gltf_camera.is_some() {
             Ok(base)
         } else if args.input.is_some() {
             Ok(base.orbit(TAU * phase, 0.))
@@ -778,6 +904,7 @@ fn main() -> Result<()> {
         args.frames
     };
     if grade
+        || graph.is_some()
         || title.is_some()
         || project.is_some()
         || args.denoise
@@ -813,7 +940,12 @@ fn main() -> Result<()> {
         }
         let start = Instant::now();
         let seed = if args.temporal { index as u32 } else { 0 };
-        let mut draw = |time: Duration, target: &mut Frame| -> Result<()> {
+        let mut lights = if args.lighting_passes && exposure.is_some() {
+            Some(LightPasses::new([args.width, args.height])?)
+        } else {
+            None
+        };
+        let mut draw = |(time, weight): (Duration, f32), target: &mut Frame| -> Result<()> {
             if let Some(edit) = &mut project {
                 return edit.render(&mut renderer, time, target, seed);
             }
@@ -821,12 +953,19 @@ fn main() -> Result<()> {
             if motion.is_some() {
                 scene.validate()?;
             }
-            renderer.draw(&scene, &cam, target, seed)?;
+            let split = renderer.render(&scene, &cam, target, seed, args.lighting_passes)?;
             if let Some((stage, plate, id)) = &mut clean {
                 renderer.draw(stage, &cam, plate, seed)?;
                 target.shadow_matte(*id, plate)?;
             } else if args.transparent && !args.cycles {
                 target.holdout(|id| id == 0);
+            }
+            if let Some(sample) = split {
+                if let Some(total) = &mut lights {
+                    total.accumulate(&sample, target, weight)?;
+                } else {
+                    lights = Some(sample);
+                }
             }
             Ok(())
         };
@@ -834,11 +973,11 @@ fn main() -> Result<()> {
             exposure.try_render(
                 &mut frame,
                 &lighting,
-                shutter.samples(rate, index),
+                shutter.samples(rate, index).map(|tap| (tap, tap.1)),
                 &mut draw,
             )
         } else {
-            draw(rate.time(index), &mut frame)
+            draw((rate.time(index), 1.), &mut frame)
         }
         .with_context(|| format!("rendering frame {index}"))?;
         if args.temporal || (args.denoise && !args.cycles && project.is_none()) {
@@ -856,6 +995,9 @@ fn main() -> Result<()> {
         }
         if let Some(title) = &title {
             title.draw(&mut frame, &lighting, 1.)?;
+        }
+        if let Some(graph) = &graph {
+            graph.apply(&mut frame, &lighting, rate.time(index))?;
         }
         if grade {
             post.apply(
@@ -916,7 +1058,7 @@ fn main() -> Result<()> {
                 &views,
                 args.matte_samples.unwrap_or(8),
             )?;
-            out.layers(&frame, index, &passes)?;
+            out.layers(&frame, index, &passes, lights.as_ref())?;
         } else {
             out.write(&frame, index, args.fps)?;
         }

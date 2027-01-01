@@ -12,6 +12,7 @@
 //! eight bytes per textured triangle corner (24 with authored tangents).
 //! Instances share data across frames, including animated poses.
 mod atlas;
+mod light;
 mod meshes;
 mod pipeline;
 mod preview;

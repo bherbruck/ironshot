@@ -19,7 +19,7 @@ fn cards(ray:Ray,far:f32,pdf:f32,absorption:vec3f)->vec3f {
     var sum=vec3f(0.);
     for(var i=0u;i<globals.counts.x;i++){
         let light=lights[i];
-        if light.direction.w==0. {continue;}
+        if light.direction.w<=0. {continue;}
         let projected=projected_area(light,ray.d);
         if projected<=0. {continue;}
         let area=cross(light.u.xyz,light.v.xyz);
@@ -72,6 +72,7 @@ fn direct(s:Surface,m:Material,b:Lobe)->vec3f {
         var l=light.direction.xyz;
         var distance_to_light=FAR;
         var pdf=0.;
+        var intensity=light.radiance.rgb;
         if light.direction.w>0. {
             let point=l+light.u.xyz*(random()-0.5)+light.v.xyz*(random()-0.5);
             let opposite=s.through && dot(s.geo,point-s.origin)<0.;
@@ -83,8 +84,17 @@ fn direct(s:Surface,m:Material,b:Lobe)->vec3f {
             let projected=projected_area(light,l);
             if projected<=0. {continue;}
             pdf=r2/projected;
+        } else if light.direction.w<0. {
+            let opposite=s.through && dot(s.geo,l-s.origin)<0.;
+            let delta=l-select(s.origin,s.other,opposite);
+            distance_to_light=length(delta);
+            if distance_to_light<=1e-10 {continue;}
+            l=delta/distance_to_light;
+            let gain=punctual_gain(light,l,distance_to_light);
+            if gain<=0. {continue;}
+            intensity*=gain;
         }
-        result+=light.radiance.rgb*light_transfer(s,m,b,l,distance_to_light,pdf,MISS);
+        result+=intensity*light_transfer(s,m,b,l,distance_to_light,pdf,MISS);
     }
     return result;
 }

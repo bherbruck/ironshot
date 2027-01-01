@@ -4,10 +4,12 @@
 mod environment;
 mod grade;
 mod material;
+mod punctual;
 mod studio;
 pub use environment::{AreaLight, Hdri, HdriError};
 pub use grade::{ToneMap, srgb};
 pub use material::Material;
+pub use punctual::{PunctualLight, Spot};
 pub use studio::Studio;
 
 use glam::{Vec2, Vec3};
@@ -47,6 +49,8 @@ impl DirectionalLight {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lighting {
     pub lights: Vec<DirectionalLight>,
+    /// Point and spot sources in world space.
+    pub punctual: Vec<PunctualLight>,
     /// Finite radiance cards in world space.
     pub areas: Vec<AreaLight>,
     /// Additional environment radiance, independent of the camera backdrop.
@@ -66,6 +70,7 @@ impl Default for Lighting {
     fn default() -> Self {
         Self {
             areas: Vec::new(),
+            punctual: Vec::new(),
             hdri: None,
             lights: vec![
                 DirectionalLight::new(Vec3::new(-0.7, 1.0, 0.65), Vec3::new(3.6, 3.4, 3.1)),
@@ -87,6 +92,7 @@ impl Lighting {
             && radiance_valid(self.ambient)
             && self.studio.is_none_or(|s| s.is_valid())
             && self.areas.iter().all(AreaLight::is_valid)
+            && self.punctual.iter().all(PunctualLight::is_valid)
             && self.hdri.as_ref().is_none_or(|h| h.is_valid())
             && self.exposure.is_finite()
             && self.exposure.exp2().is_finite()
@@ -187,7 +193,11 @@ impl Lighting {
     #[inline]
     pub fn shade_at(&self, material: &Material, position: Vec3, normal: Vec3, view: Vec3) -> Vec3 {
         let mut rgb = material.emission + self.indirect(material, normal, view);
-        for light in &self.lights {
+        for light in self.lights.iter().copied().chain(
+            self.punctual
+                .iter()
+                .filter_map(|l| l.sample(position).map(|(s, _)| s)),
+        ) {
             let cosine = normal.dot(light.direction);
             if cosine > 0.0 {
                 rgb += material.brdf(normal, view, light.direction) * light.radiance * cosine;

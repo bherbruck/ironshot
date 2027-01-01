@@ -20,7 +20,7 @@ render model.obj --frames 4 -o turntable.gif
 file "$tmp/turntable.gif" | grep -F 'GIF image data' | grep -F '128 x 72'
 render --trace 4 --studio strip --denoise --transparent -o plate.exr
 test -s "$tmp/plate.exr"
-render --at 19 --multilayer -o layers.exr
+render --at 19 --multilayer --trace 3 --lighting-passes -o layers.exr
 printf '%s\n' '{"tracks":[[{"plate":"layers.exr","exr_pass":"ViewLayer.DiffCol","start":0,"end":1}]]}' > "$tmp/grade.json"
 render --project grade.json -o composite.png
 test -s "$tmp/composite.png"
@@ -33,6 +33,7 @@ test "$(wc -l < "$tmp/frames.jsonl")" -eq 4
 inspect() {
     docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" "$@"
 }
+inspect catalog Camera::fit --limit 1 | grep -F 'ironshot::Camera::fit'
 inspect measure test.png test.png --max-mae 0 | grep -F '"pass":true'
 inspect qa frames --loop | grep -F '"pass":true'
 render --frames 4 --shard 2/2 -o split

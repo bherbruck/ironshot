@@ -21,6 +21,7 @@ struct Clip {
 pub(super) struct Animation {
     bytes: Vec<u8>,
     clips: Vec<Clip>,
+    scene: usize,
     pub index: usize,
     pub motion: import::Motion,
 }
@@ -39,17 +40,40 @@ impl Animation {
             .get(index)
             .ok_or("Unknown animation clip.")?
             .valid?;
-        import::gltf_animated(&self.bytes, index).map_err(|e| e.to_string())
+        let model = import::GltfOptions {
+            scene: Some(self.scene),
+            clip: Some(index),
+        }
+        .from_slice(&self.bytes)
+        .map_err(|e| e.to_string())?;
+        Ok((model.scene, model.motion.ok_or("Missing animation clip.")?))
     }
+}
+
+#[derive(Default)]
+pub(super) struct Rig {
+    pub scenes: Vec<String>,
+    pub scene: Option<usize>,
+    pub cameras: Vec<import::GltfCamera>,
+    pub camera: Option<usize>,
+    pub has_lighting: bool,
+    pub studio: bool,
+}
+
+pub(super) struct Model {
+    pub scene: Scene,
+    pub motion: Option<Animation>,
+    pub rig: Rig,
 }
 
 #[cfg(test)]
 fn load(name: &str, bytes: &[u8]) -> Result<Scene, String> {
-    open(name, bytes).map(|(scene, _)| scene)
+    open(name, bytes, None).map(|model| model.scene)
 }
 
-pub(super) fn open(name: &str, bytes: &[u8]) -> Result<(Scene, Option<Animation>), String> {
+pub(super) fn open(name: &str, bytes: &[u8], selected: Option<usize>) -> Result<Model, String> {
     let mut motion = None;
+    let mut rig = Rig::default();
     if bytes.is_empty() {
         return Err("The model file is empty.".into());
     }
@@ -62,22 +86,38 @@ pub(super) fn open(name: &str, bytes: &[u8]) -> Result<(Scene, Option<Animation>
         .unwrap_or_default();
     let mut scene = match extension.as_str() {
         "glb" | "gltf" => {
-            let clips = check_gltf(bytes)?;
+            let (clips, scenes) = check_gltf(bytes)?;
             if let Some(first) = clips.first() {
                 first.valid?;
-                let (scene, clip) = import::gltf_animated(bytes, 0).map_err(|e| e.to_string())?;
+            }
+            let model = import::GltfOptions {
+                scene: selected,
+                clip: (!clips.is_empty()).then_some(0),
+            }
+            .from_slice(bytes)
+            .map_err(|e| e.to_string())?;
+            if let Some(clip) = model.motion {
                 motion = Some(Animation {
                     bytes: bytes.to_vec(),
                     clips,
+                    scene: model.index,
                     index: 0,
                     motion: clip,
                 });
-                scene
-            } else {
-                import::gltf_scene(bytes).map_err(|e| e.to_string())?
             }
+            rig = Rig {
+                scenes,
+                scene: Some(model.index),
+                cameras: model.cameras,
+                has_lighting: model.has_lighting,
+                ..Default::default()
+            };
+            model.scene
         }
         "obj" | "stl" => {
+            if selected.is_some() {
+                return Err("Only glTF files have scene indices.".into());
+            }
             let mesh = if extension == "obj" {
                 let text =
                     std::str::from_utf8(bytes).map_err(|_| "OBJ files must use UTF-8 text.")?;
@@ -106,19 +146,21 @@ pub(super) fn open(name: &str, bytes: &[u8]) -> Result<(Scene, Option<Animation>
         }
         _ => return Err("Choose a GLB, self-contained glTF, OBJ or STL file.".into()),
     };
-    scene.lighting.background = Vec3::new(0.009, 0.015, 0.027);
-    scene.lighting.ambient = Vec3::new(0.055, 0.064, 0.083);
-    scene.lighting.studio = Some(Studio {
-        intensity: 0.36,
-        rotation: 0.0,
-    });
+    if !rig.has_lighting {
+        scene.lighting.background = Vec3::new(0.009, 0.015, 0.027);
+        scene.lighting.ambient = Vec3::new(0.055, 0.064, 0.083);
+        scene.lighting.studio = Some(Studio {
+            intensity: 0.36,
+            rotation: 0.0,
+        });
+    }
     scene.validate().map_err(|e| e.to_string())?;
     let (lo, hi) = scene.bounds().ok_or("The model has no visible geometry.")?;
     let diagonal = (hi - lo).length();
     if !diagonal.is_finite() || diagonal == 0.0 {
         return Err("The model must have finite, nonzero dimensions.".into());
     }
-    Ok((scene, motion))
+    Ok(Model { scene, motion, rig })
 }
 
 // OBJ expands every face corner into a vertex, even for repeated indices.
@@ -148,7 +190,7 @@ fn check_obj(text: &str) -> Result<(), String> {
 
 // Check expanded geometry before asking the shared importer to allocate it.
 // Count every declared node, including nodes outside the default scene.
-fn check_gltf(bytes: &[u8]) -> Result<Vec<Clip>, String> {
+fn check_gltf(bytes: &[u8]) -> Result<(Vec<Clip>, Vec<String>), String> {
     use gltf::json::{Root, validation::Checked};
     let doc = if bytes.starts_with(b"glTF") {
         let word = bytes.get(8..12).ok_or("Incomplete GLB header.")?;
@@ -161,7 +203,10 @@ fn check_gltf(bytes: &[u8]) -> Result<Vec<Clip>, String> {
         Root::from_slice(bytes)
     }
     .map_err(|e| e.to_string())?;
-    if doc.nodes.len() > MAX_PARTS * 4 {
+    if doc.nodes.len() > MAX_PARTS * 4
+        || doc.scenes.len() > MAX_PARTS
+        || doc.animations.len() > MAX_PARTS
+    {
         return Err(COMPLEX.into());
     }
     let mut remaining = MAX_BYTES as u64;
@@ -228,7 +273,21 @@ fn check_gltf(bytes: &[u8]) -> Result<Vec<Clip>, String> {
         }
         Ok(())
     };
-    Ok(doc
+    let scenes = doc
+        .scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| {
+            scene
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Scene {}", index + 1))
+        })
+        .collect();
+    let clips = doc
         .animations
         .iter()
         .enumerate()
@@ -242,7 +301,8 @@ fn check_gltf(bytes: &[u8]) -> Result<Vec<Clip>, String> {
                 .unwrap_or_else(|| format!("Clip {}", index + 1)),
             valid: validate(clip),
         })
-        .collect())
+        .collect();
+    Ok((clips, scenes))
 }
 
 #[cfg(test)]
@@ -310,15 +370,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clips_seek_with_a_fixed_camera_and_switch_without_losing_materials() {
+    fn animated_model() -> String {
         let bin: Vec<_> = [
             0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 4., 0., 0.,
         ]
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-        let json = JSON.replace("\"byteLength\":36", "\"byteLength\":68")
+        JSON.replace("\"byteLength\":36", "\"byteLength\":68")
             .replacen("\"byteLength\":68", &format!("\"byteLength\":68,\"uri\":\"data:application/octet-stream;base64,{}\"", STANDARD.encode(bin)), 1)
             .replace(r#"}],
         "materials""#, r#"},
@@ -326,7 +385,56 @@ mod tests {
         {"bufferView":0,"byteOffset":44,"componentType":5126,"type":"VEC3","count":2}],
         "animations":[{"name":"Slide","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2}]},
         {"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2,"interpolation":"STEP"}]}],
-        "materials""#);
+        "materials""#)
+    }
+    #[test]
+    fn imported_camera_and_lights_follow_the_active_clip_and_reset_after_studio_changes() {
+        let json = animated_model();
+        let view = super::super::View {
+            aspect: 1.,
+            yaw: 0.,
+            pitch: 0.,
+            zoom: 1.,
+            ortho: false,
+        };
+        let rigged = json.replace(
+            r#""nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}]"#,
+            r#""nodes":[{"mesh":0,"children":[1,2]},
+                {"camera":0,"translation":[0,0,4]},
+                {"extensions":{"KHR_lights_punctual":{"light":0}},"translation":[1,2,3]}],
+            "extensionsUsed":["KHR_lights_punctual"],
+            "extensions":{"KHR_lights_punctual":{"lights":[{"type":"point","intensity":12}]}},
+            "cameras":[{"name":"Dolly","type":"perspective","perspective":{"yfov":1,"znear":0.1,"zfar":100}}],
+            "scenes":[{"nodes":[0]},{"name":"Detail","nodes":[0]}]"#
+        );
+        let mut model =
+            super::super::Shot::open_scene("rig.gltf", rigged.as_bytes(), Some(1)).unwrap();
+        assert_eq!(model.rig.scene, Some(1));
+        assert_eq!(model.rig.scenes, ["Scene 1", "Detail"]);
+        assert_eq!(model.rig.cameras[0].name.as_deref(), Some("Dolly"));
+        assert!(model.rig.has_lighting);
+        model.select_camera(Some(0)).unwrap();
+        assert!(model.select_camera(Some(1)).is_err());
+        assert_eq!(model.sample(0.5, view).eye, Vec3::new(2., 0., 4.));
+        assert_eq!(
+            model.scene.lighting.punctual[0].position,
+            Vec3::new(3., 2., 3.)
+        );
+        model.look("original", "warm", 0., 0., false, 1.).unwrap();
+        assert_eq!(model.sample(1., view).eye.x, 4.);
+        assert!(model.scene.lighting.punctual.is_empty());
+        model
+            .look("original", "original", 0., 0., false, 1.)
+            .unwrap();
+        model.sample(0., view);
+        assert_eq!(
+            model.scene.lighting.punctual[0].position,
+            Vec3::new(1., 2., 3.)
+        );
+    }
+    #[test]
+    fn clips_seek_with_a_fixed_camera_and_switch_without_losing_materials() {
+        let json = animated_model();
         let mut shot = super::super::Shot::open("move.gltf", json.as_bytes()).unwrap();
         let view = super::super::View {
             aspect: 1.,

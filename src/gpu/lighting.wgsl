@@ -121,7 +121,23 @@ fn studio_reflection(m: Material, n: vec3f, v: vec3f, f0: vec3f) -> vec3f {
     return color * globals.studio.x;
 }
 
-fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32) -> vec3f {
+// Inverse-square attenuation with a finite quartic cutoff and squared
+// angular ramp. The direction here runs from the surface to the light.
+fn punctual_gain(light: Light, l: vec3f, r: f32) -> f32 {
+    var gain = 1. / (r * r);
+    if light.radiance.w > 0. {
+        if r >= light.radiance.w { return 0.; }
+        let x = r / light.radiance.w;
+        gain *= 1. - (x*x)*(x*x);
+    }
+    if light.v.x > 0. {
+        let t = clamp((-dot(light.u.xyz, l) - light.u.w) / light.v.x, 0., 1.);
+        gain *= t*t;
+    }
+    return gain;
+}
+
+fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f) -> vec3f {
     let f = dielectric(m.surface.x);
     let f0 = mix(vec3f(f), m.albedo.rgb, m.albedo.w);
     let weight = transmission * (1.0 - m.albedo.w);
@@ -145,10 +161,19 @@ fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32) -> vec3f {
     diffuse.albedo = vec4f(m.albedo.rgb * (1.0 - transmission), m.albedo.w);
     var rgb = m.emission.rgb + indirect;
     for (var i = 0u; i < globals.counts.x; i++) {
-        let l = lights[i].direction.xyz;
+        let light = lights[i];
+        var l = light.direction.xyz;
+        var intensity = light.radiance.rgb;
+        if light.direction.w < 0. {
+            let delta = l - position;
+            let r = length(delta);
+            if r <= 1e-10 { continue; }
+            l = delta / r;
+            intensity *= punctual_gain(light, l, r);
+        }
         let cosine = dot(n, l);
         if cosine > 0.0 {
-            rgb += brdf(diffuse, n, v, l, f0) * lights[i].radiance.rgb * cosine;
+            rgb += brdf(diffuse, n, v, l, f0) * intensity * cosine;
         }
     }
     return rgb;

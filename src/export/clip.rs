@@ -1,5 +1,6 @@
 //! Bake transform animation while sharing all static vertex and material data.
-use super::{Buffers, ExportError, Scene, Value, encode_scene, json, requires_baking};
+use super::{Buffers, ExportError, Scene, Value, encode_scene, json, requires_baking, rig};
+use crate::import::GltfCamera;
 use glam::Quat;
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ struct Keys {
 #[derive(Clone, Debug)]
 pub struct TransformClip {
     base: Scene,
+    cameras: Option<Vec<GltfCamera>>,
     tracks: Vec<Keys>,
     fps: u32,
 }
@@ -23,19 +25,37 @@ pub struct TransformClip {
 impl TransformClip {
     /// Capture the first pose.
     pub fn new(scene: &Scene, fps: u32) -> Result<Self, ExportError> {
+        Self::start(scene, None, fps)
+    }
+
+    /// Capture visible parts, cameras and directional, point and spot lights.
+    /// Use [Self::push_with_cameras] for each subsequent pose.
+    pub fn new_with_cameras(
+        scene: &Scene,
+        cameras: &[GltfCamera],
+        fps: u32,
+    ) -> Result<Self, ExportError> {
+        Self::start(scene, Some(cameras), fps)
+    }
+
+    fn start(scene: &Scene, cameras: Option<&[GltfCamera]>, fps: u32) -> Result<Self, ExportError> {
         if !(1..=240).contains(&fps) {
             return Err(ExportError::Animation);
         }
         let n = scene.instances.iter().filter(|p| p.visible).count();
+        let n = n + cameras.map_or(0, |views| {
+            views.len() + scene.lighting.lights.len() + scene.lighting.punctual.len()
+        });
         if n == 0 {
             return Err(ExportError::Empty);
         }
         let mut result = Self {
             base: scene.clone(),
+            cameras: cameras.map(<[_]>::to_vec),
             tracks: vec![Keys::default(); n],
             fps,
         };
-        result.push(scene)?;
+        result.append(scene, cameras)?;
         Ok(result)
     }
     pub fn fps(&self) -> u32 {
@@ -50,10 +70,24 @@ impl TransformClip {
 
     /// Append one pose. Deformed meshes and shear require a different representation.
     pub fn push(&mut self, scene: &Scene) -> Result<(), ExportError> {
+        self.append(scene, None)
+    }
+
+    /// Append one complete pose in the original order. Lens and photometric
+    /// settings must stay constant. Camera and light transforms can animate.
+    pub fn push_with_cameras(
+        &mut self,
+        scene: &Scene,
+        cameras: &[GltfCamera],
+    ) -> Result<(), ExportError> {
+        self.append(scene, Some(cameras))
+    }
+
+    fn append(&mut self, scene: &Scene, cameras: Option<&[GltfCamera]>) -> Result<(), ExportError> {
         scene.validate()?;
         let original = self.base.instances.iter().filter(|p| p.visible);
         let now = scene.instances.iter().filter(|p| p.visible);
-        if now.clone().count() != self.tracks.len()
+        if now.clone().count() != original.clone().count()
             || self.tracks[0].translations.len() >= 1_000_001
         {
             return Err(ExportError::Animation);
@@ -79,6 +113,15 @@ impl TransformClip {
             }
             transforms.push((scale, rot.normalize(), t));
         }
+        match (&self.cameras, cameras) {
+            (None, None) => {}
+            (Some(base), Some(views))
+                if rig::compatible(&self.base.lighting, &scene.lighting, base, views) =>
+            {
+                transforms.extend(rig::poses(&scene.lighting, views)?);
+            }
+            _ => return Err(ExportError::Animation),
+        }
         for (keys, (scale, mut rot, t)) in self.tracks.iter_mut().zip(transforms) {
             if let Some(q) = keys.rotations.last()
                 && rot.dot(Quat::from_array(*q)) < 0.
@@ -93,7 +136,7 @@ impl TransformClip {
     }
 
     pub fn glb(&self) -> Result<Vec<u8>, ExportError> {
-        encode_scene(&self.base, Some(self))
+        encode_scene(&self.base, self.cameras.as_deref(), Some(self))
     }
 
     pub(super) fn write(&self, doc: &mut Value, data: &mut Buffers) -> Result<(), ExportError> {

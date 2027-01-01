@@ -14,6 +14,8 @@ use std::{
 
 #[derive(Debug, Clone, Subcommand)]
 pub(super) enum Command {
+    /// Search the Rust API, controls, example call sites and guides without a checkout.
+    Catalog(crate::catalog::Search),
     /// Measure a world-space gap between two picking IDs in an assembly.
     Clearance {
         file: PathBuf,
@@ -94,6 +96,7 @@ fn numbered(path: &Path) -> Option<(u64, String)> {
 impl Command {
     pub fn run(self) -> Result<()> {
         match self {
+            Self::Catalog(search) => return search.run(),
             Self::Clearance {
                 file,
                 a,

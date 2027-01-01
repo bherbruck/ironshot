@@ -208,6 +208,18 @@ fn describe(scene: &Scene, c: &Camera, size: [u32; 2], s: &Settings, save: bool)
         Projection::Perspective { fov_y } => (false, 2. * (fov_y * 0.5).tan()),
         Projection::Orthographic { height } => (true, height),
     };
+    let punctual = l
+        .punctual
+        .iter()
+        .map(|light| {
+            json!({
+                "position": xyz(light.position),
+                "intensity": light.intensity.to_array(),
+                "range": light.range,
+                "cone": light.spot.map(|s| (xyz(s.direction), s.inner, s.outer)),
+            })
+        })
+        .collect::<Vec<_>>();
     let suns = l
         .lights
         .iter()
@@ -245,7 +257,7 @@ fn describe(scene: &Scene, c: &Camera, size: [u32; 2], s: &Settings, save: bool)
         "transparent":s.transparent, "eye":xyz(c.eye),"up":xyz(c.up),"forward":xyz(c.forward()),
         "near":c.near,"far":c.far,"ortho":ortho,"extent":extent,"radius":c.lens_radius,
         "focus":c.focus_distance.unwrap_or_else(||c.eye.distance(c.target)),
-        "suns":suns,"areas":areas,"materials":parts,"background":l.background.to_array(),
+        "suns":suns,"punctual":punctual,"areas":areas,"materials":parts,"background":l.background.to_array(),
         "ambient":l.ambient.to_array(),"dome":l.hdri.is_some()||l.studio.is_some(),"exposure":l.exposure
     })
 }

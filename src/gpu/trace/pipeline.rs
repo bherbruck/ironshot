@@ -65,7 +65,7 @@ impl Globals {
             ],
             background: light.background.extend(1.).into(),
             counts: [
-                (light.lights.len() + light.areas.len()) as u32,
+                (light.lights.len() + light.punctual.len() + light.areas.len()) as u32,
                 world.node_count,
                 settings.bounces,
                 settings.seed,
@@ -87,6 +87,7 @@ impl Globals {
 }
 
 pub(super) struct Pipelines {
+    pub ray_query: bool,
     module: wgpu::ShaderModule,
     integrate: wgpu::ComputePipeline,
     spectral: OnceLock<wgpu::ComputePipeline>,
@@ -117,35 +118,44 @@ impl Pipelines {
         })
     }
 
-    pub fn new(device: &Device, queue: &wgpu::Queue) -> Self {
+    pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
+        let traversal = match ray_query {
+            #[cfg(not(target_arch = "wasm32"))]
+            true => include_str!("query.wgsl"),
+            _ => include_str!("bvh.wgsl"),
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot path tracing"),
             source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("geometry.wgsl"),
-                    "\n",
-                    include_str!("../lighting.wgsl"),
-                    "\n",
-                    include_str!("atlas.wgsl"),
-                    "\n",
-                    include_str!("../sampler.wgsl"),
-                    "\n",
-                    include_str!("scatter.wgsl"),
-                    "\n",
-                    include_str!("dispersion.wgsl"),
-                    "\n",
-                    include_str!("bsdf.wgsl"),
-                    "\n",
-                    include_str!("glass.wgsl"),
-                    "\n",
-                    include_str!("cards.wgsl"),
-                    "\n",
-                    include_str!("importance.wgsl"),
-                    "\n",
-                    include_str!("emitters.wgsl"),
-                    "\n",
-                    include_str!("integrate.wgsl")
-                )
+                [
+                    traversal,
+                    concat!(
+                        include_str!("geometry.wgsl"),
+                        "\n",
+                        include_str!("../lighting.wgsl"),
+                        "\n",
+                        include_str!("atlas.wgsl"),
+                        "\n",
+                        include_str!("../sampler.wgsl"),
+                        "\n",
+                        include_str!("scatter.wgsl"),
+                        "\n",
+                        include_str!("dispersion.wgsl"),
+                        "\n",
+                        include_str!("bsdf.wgsl"),
+                        "\n",
+                        include_str!("glass.wgsl"),
+                        "\n",
+                        include_str!("cards.wgsl"),
+                        "\n",
+                        include_str!("importance.wgsl"),
+                        "\n",
+                        include_str!("emitters.wgsl"),
+                        "\n",
+                        include_str!("integrate.wgsl")
+                    ),
+                ]
+                .concat()
                 .into(),
             ),
         });
@@ -208,6 +218,7 @@ impl Pipelines {
             )
             .create_view(&Default::default());
         Self {
+            ray_query,
             module,
             integrate,
             spectral: OnceLock::new(),
@@ -263,7 +274,10 @@ impl Pipelines {
                         entry(0, &uniform),
                         entry(1, &world.objects),
                         entry(2, &world.lights),
-                        entry(3, &world.nodes),
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: world.acceleration.binding(),
+                        },
                         entry(4, &world.triangles),
                         entry(5, &image.sum),
                         entry(6, &image.picks),

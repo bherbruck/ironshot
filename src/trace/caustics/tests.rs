@@ -180,6 +180,56 @@ fn area_source_focus_and_blockers() {
 }
 
 #[test]
+fn point_photon_flux_matches_solid_angle_and_respects_spot_orientation() {
+    use crate::shading::{PunctualLight, Spot};
+    use crate::trace::passes::LightPass;
+
+    let mut scene = studio(false, 1.0, 1.0);
+    scene.lighting.lights.clear();
+    let intensity = Vec3::new(1.0, 2.0, 4.0);
+    scene
+        .lighting
+        .punctual
+        .push(PunctualLight::point(4.0 * Vec3::Z, intensity));
+    // The square subtends a known solid angle at the point source.
+    // Index-matched glass leaves all transmitted photons on the floor.
+    let d = 4.0_f32 - 1.75;
+    let omega = 4.0 * (1.0 / (d * (d * d + 2.0).sqrt())).atan();
+    let prepared = prepare(&scene, 8192, 0.35);
+    let flux = prepared
+        .caustics
+        .as_ref()
+        .unwrap()
+        .points
+        .iter()
+        .map(|p| p.flux)
+        .sum::<Vec3>();
+    assert!(
+        (flux / (intensity * omega)).abs_diff_eq(Vec3::ONE, 0.025),
+        "{flux:?}"
+    );
+    let camera = Camera {
+        eye: Vec3::new(4., 0., 0.8),
+        target: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut frame = Frame::new(1, 1).unwrap();
+    let pass = prepared
+        .render_lighting(&camera, &mut frame, None)
+        .unwrap()
+        .pixels()[0];
+    assert!(pass[LightPass::DiffuseIndirect].x > 0.0);
+    assert_eq!(pass[LightPass::DiffuseDirect], Vec3::ZERO);
+    assert!(pass.beauty().abs_diff_eq(frame.linear[0], 1e-6));
+    scene.lighting.punctual[0].spot = Some(Spot {
+        direction: Vec3::Z,
+        inner: 0.1,
+        outer: 0.2,
+    });
+    assert_eq!(prepare(&scene, 128, 0.35).caustic_photons(), 0);
+}
+
+#[test]
 fn area_paths_are_not_counted_again_after_refraction() {
     check_refraction(false);
 }

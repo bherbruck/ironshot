@@ -44,14 +44,7 @@ struct Object {
     maps: [u32; 4],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Light {
-    direction: [f32; 4],
-    radiance: [f32; 4],
-    u: [f32; 4],
-    v: [f32; 4],
-}
+use crate::gpu::light::Light;
 
 fn build(nodes: &mut Vec<Node>, triangles: &mut [Triangle], first: u32) {
     let mut lo = Vec3::splat(f32::INFINITY);
@@ -84,9 +77,25 @@ fn build(nodes: &mut Vec<Node>, triangles: &mut [Triangle], first: u32) {
     nodes[slot].end = nodes.len() as u32;
 }
 
+pub(super) enum Acceleration {
+    Bvh(Buffer),
+    #[cfg(not(target_arch = "wasm32"))]
+    RayQuery(super::hardware::Hardware),
+}
+
+impl Acceleration {
+    pub fn binding(&self) -> wgpu::BindingResource<'_> {
+        match self {
+            Self::Bvh(buffer) => buffer.as_entire_binding(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::RayQuery(hardware) => hardware.tlas.as_binding(),
+        }
+    }
+}
+
 pub(super) struct World {
     scene: Scene,
-    pub nodes: Buffer,
+    pub acceleration: Acceleration,
     pub triangles: Buffer,
     pub objects: Buffer,
     pub lights: Buffer,
@@ -146,6 +155,7 @@ impl World {
         same(&a.hdri, &b.hdri)
             && a.areas == b.areas
             && a.lights == b.lights
+            && a.punctual == b.punctual
             && a.background == b.background
             && a.ambient == b.ambient
             && a.studio == b.studio
@@ -172,6 +182,7 @@ impl World {
         queue: &wgpu::Queue,
         scene: &Scene,
         previous: Option<&Self>,
+        ray_query: bool,
     ) -> Result<Self, GpuError> {
         let mut triangles = Vec::new();
         let mut objects = Vec::new();
@@ -218,11 +229,19 @@ impl World {
                     indices.map(|j| model.transform_point3(mesh.positions()[j as usize]));
                 let (e, f) = (b - p, c - p);
                 if !e.cross(f).length_squared().is_normal() {
+                    if ray_query {
+                        // Hardware ignores degenerate faces, but still
+                        // counts their slots in the mesh primitive index.
+                        triangles.push(Triangle::zeroed());
+                    }
                     continue;
                 }
                 let mut normals = mesh.normals().map_or([[0.; 4]; 3], |ns| {
                     indices.map(|j| (normal * ns[j as usize]).extend(0.).into())
                 });
+                if ray_query && mirrored {
+                    normals[2][3] = 1.;
+                }
                 if m.emission.max_element() > 0. {
                     let cells = emission.push(inst, indices, 0.5 * e.cross(f).length())?;
                     // These spare lanes follow the triangle through BVH sorting.
@@ -242,9 +261,24 @@ impl World {
             }
         }
         let mut nodes = Vec::new();
-        if !triangles.is_empty() {
-            build(&mut nodes, &mut triangles, 0);
-        }
+        let acceleration = match ray_query {
+            #[cfg(not(target_arch = "wasm32"))]
+            true => {
+                let cache = match previous.map(|w| &w.acceleration) {
+                    Some(Acceleration::RayQuery(hardware)) => Some(hardware),
+                    _ => None,
+                };
+                Acceleration::RayQuery(super::hardware::Hardware::build(
+                    device, queue, scene, cache,
+                )?)
+            }
+            _ => {
+                if !triangles.is_empty() {
+                    build(&mut nodes, &mut triangles, 0);
+                }
+                Acceleration::Bvh(upload(device, "trace BVH", &nodes)?)
+            }
+        };
         let emitters = emission.upload(
             device,
             queue,
@@ -253,22 +287,7 @@ impl World {
                 side: t.normals[1][3] as usize,
             }),
         )?;
-        let mut lights: Vec<_> = scene
-            .lighting
-            .lights
-            .iter()
-            .map(|l| Light {
-                direction: l.direction.extend(0.).into(),
-                radiance: l.radiance.extend(0.).into(),
-                ..Light::zeroed()
-            })
-            .collect();
-        lights.extend(scene.lighting.areas.iter().map(|l| Light {
-            direction: l.center.extend(1.).into(),
-            radiance: l.radiance.extend(if l.two_sided { 1. } else { 0. }).into(),
-            u: l.u.extend(0.).into(),
-            v: l.v.extend(0.).into(),
-        }));
+        let lights = Light::all(&scene.lighting);
         // Rebuilding an animated assembly's BVH must not re-upload a
         // potentially much larger static panorama or rebuild its CDFs.
         let sky = &scene.lighting.hdri;
@@ -294,7 +313,7 @@ impl World {
             atlas: upload(device, "trace texture atlas", &atlas.data)?,
             dome,
             scene: scene.clone(),
-            nodes: upload(device, "trace BVH", &nodes)?,
+            acceleration,
             node_count: nodes.len() as u32,
             triangles: upload(device, "trace triangles", &triangles)?,
             objects: upload(device, "trace objects", &objects)?,

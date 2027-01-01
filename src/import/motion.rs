@@ -1,10 +1,11 @@
 use super::{
+    GltfCamera, GltfOptions,
     ImportError::{self, Invalid},
     Scene,
     budget::Budget,
-    buffers,
     deform::Deformation,
-    directory, parse, scene,
+    rig::Rig,
+    scene,
 };
 use glam::{Mat4, Quat, Vec3, Vec4};
 use gltf::{
@@ -29,50 +30,22 @@ pub fn load_animated(
     path: impl AsRef<Path>,
     clip_index: usize,
 ) -> Result<(Scene, Motion), ImportError> {
-    let path = path.as_ref();
-    if !path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb"))
-    {
-        return Err(Invalid("animation requires a .gltf or .glb file"));
+    let model = GltfOptions {
+        scene: None,
+        clip: Some(clip_index),
     }
-    load(&super::read_gltf(path)?, clip_index, Some(directory(path)))
+    .load(path)?;
+    Ok((model.scene, model.motion.expect("clip selected")))
 }
 
 /// Read an animation clip from a self-contained GLB or glTF in memory.
 pub fn gltf_animated(bytes: &[u8], clip_index: usize) -> Result<(Scene, Motion), ImportError> {
-    load(bytes, clip_index, None)
-}
-
-fn load(bytes: &[u8], index: usize, root: Option<&Path>) -> Result<(Scene, Motion), ImportError> {
-    let super::Parsed {
-        document,
-        blob,
-        surfaces,
-    } = parse(bytes)?;
-    let clip = document.animations().nth(index).ok_or(ImportError::Clip {
-        requested: index,
-        available: document.animations().len(),
-    })?;
-    let buffers = buffers::resolve(&document, blob, |uri, len| {
-        buffers::read(
-            root.ok_or(Invalid("in-memory glTF must contain all buffers"))?,
-            uri,
-            len,
-        )
-    })?;
-    let mut budget = Budget::default();
-    let mut motion = Motion::decode(&document, clip, &buffers, &mut budget)?;
-    let scene = scene::assemble(
-        &document,
-        &surfaces,
-        &buffers,
-        root,
-        Some(&mut motion),
-        &mut budget,
-    )?;
-    Ok((scene, motion))
+    let model = GltfOptions {
+        scene: None,
+        clip: Some(clip_index),
+    }
+    .from_slice(bytes)?;
+    Ok((model.scene, model.motion.expect("clip selected")))
 }
 
 /// Node transforms, joint skinning and morph weights. Supports STEP,
@@ -82,6 +55,7 @@ fn load(bytes: &[u8], index: usize, root: Option<&Path>) -> Result<(Scene, Motio
 #[derive(Clone, Debug)]
 pub struct Motion {
     duration: f32,
+    pub(super) rig: Rig,
     tracks: Vec<Tracks>,
     order: Vec<Node>,
     bindings: HashMap<u32, usize>,
@@ -105,7 +79,7 @@ struct Tracks {
 }
 
 impl Motion {
-    fn decode(
+    pub(super) fn decode(
         document: &gltf::Document,
         clip: gltf::Animation<'_>,
         buffers: &[Vec<u8>],
@@ -173,6 +147,7 @@ impl Motion {
         }
         Ok(Self {
             duration,
+            rig: Rig::default(),
             tracks,
             order: Vec::new(),
             bindings: HashMap::new(),
@@ -207,6 +182,19 @@ impl Motion {
         self.duration
     }
 
+    /// Stop animating imported lights before replacing or reordering them.
+    /// Their current pose remains intact and geometry still follows the clip.
+    pub fn unbind_lights(&mut self) {
+        self.rig.unbind_lights();
+    }
+
+    /// Suspend camera-independent light animation when a viewer installs a
+    /// different lighting preset. Restore the original light vectors before
+    /// enabling these bindings again and seeking to the current time.
+    pub fn set_lights_enabled(&mut self, enabled: bool) {
+        self.rig.lights_paused = !enabled;
+    }
+
     /// Estimate framing bounds from the current scene and 33 equally spaced poses.
     /// This leaves the scene unchanged. A fast excursion between samples can
     /// still fall outside the result.
@@ -236,12 +224,43 @@ impl Motion {
     /// Like [Motion::pose], with explicit error reporting for a degenerate
     /// animated mesh. A subsequent valid pose reconstructs its bind geometry.
     pub fn try_pose(&self, scene: &mut Scene, seconds: f32) -> Result<(), ImportError> {
-        let time = seconds.max(0.).min(self.duration);
+        self.apply(scene, None, seconds)
+    }
+
+    /// Return the camera at a given time without evaluating geometry. The
+    /// camera index is its position in [super::GltfScene::cameras].
+    pub fn camera_at(&self, index: usize, seconds: f32) -> Result<crate::Camera, ImportError> {
+        self.rig
+            .camera_at(index, &self.worlds(seconds.max(0.).min(self.duration)))
+    }
+
+    fn worlds(&self, time: f32) -> Vec<Mat4> {
         let mut world = vec![Mat4::IDENTITY; self.tracks.len()];
         for node in &self.order {
             let local = self.tracks[node.index].sample(&node.local, time);
             world[node.index] = node.parent.map_or(local, |parent| world[parent] * local);
         }
+        world
+    }
+
+    pub(super) fn pose_with_cameras(
+        &self,
+        scene: &mut Scene,
+        cameras: &mut [GltfCamera],
+        seconds: f32,
+    ) -> Result<(), ImportError> {
+        self.apply(scene, Some(cameras), seconds)
+    }
+
+    fn apply(
+        &self,
+        scene: &mut Scene,
+        cameras: Option<&mut [GltfCamera]>,
+        seconds: f32,
+    ) -> Result<(), ImportError> {
+        let time = seconds.max(0.).min(self.duration);
+        let world = self.worlds(time);
+        self.rig.pose(&mut scene.lighting, cameras, &world)?;
         for part in &mut scene.instances {
             if let Some(&index) = self.bindings.get(&part.id) {
                 part.transform = world[index];

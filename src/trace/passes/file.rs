@@ -1,5 +1,5 @@
 //! Blender-compatible named passes and embedded Cryptomatte manifests.
-use super::{Passes, Surface};
+use super::{LightPass, LightPasses, Passes, Surface};
 use crate::Frame;
 use anyhow::{Result, ensure};
 use exr::prelude::{
@@ -20,6 +20,7 @@ type Channel = AnyChannel<FlatSamples>;
 pub struct Multilayer<'a> {
     frame: &'a Frame,
     passes: &'a Passes,
+    lighting: Option<&'a LightPasses>,
     names: BTreeMap<u32, String>,
     extra: Vec<Channel>,
 }
@@ -37,9 +38,28 @@ impl<'a> Multilayer<'a> {
         Ok(Self {
             frame,
             passes,
+            lighting: None,
             names: BTreeMap::new(),
             extra: Vec::new(),
         })
+    }
+
+    /// Include additive CPU lighting passes, premultiplied by the same
+    /// alpha as Combined. This replaces the pinhole Emit channel with the
+    /// actual filtered camera-visible emission. DiffCol stays informational.
+    pub fn lighting(&mut self, lighting: &'a LightPasses) -> Result<&mut Self> {
+        ensure!(
+            self.passes.size() == lighting.size(),
+            "lighting pass size differs from beauty"
+        );
+        ensure!(self.lighting.is_none(), "lighting passes already attached");
+        for pass in LightPass::ALL {
+            if pass != LightPass::Emission {
+                self.check(pass.name())?;
+            }
+        }
+        self.lighting = Some(lighting);
+        Ok(self)
     }
 
     /// Assign a stable UTF-8 name to a part. Unnamed parts use Part.N.
@@ -77,6 +97,8 @@ impl<'a> Multilayer<'a> {
             (1..=48).contains(&name.len())
                 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 && !name.starts_with("Crypto")
+                && !(self.lighting.is_some()
+                    && LightPass::ALL.iter().any(|pass| pass.name() == name))
                 && !matches!(
                     name,
                     "Combined"
@@ -150,10 +172,23 @@ impl<'a> Multilayer<'a> {
                 &format!("DiffCol.{c}"),
                 surface.iter().map(|p| p.albedo[i]),
             ));
-            channels.push(float(
-                &format!("Emit.{c}"),
-                surface.iter().map(|p| p.emission[i]),
-            ));
+            if let Some(lights) = self.lighting {
+                for pass in LightPass::ALL {
+                    channels.push(float(
+                        &format!("{}.{c}", pass.name()),
+                        lights
+                            .pixels()
+                            .iter()
+                            .enumerate()
+                            .map(|(p, layers)| layers[pass][i] * alpha(p)),
+                    ));
+                }
+            } else {
+                channels.push(float(
+                    &format!("Emit.{c}"),
+                    surface.iter().map(|p| p.emission[i]),
+                ));
+            }
         }
         channels.push(float("NDC.Z", frame.depth().iter().copied()));
         for (name, data) in [

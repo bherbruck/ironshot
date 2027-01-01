@@ -6,14 +6,20 @@ use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+mod lighting;
+pub(super) use lighting::Recorder;
+pub use lighting::{LightPass, LightPasses, LightSample};
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Scene(#[from] crate::SceneError),
     #[error("invalid pass camera, sample count or shutter weight")]
     Invalid,
-    #[error("pass dimensions must be positive and fit the 16-megapixel geometry pass budget")]
+    #[error("pass dimensions must be positive and fit the 16-megapixel pass budget")]
     Size,
+    #[error("lighting passes require matching frame sizes or an integer supersampling factor")]
+    Mismatch,
 }
 
 /// Center ray sample. Background pixels have part ID zero and zero vectors.

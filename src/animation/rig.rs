@@ -28,7 +28,7 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use std::{sync::Arc, time::Duration};
 
 mod ik;
-pub use ik::{IkError, IkTarget};
+pub use ik::{IkChain, IkError, IkSolution, IkTarget, JointLimit};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RigError {

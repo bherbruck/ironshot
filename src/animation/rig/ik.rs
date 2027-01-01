@@ -1,8 +1,13 @@
 //! Inverse kinematics in model space. Positions are solved in double precision
 //! before converting the resulting swings to local joint rotations.
 
-use super::{Pose, RigError};
+use super::{Pose, RigError, Skeleton};
 use glam::{DQuat, DVec3, Quat, Vec3};
+
+mod constrained;
+mod limit;
+pub use constrained::{IkChain, IkSolution};
+pub use limit::JointLimit;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IkError {
@@ -14,6 +19,12 @@ pub enum IkError {
     Scale(usize),
     #[error("the segment ending at joint {0} has zero length")]
     Segment(usize),
+    #[error(
+        "joint limit requires a finite nonzero axis, swing in [0, pi] and ordered twist bounds in [-pi, pi]"
+    )]
+    Limit,
+    #[error("joint {0} is outside the IK chain or already has a limit")]
+    LimitJoint(usize),
     #[error(transparent)]
     Rig(#[from] RigError),
 }
@@ -44,6 +55,32 @@ impl Pose {
     /// clamp to the inner or outer reach. All ancestors of the tip must
     /// have positive, uniform scale. Joint limits are not applied.
     pub fn solve_ik(&self, root: usize, tip: usize, target: IkTarget) -> Result<Self, IkError> {
+        let chain = joint_path(&self.skeleton, root, tip)?;
+        let Reach {
+            mut parent,
+            points,
+            stretch,
+            ..
+        } = self.reach(&chain, target)?;
+        let mut locals = self.locals.clone();
+        for (span, indices) in points.windows(2).zip(chain.windows(2)) {
+            let (a, b) = (indices[0], indices[1]);
+            let current = (parent * locals[a].rotation).normalize();
+            let axis = current.as_dquat() * locals[b].translation.as_dvec3().normalize();
+            let desired = (span[1] - span[0]).normalize();
+            let swing = DQuat::from_rotation_arc(axis.normalize(), desired);
+            let world = (swing.as_quat() * current).normalize();
+            locals[a].rotation = (parent.conjugate() * world).normalize();
+            locals[b].translation = (locals[b].translation.as_dvec3() * stretch).as_vec3();
+            parent = world;
+        }
+        if let Some(rotation) = target.rotation {
+            locals[tip].rotation = (parent.conjugate() * rotation).normalize();
+        }
+        Ok(self.skeleton.pose(&locals)?)
+    }
+
+    fn reach(&self, chain: &[usize], target: IkTarget) -> Result<Reach, IkError> {
         if !target.position.is_finite()
             || target.pole.is_some_and(|p| !p.is_finite())
             || target.rotation.is_some_and(|q| !q.is_normalized())
@@ -53,16 +90,8 @@ impl Pose {
             return Err(IkError::Target);
         }
         let joints = self.skeleton.joints();
-        if tip >= joints.len() || root >= tip {
-            return Err(IkError::Chain);
-        }
-        let mut chain = vec![tip];
-        let mut index = tip;
-        while index != root {
-            index = joints[index].parent.ok_or(IkError::Chain)?;
-            chain.push(index);
-        }
-        chain.reverse();
+        let root = chain[0];
+        let tip = chain[chain.len() - 1];
 
         // Compose just the required parent orientation. A sheared or
         // reflected ancestor would invalidate the spherical reach model.
@@ -92,23 +121,35 @@ impl Pose {
             lengths.push(length);
         }
         let stretch = solve(&mut points, &lengths, target);
-        let mut locals = self.locals.clone();
-        for (span, indices) in points.windows(2).zip(chain.windows(2)) {
-            let (a, b) = (indices[0], indices[1]);
-            let current = (parent * locals[a].rotation).normalize();
-            let axis = current.as_dquat() * locals[b].translation.as_dvec3().normalize();
-            let desired = (span[1] - span[0]).normalize();
-            let swing = DQuat::from_rotation_arc(axis.normalize(), desired);
-            let world = (swing.as_quat() * current).normalize();
-            locals[a].rotation = (parent.conjugate() * world).normalize();
-            locals[b].translation = (locals[b].translation.as_dvec3() * stretch).as_vec3();
-            parent = world;
-        }
-        if let Some(rotation) = target.rotation {
-            locals[tip].rotation = (parent.conjugate() * rotation).normalize();
-        }
-        Ok(self.skeleton.pose(&locals)?)
+        Ok(Reach {
+            parent,
+            points,
+            lengths,
+            stretch,
+        })
     }
+}
+
+struct Reach {
+    parent: Quat,
+    points: Vec<DVec3>,
+    lengths: Vec<f64>,
+    stretch: f64,
+}
+
+fn joint_path(skeleton: &Skeleton, root: usize, tip: usize) -> Result<Vec<usize>, IkError> {
+    let joints = skeleton.joints();
+    if tip >= joints.len() || root >= tip {
+        return Err(IkError::Chain);
+    }
+    let mut chain = vec![tip];
+    let mut index = tip;
+    while index != root {
+        index = joints[index].parent.ok_or(IkError::Chain)?;
+        chain.push(index);
+    }
+    chain.reverse();
+    Ok(chain)
 }
 
 fn solve(points: &mut [DVec3], lengths: &[f64], target: IkTarget) -> f64 {

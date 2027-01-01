@@ -2,7 +2,11 @@
 //! response curves approximate three broad sensor bands. Each integrates
 //! to one after normalization, so a flat spectrum stays neutral.
 
-use super::{PreparedScene, Ray, Sample, bvh::Hit};
+use super::{
+    PreparedScene, Ray, Sample,
+    bvh::Hit,
+    passes::{LightSample, Recorder},
+};
 use crate::Material;
 use glam::Vec3;
 
@@ -50,18 +54,40 @@ impl Band {
 }
 
 impl PreparedScene<'_> {
-    pub(super) fn path(&self, ray: Ray, next: Option<Hit>, sample: Sample) -> Vec3 {
+    pub(super) fn path(
+        &self,
+        ray: Ray,
+        next: Option<Hit>,
+        sample: Sample,
+        lighting: Option<&mut LightSample>,
+    ) -> Vec3 {
         // The first path is a normal RGB path until it meets dispersive
         // glass. Replay only affected paths, keeping random choices common
         // across channels so noise does not create artificial color fringes.
         let mut red = Band::new(0);
-        let rgb = self.trace_band(ray, next, sample, &mut red, None);
-        if red.wavelength.is_none() {
-            return rgb;
+        let mut passes = lighting.as_ref().map(|_| Recorder::default());
+        let mut rgb = self.trace_band(ray, next, sample, &mut red, None, passes.as_mut());
+        if red.wavelength.is_some() {
+            for channel in 1..3 {
+                let mut other = lighting.as_ref().map(|_| Recorder::default());
+                let color = self.trace_band(
+                    ray,
+                    next,
+                    sample,
+                    &mut Band::new(channel),
+                    None,
+                    other.as_mut(),
+                );
+                rgb[channel] = color[channel];
+                if let (Some(dst), Some(src)) = (&mut passes, other) {
+                    dst.sample.take_channel(&src.sample, channel);
+                }
+            }
         }
-        let green = self.trace_band(ray, next, sample, &mut Band::new(1), None);
-        let blue = self.trace_band(ray, next, sample, &mut Band::new(2), None);
-        Vec3::new(rgb.x, green.y, blue.z)
+        if let (Some(dst), Some(src)) = (lighting, passes) {
+            dst.add(&src.sample, 1.0);
+        }
+        rgb
     }
 }
 

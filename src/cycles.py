@@ -1,5 +1,6 @@
 """Private Blender worker for Ironshot. Only the Rust host writes the job files."""
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -80,6 +81,24 @@ def lighting(scene, j):
         sun.energy = max(rgb) or 1
         sun.color = [v / sun.energy for v in rgb]
         attach(sun, "Sun").rotation_euler = Vector(direction).to_track_quat("Z", "Y").to_euler()
+    for lamp in j["punctual"]:
+        cone = lamp["cone"]
+        kind = "SPOT" if cone else "POINT"
+        light = bpy.data.lights.new(kind.title(), type=kind)
+        obj = attach(light, kind.title())
+        obj.location = lamp["position"]
+        light.shadow_soft_size = 0
+        power = max(lamp["intensity"]) or 1
+        light.color = [x / power for x in lamp["intensity"]]
+        light.energy = 4 * math.pi * power
+        if lamp["range"] is not None:
+            light.use_custom_distance = True
+            light.cutoff_distance = lamp["range"]
+        if cone:
+            direction, inner, outer = cone
+            obj.rotation_euler = Vector(direction).to_track_quat("-Z", "Y").to_euler()
+            light.spot_size = 2 * outer
+            light.spot_blend = 1 - math.cos(outer) / max(math.cos(inner), 1e-8)
     for panel in j["areas"]:
         mesh = bpy.data.meshes.new("Light card")
         mesh.from_pydata(panel["corners"], [], [(0, 1, 2, 3)])

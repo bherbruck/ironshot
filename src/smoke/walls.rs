@@ -1,4 +1,4 @@
-//! Center-sampled static obstacles, shared by flow, pressure and shading.
+//! Center-sampled obstacles, shared by flow, pressure and shading.
 
 use super::{Grid, Plume, SmokeError};
 use glam::{Vec3, Vec4};
@@ -6,13 +6,13 @@ use glam::{Vec3, Vec4};
 pub(super) struct Walls {
     pub solid: Vec<bool>,
     pub open: Vec<u8>,
-    active: bool,
+    pub(super) active: bool,
+    pub(super) motion: Option<super::motion::Motion>,
 }
 
 impl Walls {
     pub fn new(grid: Grid, config: &Plume) -> Result<Self, SmokeError> {
         let mut solid = vec![false; grid.len];
-        let mut open = vec![6; grid.len];
         let mut bad = false;
         let mut active = false;
         if !config.obstacles.is_empty() {
@@ -32,32 +32,46 @@ impl Walls {
             if bad {
                 return Err(SmokeError::Settings);
             }
-            let [x, y, z] = grid.strides;
-            grid.each(|i, _| {
-                open[i] = [i - x, i + x, i - y, i + y, i - z, i + z]
-                    .into_iter()
-                    .filter(|&j| !solid[j])
-                    .count() as u8;
-            });
         }
-        Ok(Self {
+        let mut walls = Self {
             solid,
-            open,
+            open: vec![6; grid.len],
             active,
-        })
+            motion: None,
+        };
+        if active {
+            walls.update_open(grid);
+        }
+        Ok(walls)
+    }
+
+    pub(super) fn update_open(&mut self, grid: Grid) {
+        let [x, y, z] = grid.strides;
+        grid.each(|i, _| {
+            self.open[i] = [i - x, i + x, i - y, i + y, i - z, i + z]
+                .into_iter()
+                .filter(|&j| !self.solid[j])
+                .count() as u8;
+        });
     }
 
     #[inline]
     pub fn contains(&self, g: Grid, p: Vec3) -> bool {
+        self.solid_index(g, p).is_some()
+    }
+
+    #[inline]
+    pub(super) fn solid_index(&self, g: Grid, p: Vec3) -> Option<usize> {
         if !self.active {
-            return false;
+            return None;
         }
         let cell = p.round().as_ivec3();
         if cell.min_element() < 1 || !cell.as_vec3().cmplt(g.limit).all() {
-            return false;
+            return None;
         }
-        self.solid
-            [cell.x as usize + g.strides[1] * cell.y as usize + g.strides[2] * cell.z as usize]
+        let index =
+            cell.x as usize + g.strides[1] * cell.y as usize + g.strides[2] * cell.z as usize;
+        self.solid[index].then_some(index)
     }
 
     /// Renormalize the trilinear stencil at cut cells. Otherwise a solid's
@@ -133,13 +147,14 @@ impl Walls {
         }
         grid.each(|i, p| {
             for (axis, s) in grid.strides.into_iter().enumerate() {
-                // Each component is the flow on a positive face. Cancel
-                // ambient wind as well as the simulated velocity perturbation.
+                // Impose wall velocity on the face, including ambient wind.
+                // Moving along the normal leaves (omega x r).n unchanged.
                 if self.solid[i] || self.solid[i + s] {
-                    velocity[i][axis] = -wind[axis];
+                    let owner = if self.solid[i] { i } else { i + s };
+                    velocity[i][axis] = self.wall_velocity(owner, grid.world(p))[axis] - wind[axis];
                 }
                 if self.solid[i] && p[axis] == 1.0 {
-                    velocity[i - s][axis] = -wind[axis];
+                    velocity[i - s][axis] = self.wall_velocity(i, grid.world(p))[axis] - wind[axis];
                 }
             }
         });

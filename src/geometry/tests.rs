@@ -364,3 +364,259 @@ fn mesh_bevel_handles_rims_corners_and_reflex_edges() {
     };
     assert!(bevel(&cuboid(Vec3::ONE).unwrap(), oversized).is_err());
 }
+
+fn surface_area(mesh: &Mesh) -> f64 {
+    mesh.indices()
+        .iter()
+        .map(|tri| {
+            let [a, b, c] = tri.map(|i| mesh.positions()[i as usize].as_dvec3());
+            (b - a).cross(c - a).length() * 0.5
+        })
+        .sum()
+}
+
+#[test]
+fn contour_parity_is_independent_of_order_and_winding() {
+    let other = Vec2::X * 9.;
+    let contours = [
+        square(Vec2::ZERO, 4.),
+        square(other, 1.),
+        square(Vec2::ZERO, 5.),
+        square(Vec2::ZERO, 1.),
+        square(other, 2.),
+        square(Vec2::ZERO, 3.),
+    ];
+    for mask in 0..64 {
+        let mut paths = contours;
+        for (i, ring) in paths.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                ring.reverse();
+            }
+        }
+        let profile = Profile::from_contours(&paths.each_ref().map(|x| x.as_slice())).unwrap();
+        let links = profile
+            .contours()
+            .iter()
+            .map(|r| (r.parent, r.depth))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            links,
+            [
+                (Some(2), 1),
+                (Some(4), 1),
+                (None, 0),
+                (Some(5), 3),
+                (None, 0),
+                (Some(0), 2)
+            ]
+        );
+        assert_eq!(profile.component_count(), 3);
+        assert_eq!(profile.area(), 80.);
+        assert_eq!(profile.perimeter(), 128.);
+        let mesh = profile.extrude(2.5).unwrap();
+        assert_eq!(mesh.positions().len(), 48);
+        assert_eq!(mesh.indices().len(), 96);
+        assert!((volume(&mesh) - 200.).abs() < 1e-8);
+        assert!((surface_area(&mesh) - 480.).abs() < 1e-8);
+        closed(&mesh);
+        validate_solid(&mesh).unwrap();
+
+        let parts = profile.components().unwrap();
+        assert_eq!(
+            parts
+                .iter()
+                .map(|(i, p)| (*i, p.area()))
+                .collect::<Vec<_>>(),
+            [(2, 36.), (4, 12.), (5, 32.)]
+        );
+    }
+}
+
+#[test]
+fn deep_nesting_and_concavity_do_not_require_interior_test_points() {
+    let squares: Vec<_> = (1..=128).map(|n| square(Vec2::ZERO, n as f32)).collect();
+    let profile =
+        Profile::from_contours(&squares.iter().map(|x| x.as_slice()).collect::<Vec<_>>()).unwrap();
+    assert_eq!(profile.component_count(), 64);
+    assert_eq!(profile.contours()[0].depth, 127);
+    let expected = (1..=64).map(|n| 4. * (4. * n as f64 - 1.)).sum::<f64>();
+    assert_eq!(profile.area(), expected);
+    let u = [
+        Vec2::ZERO,
+        vec2(10., 0.),
+        vec2(10., 10.),
+        vec2(8., 10.),
+        vec2(8., 2.),
+        vec2(2., 2.),
+        vec2(2., 10.),
+        vec2(0., 10.),
+    ];
+    let left = square(vec2(1., 5.), 0.5);
+    let right = square(vec2(9., 5.), 0.5);
+    let detached = square(vec2(5., 6.), 1.);
+    let profile = Profile::from_contours(&[&detached, &left, &u, &right]).unwrap();
+    assert_eq!(profile.area(), 54.);
+    assert_eq!(profile.component_count(), 2);
+    assert_eq!(profile.contours()[0].parent, None);
+    assert_eq!(profile.contours()[1].parent, Some(2));
+    assert_eq!(profile.contours()[3].parent, Some(2));
+    assert!(extrude_with_holes(&u, &[&detached], 1.).is_err());
+    assert!(Profile::from_contours(&[&u, &left, &left]).is_err());
+    assert!(Profile::from_contours(&[]).is_err());
+    let pierce = square(vec2(2., 4.), 0.2);
+    assert!(Profile::from_contours(&[&u, &pierce]).is_err());
+}
+
+#[test]
+fn islands_and_bores_use_their_independent_bevel_widths() {
+    let rings = [8., 6., 2., 10.].map(|side| square(Vec2::ZERO, side * 0.5));
+    let paths = rings.each_ref().map(|r| r.as_slice());
+    let settings = ExtrudeOptions {
+        depth: 2.,
+        bevel: 0.2,
+        hole_bevel: Some(0.1),
+        ..Default::default()
+    };
+    let mesh = extrude_contours(&paths, settings).unwrap();
+    closed(&mesh);
+    let frustum = |side: f64, width: f64, dir: f64| {
+        let inset = side - dir * width * 2.;
+        dir * (side * side * (2. - 2. * width)
+            + 2. * width * (side * side + side * inset + inset * inset) / 3.)
+    };
+    let predicted = frustum(10., 0.2, 1.)
+        + frustum(8., 0.1, -1.)
+        + frustum(6., 0.2, 1.)
+        + frustum(2., 0.1, -1.);
+    assert!((volume(&mesh) - predicted).abs() < 0.00005);
+    let area: f64 = mesh
+        .indices()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mesh.face(*i) == 1)
+        .map(|(_, tri)| {
+            let [a, b, c] = tri.map(|i| mesh.positions()[i as usize].as_dvec3());
+            (b - a).cross(c - a).z * 0.5
+        })
+        .sum();
+    assert!((area - 51.44).abs() < 0.00003);
+    let profile = Profile::from_contours(&paths).unwrap();
+    let too_big = ExtrudeOptions {
+        bevel: 0.8,
+        hole_bevel: Some(0.4),
+        bevel_segments: 4,
+        ..settings
+    };
+    assert!(profile.extrude_with(too_big).is_err());
+    let fitted = profile.extrude_fitted(too_big).unwrap();
+    assert!(fitted.options.bevel < 2. / 3. && fitted.options.bevel > 0.665);
+    assert_eq!(fitted.options.hole_bevel, Some(fitted.options.bevel * 0.5));
+    closed(&fitted.mesh);
+    validate_solid(&fitted.mesh).unwrap();
+}
+
+#[test]
+fn bevel_fit_preserves_thin_walls_and_reports_rounded_away_offsets() {
+    let outer = square(Vec2::ZERO, 1.);
+    let inner = square(Vec2::ZERO, 0.9999);
+    let thin = Profile::from_contours(&[&inner, &outer]).unwrap();
+    let options = ExtrudeOptions {
+        depth: 4.,
+        bevel: 1.,
+        ..Default::default()
+    };
+    let fitted = thin.extrude_fitted(options).unwrap();
+    assert!((4.98e-5..5.01e-5).contains(&fitted.options.bevel));
+    validate_solid(&fitted.mesh).unwrap();
+
+    // At this origin one f32 spacing is 2 units. The original mesh
+    // survives, but the requested radius rounds to zero.
+    let far = square(Vec2::splat(20_000_000.), 12.);
+    let profile = Profile::from_contours(&[&far]).unwrap();
+    assert!(profile.extrude_with(options).is_err());
+    let fallback = profile.extrude_fitted(options).unwrap();
+    assert_eq!(fallback.options.bevel, 0.);
+    assert!((volume(&fallback.mesh) - 2304.).abs() < 1e-6);
+    validate_solid(&fallback.mesh).unwrap();
+    assert!(profile.extrude(f32::MAX).is_err());
+}
+
+#[test]
+fn nested_sweep_keeps_the_bores_open_and_measures_a_tapered_frustum() {
+    let rings = [8., 6., 2., 10.].map(|side| square(Vec2::ZERO, side * 0.5));
+    let paths = rings.each_ref().map(|r| r.as_slice());
+    let profile = Profile::from_contours(&paths).unwrap();
+    assert_eq!(profile.side_edge(1), None);
+    assert_eq!(profile.side_edge(2), Some((0, 0)));
+    assert_eq!(profile.side_edge(6), Some((1, 0)));
+    assert_eq!(profile.side_edge(17), Some((3, 3)));
+    assert_eq!(profile.side_edge(18), None);
+    let axis = vec3(-1., 0.4, 2.).normalize();
+    let path = [Vec3::ZERO, axis * 1.5, axis * 3.];
+    let constant = sweep_contours(&paths, &path).unwrap();
+    closed(&constant);
+    assert!((volume(&constant) - 204.).abs() < 1e-4);
+    let tapered = profile
+        .sweep_sections(
+            &[
+                Section {
+                    center: Vec3::ZERO,
+                    radii: Vec2::ONE,
+                },
+                Section {
+                    center: axis * 3.,
+                    radii: Vec2::splat(0.5),
+                },
+            ],
+            Vec3::Y,
+        )
+        .unwrap();
+    validate_solid(&tapered).unwrap();
+    assert!((volume(&tapered) - 119.).abs() < 1e-4);
+    let lower = profile.sweep(&[Vec3::ZERO, Vec3::Z, Vec3::Z * 0.5]);
+    assert!(lower.is_err());
+}
+
+#[test]
+fn distant_crossings_are_distinguished_from_overpasses() {
+    let shape = square(Vec2::ZERO, 0.1);
+    let mut path = [
+        vec3(-2., 0., 0.),
+        vec3(2., 0., 0.),
+        vec3(3., 1., 0.),
+        vec3(3., 2., 0.),
+        vec3(2., 3., 0.),
+        vec3(1., 3., 0.),
+        vec3(0., 2., 0.),
+        vec3(0., -2., 0.),
+    ];
+    assert!(matches!(
+        sweep(&shape, &path),
+        Err(Invalid("nonadjacent triangles touch or intersect"))
+    ));
+    for p in &mut path[5..] {
+        p.z = 0.5;
+    }
+    let valid = sweep(&shape, &path).unwrap();
+    closed(&valid);
+}
+
+#[test]
+fn validation_checks_disconnected_shells_and_uv_seams() {
+    let cube = cuboid(Vec3::ONE).unwrap();
+    let pair = |offset: Vec3| {
+        let mut positions = cube.positions().to_vec();
+        let base = positions.len() as u32;
+        positions.extend(cube.positions().iter().map(|p| *p + offset));
+        let mut indices = cube.indices().to_vec();
+        indices.extend(cube.indices().iter().map(|t| t.map(|i| i + base)));
+        Mesh::new(positions, indices).unwrap()
+    };
+    for offset in [vec3(0.3, 0.2, 0.4), vec3(0.4, 0.3, 0.), vec3(1., 0.3, 0.4)] {
+        assert!(validate_solid(&pair(offset)).is_err());
+    }
+    validate_solid(&pair(vec3(1.0001, 0.4, 0.))).unwrap();
+    validate_solid(&cylinder(1., 1., 32).unwrap()).unwrap();
+    let open = Mesh::new(cube.positions().to_vec(), cube.indices()[1..].to_vec()).unwrap();
+    assert!(validate_solid(&open).is_err());
+}

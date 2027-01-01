@@ -41,6 +41,10 @@
     <svg class="chevron"><use href="#down"/></svg>
   </label>
   <span class="spacer"></span>
+  <button id="editSequence" aria-controls="editor" aria-expanded="false" aria-label="Edit sequence" title="Edit a sequence of shots">
+    <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20M8 4v5m8-5v5M8 9v11"/></svg>
+    <span>Sequence</span>
+  </button>
   <details id="studio">
     <summary aria-label="Studio settings" title="Material, lighting and render quality"><svg><use href="#adjust"/></svg><span>Studio</span></summary>
     <div class="panel">
@@ -73,6 +77,8 @@
       </div>
       <p id="imageSize" hidden></p>
       <p id="qualityHelp">Pause to refine the image with WebGPU.</p>
+      <label id="gltfSceneRow" hidden>Model scene<select id="gltfScene"></select></label>
+      <label id="gltfCameraRow" hidden>Model camera<select id="gltfCamera"></select></label>
       <button id="motion" aria-controls="keyframes" aria-expanded="false"><span>Camera keyframes</span><output id="keyCount">0 keys</output><svg><use href="#down"/></svg></button>
       <form id="keyframes" hidden>
         <div class="key-actions">
@@ -144,7 +150,9 @@
 <main>
   <div id="viewport" aria-label="3D model. Drag to orbit, scroll or pinch to zoom.">
     <canvas id="gpu"></canvas><canvas id="cpu" hidden></canvas>
+    <canvas id="program" hidden></canvas>
   </div>
+  <output id="programName" hidden></output>
   <div id="stats"><span id="parts"></span><span id="tris"></span></div>
   <div id="clipControls" hidden>
     <label class="pick"><select id="clip" aria-label="Animation clip"></select><svg class="chevron"><use href="#down"/></svg></label>
@@ -171,6 +179,49 @@
   <div id="notice" role="alert" hidden></div>
   <div id="drop" hidden>Drop a model to preview</div>
 </main>
+<section id="editor" aria-label="Shot sequence" hidden>
+  <div class="edit-actions">
+    <div class="modes">
+      <button id="sourceMode" title="Edit the source scene" aria-pressed="true">Source</button>
+      <button id="programMode" title="Play or export the full sequence" aria-pressed="false">Sequence</button>
+    </div>
+    <button id="addShot" title="Append a snapshot of this scene and camera animation"><svg><use href="#plus"/></svg>Add shot</button>
+    <button id="updateShot" title="Replace the selected shot with the current source">Replace</button>
+    <button id="loadShot" title="Load selected shot into Source to edit its clip, camera or studio">Edit source</button>
+    <button id="undoShot" title="Undo the last sequence change" aria-label="Undo sequence change">
+      <svg viewBox="0 0 24 24"><path d="m9 4-6 6 6 6M4 10h10a6 6 0 0 1 0 12h-3"/></svg>
+    </button>
+    <output id="sequenceTime"></output>
+  </div>
+  <div id="strip" aria-label="Choose a shot"></div>
+  <div class="shot-options" hidden>
+    <input id="shotName" aria-label="Shot name" maxlength="80" type="text">
+    <label>In <input id="shotIn" type="number" min="0" step="1"></label>
+    <label>Out <input id="shotOut" type="number" min="0" step="1"></label>
+    <label>Speed
+      <select id="rate">
+        <option value="0.25">¼×</option><option value="0.5">½×</option><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option>
+        <option value="-0.25">−¼×</option><option value="-0.5">−½×</option><option value="-1">−1×</option><option value="-2">−2×</option><option value="-4">−4×</option>
+      </select>
+    </label>
+    <label>Entry
+      <select id="transition"><option value="cut">Cut</option><option value="dissolve">Dissolve</option><option value="wipe">Wipe</option><option value="black">Dip to black</option></select>
+    </label>
+    <label id="overlapLabel" title="Transition length in output frames">
+      <input aria-label="Transition frames" id="overlap" type="number" min="1" max="240" step="1"> f
+    </label>
+    <div class="order">
+      <button id="leftShot" title="Move left" aria-label="Move shot left"><svg><use href="#next"/></svg></button>
+      <button id="rightShot" title="Move right" aria-label="Move shot right"><svg><use href="#next"/></svg></button>
+      <button id="copyShot" title="Duplicate" aria-label="Duplicate shot">
+        <svg viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 6V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h2"/></svg>
+      </button>
+      <button id="deleteShot" title="Remove" aria-label="Remove shot">
+        <svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></svg>
+      </button>
+    </div>
+  </div>
+</section>
 <footer>
   <div class="transport">
     <button id="prev" aria-label="Previous frame" title="Previous frame (←)"><svg><use href="#next"/></svg></button>

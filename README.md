@@ -12,6 +12,8 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 
 [Parity checklist](docs/parity.md) · [Render a Blender file](docs/blend.md) · [Check frames](docs/verification.md) · [Character animation](examples/character.rs)
 
+Try [hardware ray queries](docs/ray-query.md) on supported Vulkan devices. Use the [offline catalog](docs/catalog.md) to search by Rust name or workflow, such as `ironshot catalog Camera::fit`. For models with their own cameras, choose a [glTF scene and lens](docs/import.md) or follow an animation clip.
+
 ## Animation and lighting
 
 [![Procedural maple, lake and branching lightning from the Rust example](docs/storm.png)](examples/nature.rs)
@@ -22,7 +24,11 @@ Use [emissive meshes](docs/gpu-lights.md) to light a shot on the GPU. Both path 
 
 Explore [animated shaders](examples/animated_shader.rs), [rigid-body collision detection](docs/rigid.md) and [pressure-projected liquid](docs/liquid.md) in Rust.
 
+Explore [additive lighting passes](docs/lighting-passes.md), [scene-linear compositing](docs/compositing.md), [nested CAD profiles](docs/profiles.md), [joint limits](docs/rigging.md) and [moving smoke boundaries](docs/smoke.md).
+
 ## Open in a browser
+
+[Open the viewer](https://bherbruck.github.io/ironshot/) and drop in the [three-shot gimbal project](https://github.com/bherbruck/ironshot/releases/download/studio-preview/ironshot-gimbal.ironshot). Choose **Sequence** to trim shots, change speed, reorder the edit or add transitions.
 
 [Download a sample project](https://github.com/bherbruck/ironshot/releases/download/passes-preview/ironshot-bearing.ironshot) and drop it into the viewer. **Studio → Save project** keeps the model, camera keys and settings together in one file.
 
@@ -30,7 +36,7 @@ Download [the single-file viewer](dist/ironshot.html) and open it locally. Play 
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/passes-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/studio-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 

@@ -55,6 +55,8 @@ struct Spec {
     scale: Option<f32>,
     position: Option<[f32; 2]>,
     clip: Option<usize>,
+    gltf_scene: Option<usize>,
+    gltf_camera: Option<usize>,
     studio: Option<Set>,
     material: Option<Finish>,
     #[serde(default)]
@@ -240,6 +242,8 @@ impl Source {
             ensure!(
                 s.input.is_none()
                     && s.clip.is_none()
+                    && s.gltf_camera.is_none()
+                    && s.gltf_scene.is_none()
                     && s.material.is_none()
                     && s.studio.is_none()
                     && s.pins.is_empty()
@@ -277,6 +281,16 @@ impl Source {
         let mut local = args.clone();
         local.input = s.input.as_ref().map(|p| base.join(p));
         local.clip = s.clip;
+        local.gltf_camera = s.gltf_camera;
+        local.gltf_scene = s.gltf_scene;
+        ensure!(
+            (s.gltf_camera.is_none() && s.gltf_scene.is_none()) || local.input.is_some(),
+            "glTF selection requires a model path"
+        );
+        ensure!(
+            s.gltf_camera.is_none() || (!s.z_up && !args.ortho),
+            "authored glTF cameras require Y-up and their own projection"
+        );
         ensure!(
             s.clip.is_none() || (local.input.is_some() && !s.z_up),
             "clip requires a Y-up glTF source"
@@ -310,10 +324,17 @@ impl SceneSource {
         } else if self.spec.input.is_none() {
             demo::animate(&mut self.shot.scene, t);
         }
-        let mut camera = self.shot.base.orbit(
-            interp(self.spec.orbit).to_radians(),
-            interp(self.spec.pitch).to_radians(),
-        );
+        let mut camera = self.shot.base;
+        if let (Some(index), Some(clip)) = (self.spec.gltf_camera, &self.shot.motion) {
+            camera = clip.camera_at(index, t * clip.duration())?;
+            camera.lens_radius = self.shot.base.lens_radius;
+            camera.focus_distance = self.shot.base.focus_distance;
+        }
+        let yaw = interp(self.spec.orbit);
+        let pitch = interp(self.spec.pitch);
+        if self.spec.gltf_camera.is_none() || yaw != 0. || pitch != 0. {
+            camera = camera.orbit(yaw.to_radians(), pitch.to_radians());
+        }
         let zoom = interp(self.zoom);
         camera.projection = camera.projection.zoomed(zoom);
         if !self.spec.pins.is_empty() {

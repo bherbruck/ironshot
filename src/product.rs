@@ -27,6 +27,7 @@ impl Rig {
         let light = &mut scene.lighting;
         light.areas.clear();
         light.lights.clear();
+        light.punctual.clear();
         light.hdri = None;
         let (bg, fill, strength, panels) = match self {
             Self::Softbox => (

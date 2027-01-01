@@ -29,6 +29,7 @@
 //!
 //! See `examples/titles.rs` for an animated text reveal over a mechanical assembly.
 
+pub mod graph;
 mod shape;
 mod text;
 
@@ -246,6 +247,26 @@ pub fn composite(
     if frame.linear().is_none() {
         return Err(GraphicsError::MissingLinear);
     }
+    draw_layers(
+        frame.width,
+        frame.height,
+        layers,
+        time,
+        |i, color, alpha| {
+            over(frame, lighting, i, color, alpha);
+        },
+    )
+}
+
+// Both the frame overlay and graph source use exactly the same text,
+// placement, matte and rasterization semantics.
+fn draw_layers(
+    width: usize,
+    height: usize,
+    layers: &[Layer],
+    time: Duration,
+    mut draw: impl FnMut(usize, Vec3, f32),
+) -> Result<(), GraphicsError> {
     for layer in layers {
         let pose = layer.placement.sample(time);
         let opacity = layer.opacity * layer.fade.as_ref().map_or(1., |c| c.sample(time));
@@ -266,7 +287,7 @@ pub fn composite(
         let start = (center - half).floor().max(Vec2::ZERO);
         let end = (center + half)
             .ceil()
-            .min(vec2(frame.width() as f32, frame.height() as f32));
+            .min(vec2(width as f32, height as f32));
         let [w, h] = (end - start).as_uvec2().to_array();
         if w == 0 || h == 0 {
             continue;
@@ -285,7 +306,7 @@ pub fn composite(
             None
         };
 
-        let first = start.y as usize * frame.width + start.x as usize;
+        let first = start.y as usize * width + start.x as usize;
         for (y, row) in coverage.data().chunks_exact(w as usize).enumerate() {
             for (x, &a) in row.iter().enumerate() {
                 if a == 0 {
@@ -295,13 +316,7 @@ pub fn composite(
                 if let Some(mask) = &matte {
                     alpha *= f32::from(mask.data()[y * w as usize + x]) / 255.;
                 }
-                over(
-                    frame,
-                    lighting,
-                    first + y * frame.width + x,
-                    layer.color,
-                    alpha,
-                );
+                draw(first + y * width + x, layer.color, alpha);
             }
         }
     }

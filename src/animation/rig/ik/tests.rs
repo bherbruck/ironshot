@@ -4,6 +4,8 @@ use crate::{
     animation::rig::{Joint, Skeleton},
 };
 
+mod constrained;
+
 fn arm(lengths: &[f32]) -> Pose {
     let mut joints = vec![Joint::default()];
     for (i, &length) in lengths.iter().enumerate() {

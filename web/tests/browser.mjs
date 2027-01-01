@@ -618,6 +618,139 @@ try {
       assert.equal(await active(), "gpu");
     }
     assert.equal(await page.evaluate(() => document.body.scrollWidth), 390);
+    // Two separately decoded sources, with a reversed and trimmed shot, a
+    // scene transition, and one local model shared by two saved snapshots.
+    await model("clips.ironshot", projectBytes);
+    await page.waitForFunction(() => document.querySelector("#scene").value === "local");
+    await page.click("#editSequence");
+    await page.click("#addShot");
+    const setField = async (id, value) => {
+      await page.locator(id).fill(String(value));
+      await page.locator(id).press("Enter");
+    };
+    await setField("#shotOut", 15);
+    await page.selectOption("#rate", "-2");
+    assert.equal(await page.evaluate(() => document.body.scrollWidth), 390);
+    await page.setViewportSize({ width: 1024, height: 720 });
+    await page.click("#copyShot");
+    await page.click("#leftShot");
+    await page.click("#programMode");
+    await page.click("#loadShot");
+    await page.selectOption("#clip", "0");
+    await page.click("#updateShot");
+    await setField("#shotName", "Slide");
+    await setField("#shotOut", 15);
+    await page.selectOption("#scene", "bearing");
+    await page.click("#addShot");
+    await setField("#shotOut", 7);
+    await page.selectOption("#transition", "dissolve");
+    await setField("#overlap", 3);
+    await page.click("#deleteShot");
+    await page.click("#undoShot");
+    assert.equal(await page.locator("#strip button").count(), 3);
+    await page.click("#programMode");
+    assert.equal(await page.textContent("#total"), " / 020");
+    await page.click("#play");
+    await page.waitForFunction(() => document.querySelector("#frame").value !== "013");
+    await page.click("#play");
+    await page.locator("#seek").fill("14");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "014");
+    assert.equal(await page.locator("#strip [data-live]").count(), 2);
+    assert.match(await page.textContent("#programName"), /→/);
+    const programPixels = () =>
+      page.evaluate(async () => {
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+        return document.getElementById("program").toDataURL();
+      });
+    const original = mode === "cpu" ? await programPixels() : null;
+    await page.click("#studio summary");
+    await page.selectOption("#format", "gif");
+    await page.selectOption("#frameStep", "1");
+    await page.selectOption("#gifSize", "320");
+    assert.match(await page.textContent("#imageSize"), /21 frames · 24 fps/);
+    const projectEvent = page.waitForEvent("download");
+    await page.click("#saveProject");
+    const editFile = await projectEvent;
+    assert.equal(editFile.suggestedFilename(), "sequence.ironshot");
+    const editBytes = await readFile(await editFile.path());
+    assert.equal(editBytes.readUInt32LE(8), 2);
+    assert.equal(editBytes.readUInt32LE(16), animationFixture(true).length);
+    assert.equal(editBytes.readUInt32LE(20), panorama.length);
+    await page.click("#deleteShot");
+    await model("sequence.ironshot", editBytes);
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll("#strip button").length === 3 &&
+        document.querySelector("#frame").value === "014",
+    );
+    assert.equal(await page.inputValue("#transition"), "dissolve");
+    assert.equal(await page.inputValue("#overlap"), "3");
+    if (mode === "cpu")
+      assert.ok(
+        original === (await programPixels()),
+        "Sequence round trip must reproduce the mixed frame",
+      );
+    const animationEvent = page.waitForEvent("download", { timeout: 90000 });
+    await page.click("#export");
+    const movieFile = await animationEvent;
+    assert.equal(movieFile.suggestedFilename(), "sequence.gif");
+    const cut = await readFile(await movieFile.path());
+    const info = await page.evaluate(async (bytes) => {
+      const decoder = new ImageDecoder({
+        type: "image/gif",
+        data: Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0)),
+      });
+      await decoder.tracks.ready;
+      const count = decoder.tracks.selectedTrack.frameCount;
+      const canvas = new OffscreenCanvas(80, 40);
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const frames = [];
+      for (const frameIndex of [0, 14, 20]) {
+        const { image } = await decoder.decode({ frameIndex });
+        ctx.drawImage(image, 0, 0, 80, 40);
+        image.close();
+        frames.push(ctx.getImageData(0, 0, 80, 40).data);
+      }
+      decoder.close();
+      return {
+        count,
+        distinct: frames
+          .slice(0, 2)
+          .every((rgba, i) => rgba.some((v, j) => Math.abs(v - frames[i + 1][j]) > 15)),
+      };
+    }, cut.toString("base64"));
+    assert.deepEqual(info, { count: 21, distinct: true });
+    await page.click("#strip button:first-child");
+    assert.equal(await page.inputValue("#rate"), "-2");
+    await page.click("#loadShot");
+    assert.equal(await page.inputValue("#clip"), "0");
+    assert.equal(await page.textContent("#environment"), "project.hdr");
+    console.log("Sequence", mode, editBytes.length, "bytes", info.count, "decoded frames");
+    await page.click("#editSequence");
+    const rig = JSON.parse(animationFixture(false));
+    rig.scenes.push({ name: "Detail", nodes: [0] });
+    rig.nodes[0].children = [1];
+    rig.nodes.push({ camera: 0, translation: [0, 0, 4] });
+    rig.cameras = [
+      { name: "Dolly", type: "perspective", perspective: { yfov: 1, znear: 0.1, zfar: 100 } },
+    ];
+    await model("rig.gltf", JSON.stringify(rig));
+    await page.waitForFunction(() => document.getElementById("gltfScene").options.length === 2);
+    await page.click("#studio summary");
+    await page.selectOption("#gltfScene", "1");
+    assert.equal(await page.textContent("#gltfScene option:checked"), "Detail");
+    await page.selectOption("#gltfCamera", "0");
+    assert.equal(await page.textContent("#gltfCamera option:checked"), "Dolly");
+    const rigDownload = page.waitForEvent("download");
+    await page.click("#saveProject");
+    const rigProject = await readFile(await (await rigDownload).path());
+    await page.selectOption("#scene", "bearing");
+    await model("rig.ironshot", rigProject);
+    await page.waitForFunction(() => document.getElementById("gltfCamera").value === "0");
+    assert.equal(await page.inputValue("#gltfScene"), "1");
+    await page.selectOption("#scene", "bearing");
+    await page.selectOption("#scene", "local");
+    assert.equal(await page.inputValue("#gltfScene"), "1");
     assert.deepEqual(errors, []);
     await page.close();
   }

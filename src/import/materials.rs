@@ -53,6 +53,7 @@ pub(super) fn requirements(names: Vec<String>) -> Result<HashSet<String>, Import
                 | DISPERSION
                 | VOLUME
                 | TRANSFORM
+                | "KHR_lights_punctual"
                 | "KHR_materials_transmission"
                 | "KHR_materials_ior"
                 | "KHR_materials_emissive_strength"

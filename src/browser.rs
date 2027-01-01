@@ -5,6 +5,7 @@ mod bindings;
 mod lens;
 mod look;
 mod model;
+mod montage;
 mod planetary;
 #[cfg(target_arch = "wasm32")]
 mod surface;
@@ -28,6 +29,7 @@ struct Shot {
     materials: look::Materials,
     framing: view::Framing,
     source: Source,
+    rig: model::Rig,
 }
 
 impl Shot {
@@ -40,19 +42,33 @@ impl Shot {
             materials: Default::default(),
             framing: Default::default(),
             source,
+            rig: Default::default(),
         }
     }
     fn sample(&mut self, phase: f32, view: View) -> Camera {
         let mut camera = match &self.source {
             Source::Bearing => view::pose(&mut self.scene, true, phase, view),
             Source::Model => {
-                let rotation = if self.framing.fixed { 0. } else { phase };
-                view::pose(&mut self.original, false, rotation, view)
+                if let Some(index) = self.rig.camera {
+                    view::adjust(self.rig.cameras[index].camera, view)
+                } else {
+                    let rotation = if self.framing.fixed { 0. } else { phase };
+                    view::pose(&mut self.original, false, rotation, view)
+                }
             }
             Source::Animated(clip, lo, hi) => {
-                clip.motion
-                    .pose(&mut self.scene, phase * clip.motion.duration());
-                view::adjust(Camera::fit(*lo, *hi, view.aspect), view)
+                let seconds = phase * clip.motion.duration();
+                clip.motion.pose(&mut self.scene, seconds);
+                let camera = self
+                    .rig
+                    .camera
+                    .map(|index| {
+                        clip.motion
+                            .camera_at(index, seconds)
+                            .unwrap_or(self.rig.cameras[index].camera)
+                    })
+                    .unwrap_or_else(|| Camera::fit(*lo, *hi, view.aspect));
+                view::adjust(camera, view)
             }
             Source::Planetary => {
                 planetary::animate(&mut self.scene, phase);
@@ -94,8 +110,12 @@ impl Shot {
             _ => Err("Unknown sample scene".into()),
         }
     }
+    #[cfg(test)]
     fn open(name: &str, bytes: &[u8]) -> Result<Self, String> {
-        let (scene, motion) = model::open(name, bytes)?;
+        Self::open_scene(name, bytes, None)
+    }
+    fn open_scene(name: &str, bytes: &[u8], selected: Option<usize>) -> Result<Self, String> {
+        let model::Model { scene, motion, rig } = model::open(name, bytes, selected)?;
         let source = if let Some(clip) = motion {
             let (lo, hi) = clip
                 .motion
@@ -105,7 +125,16 @@ impl Shot {
         } else {
             Source::Model
         };
-        Ok(Self::new(scene, source))
+        let mut shot = Self::new(scene, source);
+        shot.rig = rig;
+        Ok(shot)
+    }
+    fn select_camera(&mut self, index: Option<usize>) -> Result<(), String> {
+        if index.is_some_and(|i| i >= self.rig.cameras.len()) {
+            return Err("Unknown model camera.".into());
+        }
+        self.rig.camera = index;
+        Ok(())
     }
     fn animation(&self) -> Option<&model::Animation> {
         match &self.source {
@@ -126,6 +155,7 @@ impl Shot {
         let bounds = motion.sampled_bounds(&scene).ok_or("Empty animation")?;
         (*lo, *hi) = bounds;
         clip.motion = motion;
+        clip.motion.set_lights_enabled(!self.rig.studio);
         clip.index = index;
         self.scene.instances = scene.instances;
         self.apply_materials();

@@ -19,6 +19,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 For memory-resident data use `gltf_scene` or `gltf_animated`. Both accept self-contained JSON and GLB. `gltf_scene_with_buffers` lets a host resolve external geometry while images remain embedded. Disk loaders resolve resources inside the model directory and never fetch network URLs.
 
+## Scenes, cameras and lighting
+
+`GltfOptions` selects a scene and exposes its placed cameras. Scene and clip indices refer to the original glTF arrays and start at zero. Omitting the scene selects the document default, falling back to the first scene. Omitting the clip keeps the rest pose. The same options work with `load`, `from_slice` and `from_slice_with_buffers`.
+
+```rust
+use ironshot::{Frame, Rasterizer, export, import::GltfOptions};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut model = GltfOptions { scene: Some(0), clip: Some(0) }.load("gimbal.glb")?;
+    model.try_pose(0.67)?;
+    let view = model.cameras.first().ok_or("no camera in scene")?;
+    let width = (720.0 * view.aspect_ratio.unwrap_or(16.0 / 9.0)).round() as u32;
+    let mut frame = Frame::new(width, 720)?;
+    Rasterizer::default().render(&model.scene, &view.camera, &mut frame);
+    let bytes = export::glb_with_cameras(&model.scene, &model.cameras)?;
+    std::fs::write("posed.glb", bytes)?;
+    Ok(())
+}
+```
+
+The CLI accepts `--gltf-scene` and `--gltf-camera`. Camera indices refer to the selected scene’s camera nodes in breadth-first order. Repeated instances of a camera definition each have a pose. The node name takes precedence over the camera definition’s name. Match the output aspect ratio to the camera to preserve horizontal framing. A perspective camera with no aspect ratio follows the viewport. Orthographic height is twice `ymag`. Ironshot uses positive finite clipping distances. A zero orthographic near plane becomes at most 0.000001 scene units, and a missing perspective far plane becomes at least one billion units.
+
+`GltfScene::try_pose` evaluates geometry, cameras and lights at the same absolute time. `Motion::camera_at` samples a camera independently. Camera and light nodes inherit parent translation and orientation. Scale affects placement, while field of view, spot angles and intensity remain constant. Keep camera and light order fixed during playback. To replace an imported rig temporarily, call `Motion::set_lights_enabled(false)` before editing the light vectors. Restore the original light vectors before enabling animation again. `Motion::unbind_lights` removes the bindings permanently.
+
+Directional, point and spot emitters use [KHR_lights_punctual](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_lights_punctual). The CPU renderer uses the linear RGB color multiplied by the supplied intensity, in lux for directional lights and candela for point and spot lights. Point and spot emitters use inverse-square attenuation, optional range and, for spots, inner and outer half-angles. Adjust exposure for bright photometric values. A placed light replaces the default directional lights and ambient fill. A scene with no authored lighting retains the default setup. Check `GltfScene::has_lighting` before adding a host studio. The loader allows up to 4096 placed lights on native builds and 256 in WebAssembly.
+
+## GLB round trips
+
+`export::glb` keeps the geometry and materials of a still. `export::glb_with_cameras` also includes the supplied cameras and the scene’s directional, point and spot lights. An empty camera slice exports lights alongside any geometry. A standalone rig can be imported and exported without any meshes. Camera orientation and projection are standard glTF. Ironshot stores target distance, aperture radius, focus distance, ambient fill, background and exposure in `extras.ironshot`. Area lights, HDR backgrounds and procedural studio domes stay with the host.
+
+For animation, start a `TransformClip` with `new_with_cameras`, add poses with `push_with_cameras`, then call `glb`. Keep the visible rigid meshes, camera order, lenses and light parameters fixed between poses. The exported clip samples world transforms at the supplied frame rate and flattens the hierarchy. Deformed meshes can be exported as individual stills.
+
+The [gimbal example](../examples/gltf_scene.rs) generates an animated GLB with a moving perspective camera, a fixed plan view and a moving spotlight. It reloads the file and renders three views into a PNG on the CPU.
+
+```sh
+cargo run --release --no-default-features --features import --example gltf_scene -- gimbal.png
+```
+
 ## glTF materials
 
 | Input | Rendering behavior |
@@ -51,4 +89,4 @@ This conversion is approximate. Sharp edges and fine detail may soften, especial
 - The importer accepts dense accessors and sparse morph deltas. Each primitive can have up to 1024 morph targets and eight sets of joint influences. The combined geometry and decoded animation budget is 512 MiB on native platforms and 128 MiB in WebAssembly. The separate RGBA8 image budget is 512 MiB on native platforms and 64 MiB in WebAssembly.
 - OBJ and STL supply geometry with a default material. External OBJ material libraries are ignored.
 
-Run the focused integration tests with `cargo test --release --no-default-features --features import --test gltf_materials --test gltf_uv`.
+Run the focused integration tests with `cargo test --release --no-default-features --features import --test gltf_materials --test gltf_uv --test gltf_scene`.

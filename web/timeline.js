@@ -265,25 +265,62 @@ class ViewerProject {
     return (crc ^ 0xffffffff) >>> 0;
   }
 
-  static #checkSizes(sizes) {
+  static #checkSizes(sizes, version) {
+    const factor = version === 2 ? 2 : 1;
     for (let i = 0; i < sizes.length; i++) {
-      if (sizes[i] > this.#limits[i])
+      if (sizes[i] > this.#limits[i] * factor)
         throw RangeError(
-          ["Project settings exceed 2 MiB.", "Model exceeds 32 MiB.", "HDR exceeds 16 MiB."][i],
+          ["Project settings exceed ", "Model exceeds ", "HDR exceeds "][i] +
+            ((this.#limits[i] * factor) >> 20) +
+            " MiB.",
         );
     }
     if (!sizes[0]) throw Error("Missing project settings.");
   }
 
   static pack(state, model, hdr) {
+    return this.#write(1, state, model ? [model] : [], hdr ? [hdr] : []);
+  }
+
+  // Version 2 keeps a pool of assets, so duplicating a shot or changing
+  // clips in one model does not duplicate the GLB or panorama in the file.
+  static packSequence(source, sequence, edit) {
+    const models = [],
+      hdrs = [];
+    const index = (list, bytes) => {
+      if (!bytes?.length) return null;
+      const id = list.indexOf(bytes);
+      return id < 0 ? list.push(bytes) - 1 : id;
+    };
+    const reference = ({ state, model, hdr }) => ({
+      state,
+      model: index(models, model),
+      hdr: index(hdrs, hdr),
+    });
+    const manifest = {
+      source: reference(source),
+      edit,
+      shots: sequence.items.map(({ project, ...shot }) => ({
+        ...shot,
+        project: reference(project),
+      })),
+      models: models.map((asset) => asset.length),
+      hdrs: hdrs.map((asset) => asset.length),
+    };
+    return this.#write(2, manifest, models, hdrs);
+  }
+
+  static #write(version, state, models, hdrs) {
     const manifest = new TextEncoder().encode(JSON.stringify(state));
-    const sections = [manifest, model ?? new Uint8Array(), hdr ?? new Uint8Array()];
-    this.#checkSizes(sections.map((bytes) => bytes.length));
+    const length = (assets) => assets.reduce((n, bytes) => n + bytes.length, 0);
+    const sizes = [manifest.length, length(models), length(hdrs)];
+    this.#checkSizes(sizes, version);
+    const sections = [manifest, ...models, ...hdrs];
     const header = new Uint8Array(this.#headerSize);
     header.set(new TextEncoder().encode(this.#magic));
     const words = new DataView(header.buffer);
-    words.setUint32(8, 1, true);
-    sections.forEach((bytes, i) => words.setUint32(12 + 4 * i, bytes.length, true));
+    words.setUint32(8, version, true);
+    sizes.forEach((length, i) => words.setUint32(12 + 4 * i, length, true));
     words.setUint32(24, this.#checksum(sections), true);
     return new Blob([header, ...sections], { type: "application/octet-stream" });
   }
@@ -295,9 +332,10 @@ class ViewerProject {
       throw Error("Choose a viewer project saved as .ironshot.");
     const words = new DataView(header);
     const version = words.getUint32(8, true);
-    if (version !== 1) throw Error(`Unsupported viewer project version ${version}.`);
+    if (version !== 1 && version !== 2)
+      throw Error(`Unsupported viewer project version ${version}.`);
     const sizes = this.#limits.map((_, i) => words.getUint32(12 + i * 4, true));
-    this.#checkSizes(sizes);
+    this.#checkSizes(sizes, version);
     if (file.size !== sizes.reduce((sum, n) => sum + n, this.#headerSize))
       throw Error("The project is truncated or contains extra data.");
     const sections = [];
@@ -315,8 +353,59 @@ class ViewerProject {
     } catch {
       throw Error("Invalid project settings. Expected UTF-8 JSON.");
     }
+    if (version === 2) return this.#sequence(state, model, hdr);
     this.#validate(state, model.length, hdr.length);
     return { state, model, hdr };
+  }
+
+  static #sequence(manifest, modelBytes, hdrBytes) {
+    const { source, shots, edit } = manifest;
+    if (!Array.isArray(shots) || !shots.length || shots.length > 32)
+      throw Error("Expected a sequence of 1 to 32 shots.");
+    const split = (bytes, sizes, limit) => {
+      if (!Array.isArray(sizes) || sizes.length > shots.length + 1)
+        throw Error("Invalid asset list.");
+      let offset = 0;
+      const assets = sizes.map((size) => {
+        if (!Number.isInteger(size) || size < 1 || size > limit || offset + size > bytes.length)
+          throw Error("Invalid sequence asset size.");
+        const start = offset;
+        offset += size;
+        return bytes.subarray(start, offset);
+      });
+      if (offset !== bytes.length) throw Error("Incomplete sequence asset table.");
+      return assets;
+    };
+    const models = split(modelBytes, manifest.models, this.#limits[1]);
+    const hdrs = split(hdrBytes, manifest.hdrs, this.#limits[2]);
+    const resolve = (assets, id) => {
+      if (id === null) return new Uint8Array();
+      if (!Number.isInteger(id) || id < 0 || id >= assets.length)
+        throw Error("Missing sequence asset.");
+      return assets[id];
+    };
+    const project = (ref) => {
+      const model = resolve(models, ref.model),
+        hdr = resolve(hdrs, ref.hdr);
+      this.#validate(ref.state, model.length, hdr.length);
+      return { state: ref.state, model, hdr };
+    };
+    const sequence = new ShotSequence(
+      shots.map((shot) => ({ ...shot, project: project(shot.project) })),
+    );
+    if (
+      !Number.isInteger(edit?.selected) ||
+      edit.selected < 0 ||
+      edit.selected >= shots.length ||
+      !Number.isInteger(edit.frame) ||
+      edit.frame < 0 ||
+      edit.frame >= sequence.length ||
+      ![".25", ".5", "1", "2"].includes(edit.speed) ||
+      typeof edit.preview !== "boolean" ||
+      typeof edit.open !== "boolean"
+    )
+      throw Error("Invalid sequence playhead or selection.");
+    return { ...project(source), sequence, edit };
   }
 
   static #validate(state, modelSize, hdrSize) {
@@ -337,6 +426,8 @@ class ViewerProject {
       asset(state.model, modelSize), "model");
     require(asset(state.hdr, hdrSize), "HDR file");
     require(state.clip === null || integer(state.clip), "clip");
+    for (const id of ["gltfScene", "gltfCamera"])
+      require(state[id] == null || (state.scene === "local" && integer(state[id], 32767)), id);
     require(integer(state.frame), "frame");
     require(state.seconds === null ||
       (Number.isFinite(state.seconds) && state.seconds >= 0), "clip time");

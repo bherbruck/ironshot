@@ -1,4 +1,4 @@
-//! Static binary glTF export of visible instances and their PBR surfaces.
+//! Binary glTF export of visible instances, PBR surfaces and optional camera and light rigs.
 use crate::Scene;
 
 #[derive(Debug, thiserror::Error)]
@@ -11,6 +11,8 @@ pub enum ExportError {
     Animation,
     #[error("the scene has no visible instances")]
     Empty,
+    #[error("invalid camera or missing aspect ratio for an orthographic camera")]
+    Camera,
     #[error("the scene exceeds the 32-bit GLB size limit")]
     TooLarge,
     #[error("cannot represent the supplied UV shear with KHR_texture_transform")]
@@ -29,6 +31,7 @@ mod binary;
 mod clip;
 pub use clip::TransformClip;
 mod materials;
+mod rig;
 
 use binary::Buffers;
 use glam::Mat4;
@@ -45,10 +48,25 @@ use std::{collections::HashMap, sync::Arc};
 /// parameters only. Lighting, cameras and motion tracks remain in the host.
 /// World-space anisotropy and nonstandard scattering parameters use extras.
 pub fn glb(scene: &Scene) -> Result<Vec<u8>, ExportError> {
-    encode_scene(scene, None)
+    encode_scene(scene, None, None)
 }
 
-fn encode_scene(scene: &Scene, clip: Option<&TransformClip>) -> Result<Vec<u8>, ExportError> {
+/// Export a still including placed cameras and all directional, point and
+/// spot lights. Pass an empty slice to export lights without a camera.
+/// Area lights, HDR images and the studio dome are not glTF punctual lights.
+/// See [TransformClip::new_with_cameras] for a moving rig.
+pub fn glb_with_cameras(
+    scene: &Scene,
+    cameras: &[crate::import::GltfCamera],
+) -> Result<Vec<u8>, ExportError> {
+    encode_scene(scene, Some(cameras), None)
+}
+
+fn encode_scene(
+    scene: &Scene,
+    cameras: Option<&[crate::import::GltfCamera]>,
+    clip: Option<&TransformClip>,
+) -> Result<Vec<u8>, ExportError> {
     scene.validate()?;
     let mut buffers = Buffers::default();
     let mut materials = Materials::default();
@@ -89,23 +107,29 @@ fn encode_scene(scene: &Scene, clip: Option<&TransformClip>) -> Result<Vec<u8>, 
         }
         nodes.push(node);
     }
-    if nodes.is_empty() {
-        return Err(ExportError::Empty);
-    }
     let mut doc = json!({
         "asset":{"version":"2.0","generator":concat!("Ironshot ",env!("CARGO_PKG_VERSION"))},
-        "scene":0,"scenes":[{"nodes":(0..nodes.len()).collect::<Vec<_>>()}],
-        "buffers":[{"byteLength":buffers.bytes.len()}]
+        "scene":0,"scenes":[{"nodes":(0..nodes.len()).collect::<Vec<_>>()}]
     });
     doc["nodes"] = Value::Array(nodes);
+    if !meshes.is_empty() {
+        doc["meshes"] = Value::Array(meshes);
+        materials.finish(&mut doc);
+    }
+    if let Some(cameras) = cameras {
+        rig::write(&scene.lighting, cameras, &mut doc)?;
+    }
+    if doc["nodes"].as_array().is_none_or(Vec::is_empty) {
+        return Err(ExportError::Empty);
+    }
     if let Some(clip) = clip {
         clip.write(&mut doc, &mut buffers)?;
     }
-    doc["buffers"][0]["byteLength"] = json!(buffers.bytes.len());
-    doc["meshes"] = Value::Array(meshes);
-    doc["accessors"] = Value::Array(buffers.accessors);
-    doc["bufferViews"] = Value::Array(buffers.views);
-    materials.finish(&mut doc);
+    if !buffers.bytes.is_empty() {
+        doc["buffers"] = json!([{"byteLength":buffers.bytes.len()}]);
+        doc["accessors"] = Value::Array(buffers.accessors);
+        doc["bufferViews"] = Value::Array(buffers.views);
+    }
     encode(&serde_json::to_vec(&doc)?, &buffers.bytes)
 }
 
@@ -118,12 +142,12 @@ fn requires_baking(m: Mat4) -> bool {
 }
 
 fn encode(json: &[u8], bin: &[u8]) -> Result<Vec<u8>, ExportError> {
-    // Header, two chunk headers, then padded JSON and BIN. gltf-rs casts
+    // Header and padded JSON, with an optional BIN chunk. gltf-rs casts
     // lengths to u32 internally, so check the complete container first.
     let padded = |len: usize| len.checked_next_multiple_of(4).ok_or(ExportError::TooLarge);
     let length = padded(json.len())?
         .checked_add(padded(bin.len())?)
-        .and_then(|n| n.checked_add(28))
+        .and_then(|n| n.checked_add(if bin.is_empty() { 20 } else { 28 }))
         .and_then(|n| u32::try_from(n).ok())
         .ok_or(ExportError::TooLarge)?;
     let mut result = Vec::new();
@@ -137,7 +161,7 @@ fn encode(json: &[u8], bin: &[u8]) -> Result<Vec<u8>, ExportError> {
             length,
         },
         json: json.into(),
-        bin: Some(bin.into()),
+        bin: (!bin.is_empty()).then(|| bin.into()),
     }
     .to_writer(&mut result)?;
     Ok(result)

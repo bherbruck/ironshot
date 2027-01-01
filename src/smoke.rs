@@ -3,8 +3,10 @@
 //! A port of the bounded plume workflow in Bloodshot's `plume3d` and
 //! `dust_solver`. Gas leaving the grid escapes. A hot source drives buoyancy,
 //! and its cooling temperature controls emission. Use zero emission to model
-//! smoke or steam. Fuel and oxidizer react after mixing. Static signed distance
+//! smoke or steam. Fuel and oxidizer react after mixing. Signed distance
 //! fields supply impermeable walls for transport and pressure projection.
+//! Use [Plume::solver_with_motion] for rotating or translating obstacles
+//! and local outlets. See `examples/moving_smoke.rs` for a rotary burner.
 //!
 //! Call [Frame::enable_linear](crate::Frame::enable_linear) before rendering
 //! opaque geometry, then [Solver::composite] before display post-processing.
@@ -15,6 +17,9 @@
 
 mod combustion;
 mod grid;
+mod motion;
+#[cfg(test)]
+mod moving_tests;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -28,6 +33,7 @@ use thiserror::Error;
 use crate::geometry::sdf::Sdf;
 pub use combustion::Combustion;
 use grid::Grid;
+pub use motion::{Kinematics, MovingBody};
 pub use render::Volume;
 use walls::Walls;
 
@@ -80,6 +86,19 @@ impl Default for Source {
             start: Duration::ZERO,
             duration: None,
         }
+    }
+}
+
+impl Source {
+    fn valid(&self) -> bool {
+        self.center.is_finite()
+            && self.velocity.is_finite()
+            && self.radius.is_finite()
+            && self.radius > 0.
+            && (0.0..=1.).contains(&self.premix)
+            && [self.heat, self.density, self.turbulence, self.fuel]
+                .into_iter()
+                .all(|v| v.is_finite() && v >= 0.)
     }
 }
 
@@ -149,8 +168,19 @@ pub struct Sample {
     pub heat: f32,
     pub fuel: f32,
     pub oxidizer: f32,
-    /// Fuel consumed per second during the most recent tick.
+    /// Fuel consumed per second during the most recent substep.
     pub reaction_rate: f32,
+}
+
+/// Final pressure projection of the last completed tick. RMS velocity
+/// divergence is measured in inverse seconds over open air cells after
+/// subtracting the prescribed expansion from combustion.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PressureStats {
+    pub substeps: u32,
+    pub solid_cells: usize,
+    pub divergence_before: f32,
+    pub divergence_after: f32,
 }
 
 /// Persistent simulation storage for one playback cursor. No per-tick allocation.
@@ -158,6 +188,8 @@ pub struct Solver<'a> {
     config: &'a Plume,
     grid: Grid,
     walls: Walls,
+    bodies: &'a [MovingBody],
+    stats: PressureStats,
     reaction: Vec<f32>,
     reactive: bool,
     tick: u64,
@@ -168,7 +200,6 @@ pub struct Solver<'a> {
     corrected: Vec<Vec4>,
     divergence: Vec<f32>,
     pressure: Vec<f32>,
-    next_p: Vec<f32>,
 }
 
 impl Plume {
@@ -183,16 +214,7 @@ impl Plume {
             || [self.cooling, self.dissipation, self.drag, self.vorticity]
                 .into_iter()
                 .any(invalid)
-            || self.sources.iter().any(|s| {
-                !s.center.is_finite()
-                    || !s.velocity.is_finite()
-                    || !s.radius.is_finite()
-                    || s.radius <= 0.0
-                    || !(0.0..=1.0).contains(&s.premix)
-                    || [s.heat, s.density, s.turbulence, s.fuel]
-                        .into_iter()
-                        .any(invalid)
-            })
+            || self.sources.iter().any(|s| !s.valid())
         {
             return Err(SmokeError::Settings);
         }
@@ -201,6 +223,8 @@ impl Plume {
             config: self,
             grid,
             walls: Walls::new(grid, self)?,
+            bodies: &[],
+            stats: PressureStats::default(),
             reaction: vec![0.0; len],
             reactive: self.sources.iter().any(|s| s.fuel > 0.0),
             tick: 0,
@@ -210,7 +234,6 @@ impl Plume {
             next_m: vec![Vec4::ZERO; len],
             corrected: vec![Vec4::ZERO; len],
             pressure: vec![0.0; len],
-            next_p: vec![0.0; len],
             divergence: vec![0.0; len],
         };
         solver.walls.seal(grid, &mut solver.velocity, self.wind);
@@ -226,26 +249,27 @@ impl Solver<'_> {
         let target = u64::try_from(((time.as_nanos() + 1) * hz - 1) / 1_000_000_000)
             .map_err(|_| SmokeError::Diverged)?;
         if target < self.tick {
-            self.reset();
+            self.reset()?;
         }
         while self.tick < target {
-            self.step();
-            if self.velocity.iter().any(|v| !v.is_finite())
-                || self.medium.iter().any(|v| !v.is_finite())
-            {
-                self.reset();
-                return Err(SmokeError::Diverged);
+            if let Err(error) = self.step() {
+                self.reset()?;
+                return Err(error);
             }
             self.tick += 1;
         }
         Ok(())
     }
 
+    pub fn pressure_stats(&self) -> Option<PressureStats> {
+        (self.tick > 0).then_some(self.stats)
+    }
+
     pub fn sample(&self, position: Vec3) -> Sample {
         let p = self.grid.local(position);
-        if self.walls.contains(self.grid, p) {
+        if let Some(velocity) = self.obstacle_velocity(position) {
             return Sample {
-                velocity: Vec3::ZERO,
+                velocity,
                 density: 0.0,
                 heat: 0.0,
                 fuel: 0.0,
@@ -255,7 +279,7 @@ impl Solver<'_> {
         }
         let m = self.walls.sample_gas(self.grid, &self.medium, p);
         Sample {
-            velocity: self.grid.sample(&self.velocity, p) + self.config.wind,
+            velocity: self.grid.flow(&self.velocity, p) + self.config.wind,
             density: m.x,
             heat: m.y,
             fuel: m.z,
@@ -264,20 +288,56 @@ impl Solver<'_> {
         }
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), SmokeError> {
         self.tick = 0;
         self.velocity.fill(Vec3::ZERO);
         self.medium.fill(Vec4::ZERO);
         self.next_v.fill(Vec3::ZERO);
         self.next_m.fill(Vec4::ZERO);
         self.reaction.fill(0.0);
+        self.stats = PressureStats::default();
+        self.walls.move_to(self.grid, self.bodies, 0.)?;
         self.walls
             .seal(self.grid, &mut self.velocity, self.config.wind);
+        Ok(())
     }
 
-    fn step(&mut self) {
+    fn step(&mut self) -> Result<(), SmokeError> {
+        let start = self.seconds();
+        let end = (self.tick + 1) as f64 / f64::from(self.config.ticks_per_second);
+        let count = self.motion_steps(start, end)?;
+        self.stats.substeps = count;
+        let mut from = start;
+        for j in 1..=count {
+            let to = if j == count {
+                end
+            } else {
+                start + (end - start) * f64::from(j) / f64::from(count)
+            };
+            if !self.bodies.is_empty() {
+                self.walls.move_to(self.grid, self.bodies, to)?;
+                self.displace();
+                // Project before tracing to move the gas out of the way
+                // of this pose, then project the freshly advected field.
+                if self.walls.active {
+                    self.project();
+                }
+            }
+            self.substep(from, to);
+            if self.velocity.iter().any(|v| !v.is_finite())
+                || self.medium.iter().any(|v| !v.is_finite())
+                || self.reaction.iter().any(|v| !v.is_finite())
+            {
+                return Err(SmokeError::Diverged);
+            }
+            from = to;
+        }
+        Ok(())
+    }
+
+    fn substep(&mut self, start: f64, end: f64) {
         let c = self.config;
-        let dt = 1.0 / f32::from(c.ticks_per_second);
+        let dt = (end - start) as f32;
         let scale = dt / c.cell_size;
         let decay = Vec4::new(
             (-c.dissipation * dt).exp(),
@@ -288,12 +348,24 @@ impl Solver<'_> {
         let drag = (-c.drag * dt).exp();
         let grid = self.grid;
         self.next_v.fill(Vec3::ZERO);
+        self.next_m.fill(Vec4::ZERO);
         let trace = |i: usize, p: Vec3, h: f32| {
-            let mid = self
+            let mid = self.walls.clip(
+                grid,
+                p,
+                p - (grid.centered(&self.velocity, i) + c.wind) * (h * 0.5),
+            );
+            let from = self
                 .walls
-                .clip(grid, p, p - (self.velocity[i] + c.wind) * (h * 0.5));
-            self.walls
-                .clip(grid, p, p - (grid.sample(&self.velocity, mid) + c.wind) * h)
+                .clip(grid, p, p - (grid.flow(&self.velocity, mid) + c.wind) * h);
+            // Past the open edge use incoming air. Interpolating through
+            // a ghost layer could otherwise reach behind a wall that
+            // terminates exactly on the boundary.
+            if from.min_element() < 0.5 || !from.cmple(grid.limit - 0.5).all() {
+                Vec3::ZERO
+            } else {
+                from
+            }
         };
         // Midpoint semi-Lagrangian advection of momentum and scalar fields.
         grid.each(|i, p| {
@@ -321,7 +393,7 @@ impl Solver<'_> {
         });
         std::mem::swap(&mut self.velocity, &mut self.next_v);
         std::mem::swap(&mut self.medium, &mut self.corrected);
-        self.inject();
+        self.inject(start, end);
         if self.reactive {
             self.burn(dt);
         }
@@ -331,21 +403,30 @@ impl Solver<'_> {
         self.project();
     }
 
-    fn inject(&mut self) {
-        let hz = f64::from(self.config.ticks_per_second);
-        let t = self.tick as f64 / hz;
-        for s in &self.config.sources {
+    fn inject(&mut self, t: f64, end: f64) {
+        let stationary = self
+            .config
+            .sources
+            .iter()
+            .map(|s| (s, Kinematics::default()));
+        let moving = self
+            .walls
+            .motion
+            .iter()
+            .flat_map(|m| self.bodies.iter().zip(&m.poses))
+            .flat_map(|(body, &pose)| body.sources.iter().map(move |s| (s, pose)));
+        for (s, pose) in stationary.chain(moving) {
             let start = s.start.as_secs_f64();
             let stop = s
                 .duration
                 .map_or(f64::INFINITY, |d| start + d.as_secs_f64());
-            let dt = ((t + 1.0 / hz).min(stop) - t.max(start)) as f32;
+            let dt = (end.min(stop) - t.max(start)) as f32;
             if dt <= 0.0 {
                 continue;
             }
             let phase = (t - start) as f32;
             let seed = (s.seed as f64 * 2.399963229728653 % std::f64::consts::TAU) as f32;
-            let center = self.grid.local(s.center);
+            let center = self.grid.local(pose.position + pose.rotation * s.center);
             let radius = s.radius / self.grid.cell;
             self.grid.each(|i, p| {
                 let delta = (p - center) / radius;
@@ -356,12 +437,15 @@ impl Solver<'_> {
                 let profile = (1.0 - r2).powi(2);
                 let mix = 1.0 - (-dt * 32.0 * profile).exp();
                 // Disturb only the inlet. Advection carries the resulting folds.
+                let delta = pose.rotation.conjugate() * delta;
                 let eddy = Vec3::new(
                     (seed + phase * 12.0 + delta.z * 3.1).sin(),
                     (phase * 21.0 + delta.x * 2.7 + seed).sin() * 0.45,
                     (seed - phase * 9.0 + delta.y * 2.3).cos(),
                 );
-                self.velocity[i] = self.velocity[i].lerp(s.velocity + s.turbulence * eddy, mix);
+                let jet = pose.rotation * (s.velocity + s.turbulence * eddy)
+                    + pose.velocity_at(self.grid.world(p));
+                self.velocity[i] = self.velocity[i].lerp(jet, mix);
                 let deficit = self.config.combustion.ambient_oxidizer * (1.0 - s.premix);
                 self.medium[i] =
                     self.medium[i].lerp(Vec4::new(s.density, s.heat, s.fuel, deficit), mix);
@@ -411,21 +495,24 @@ impl Solver<'_> {
             }
         }
         self.pressure.fill(0.0);
-        self.next_p.fill(0.0);
         let [x, y, z] = self.grid.strides;
-        // Paired backward divergence and forward gradient yield exactly
-        // the seven-point Poisson stencil. Exterior pressure stays at zero.
+        // Red-black SOR on the paired divergence/gradient stencil.
+        // Solid faces already carry the prescribed wall flux in the RHS.
+        // Exterior pressure is zero, while solid neighbours drop out of
+        // both the sum and the diagonal.
         for _ in 0..self.config.pressure_iterations {
-            let p = &self.pressure;
-            self.grid.each(|i, _| {
-                if self.walls.solid[i] || self.walls.open[i] == 0 {
-                    return;
-                }
-                self.next_p[i] = (p[i + x] + p[i - x] + p[i + y] + p[i - y] + p[i + z] + p[i - z]
-                    - self.divergence[i])
-                    / f32::from(self.walls.open[i]);
-            });
-            std::mem::swap(&mut self.pressure, &mut self.next_p);
+            for parity in 0..2 {
+                let p = &mut self.pressure;
+                self.grid.color(parity, |i| {
+                    if self.walls.solid[i] || self.walls.open[i] == 0 {
+                        return;
+                    }
+                    let next = (p[i + x] + p[i - x] + p[i + y] + p[i - y] + p[i + z] + p[i - z]
+                        - self.divergence[i])
+                        / f32::from(self.walls.open[i]);
+                    p[i] += 1.55 * (next - p[i]);
+                });
+            }
         }
         self.grid.each(|i, pos| {
             if self.walls.solid[i] {
@@ -449,5 +536,24 @@ impl Solver<'_> {
         });
         self.walls
             .seal(self.grid, &mut self.velocity, self.config.wind);
+        let mut before = 0.;
+        let mut after = 0.;
+        let mut count = 0usize;
+        self.stats.solid_cells = 0;
+        self.grid.each(|i, _| {
+            if self.walls.solid[i] {
+                self.stats.solid_cells += 1;
+                return;
+            }
+            let v = self.velocity[i];
+            let div = v.x - self.velocity[i - x].x + v.y - self.velocity[i - y].y + v.z
+                - self.velocity[i - z].z;
+            before += f64::from(self.divergence[i]).powi(2);
+            after += f64::from(div - expansion * self.reaction[i]).powi(2);
+            count += 1;
+        });
+        let scale = self.grid.cell * (count.max(1) as f32).sqrt();
+        self.stats.divergence_before = before.sqrt() as f32 / scale;
+        self.stats.divergence_after = after.sqrt() as f32 / scale;
     }
 }

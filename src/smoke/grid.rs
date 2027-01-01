@@ -62,6 +62,34 @@ impl Grid {
         (p - self.min) / self.cell + Vec3::splat(0.5)
     }
 
+    pub fn world(self, p: Vec3) -> Vec3 {
+        self.min + (p - 0.5) * self.cell
+    }
+
+    /// Each vector component lives on its cell's positive face.
+    pub fn flow(self, data: &[Vec3], p: Vec3) -> Vec3 {
+        Vec3::from_array(std::array::from_fn(|k| {
+            self.sample(data, p - 0.5 * Vec3::AXES[k])[k]
+        }))
+    }
+
+    pub fn centered(self, data: &[Vec3], i: usize) -> Vec3 {
+        0.5 * (data[i] + Vec3::from_array(std::array::from_fn(|k| data[i - self.strides[k]][k])))
+    }
+
+    pub fn color(&self, parity: usize, mut visit: impl FnMut(usize)) {
+        let [nx, ny, nz] = self.size;
+        for z in 1..=nz {
+            for y in 1..=ny {
+                let base = z * self.strides[2] + y * self.strides[1];
+                let start = 1 + ((y + z + parity) & 1);
+                for x in (start..=nx).step_by(2) {
+                    visit(base + x);
+                }
+            }
+        }
+    }
+
     pub fn each(&self, mut visit: impl FnMut(usize, Vec3)) {
         let [nx, ny, nz] = self.size;
         for z in 1..=nz {

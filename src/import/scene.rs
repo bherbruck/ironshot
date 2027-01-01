@@ -1,10 +1,12 @@
 use super::{
+    GltfScene,
     ImportError::{self, Invalid},
-    Instance, Mesh, Motion, Parsed, Scene,
+    Instance, Mesh, Motion, Scene,
     budget::Budget,
-    buffers,
     deform::Deformation,
-    materials, uv,
+    materials,
+    rig::Rig,
+    uv,
 };
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use gltf::{
@@ -17,40 +19,17 @@ use std::{
     sync::Arc,
 };
 
-pub(super) fn import(
-    gltf: Parsed,
-    external: impl FnMut(&str, usize) -> Result<Vec<u8>, ImportError>,
-    root: Option<&std::path::Path>,
-) -> Result<Scene, ImportError> {
-    let Parsed {
-        document,
-        blob,
-        surfaces,
-    } = gltf;
-    let buffers = buffers::resolve(&document, blob, external)?;
-    assemble(
-        &document,
-        &surfaces,
-        &buffers,
-        root,
-        None,
-        &mut Budget::default(),
-    )
-}
-
 /// Breadth-first order keeps IDs stable and avoids recursion on deep assemblies.
 pub(super) fn assemble(
     document: &gltf::Document,
+    scene: gltf::Scene<'_>,
     surfaces: &[materials::Surface],
     buffers: &[Vec<u8>],
     root: Option<&std::path::Path>,
-    mut motion: Option<&mut Motion>,
+    mut motion: Option<Motion>,
     budget: &mut Budget,
-) -> Result<Scene, ImportError> {
-    let scene = document
-        .default_scene()
-        .or_else(|| document.scenes().next())
-        .ok_or(Invalid("glTF has no scene"))?;
+) -> Result<GltfScene, ImportError> {
+    let mut rig = Rig::default();
     let mut maps = super::images::Maps::new(buffers, root);
     if scene.nodes().len() > document.nodes().len() {
         return Err(Invalid("repeated glTF scene root"));
@@ -88,9 +67,10 @@ pub(super) fn assemble(
         {
             return Err(Invalid("invalid glTF transform"));
         }
-        if let Some(clip) = motion.as_deref_mut() {
+        if let Some(clip) = motion.as_mut() {
             clip.bind_node(node.index(), parent_id, node.transform());
         }
+        rig.visit(&node, world, &mut out.lighting, budget)?;
         worlds[node.index()] = world;
         if queue.len() + node.children().len() > worlds.len() {
             return Err(Invalid("repeated glTF node or cycle"));
@@ -192,13 +172,15 @@ pub(super) fn assemble(
                 materials::orient(&mut instance, rotation);
             }
             let id = out.push(instance);
-            if let Some(clip) = motion.as_deref_mut() {
+            if let Some(clip) = motion.as_mut() {
                 clip.bind_instance(id, node.index(), surface.rotation);
             }
         }
     }
-    if out.instances.is_empty() {
-        return Err(Invalid("glTF scene contains no triangles"));
+    if out.instances.is_empty() && rig.is_empty() {
+        return Err(Invalid(
+            "glTF scene contains no triangles, cameras or lights",
+        ));
     }
     // Joint nodes can appear after the skinned mesh in traversal order.
     for (index, deformation, rotation) in deformers {
@@ -207,11 +189,19 @@ pub(super) fn assemble(
         if let Some(angle) = rotation {
             materials::orient(part, angle);
         }
-        if let Some(clip) = motion.as_deref_mut() {
+        if let Some(clip) = motion.as_mut() {
             clip.bind_deformation(part.id, deformation);
         }
     }
-    Ok(out)
+    let has_lighting = rig.restore_environment(scene.extras(), &mut out.lighting)?;
+    Ok(GltfScene {
+        index: scene.index(),
+        name: scene.name().map(String::from),
+        scene: out,
+        cameras: rig.finish(motion.as_mut()),
+        motion,
+        has_lighting,
+    })
 }
 
 // gltf's typed readers rely on the caller to check component types, counts,

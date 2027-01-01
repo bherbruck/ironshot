@@ -24,15 +24,19 @@ mod refine;
 pub mod sdf;
 mod sections;
 mod strands;
+mod validate;
 
 pub use bevel::{BevelOptions, bevel};
 pub use extrusion::{
-    ExtrudeOptions, extrude, extrude_polygon, extrude_with_holes, rounded_rectangle,
+    ExtrudeOptions, FittedExtrusion, extrude, extrude_contours, extrude_polygon,
+    extrude_with_holes, rounded_rectangle,
 };
+pub use polygon::{Contour, Profile};
 pub use refine::{Displacement, displace, displace_height, subdivide_loop};
-pub use sections::{LoftOptions, Section, loft, loft_with, sweep, sweep_oval};
+pub use sections::{LoftOptions, Section, loft, loft_with, sweep, sweep_contours, sweep_oval};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 pub use strands::{StrandOptions, StrandPoint, StrandProfile, strands};
+pub use validate::validate_solid;
 
 use crate::{Mesh, MeshError};
 use glam::{Vec2, Vec3, vec2, vec3};

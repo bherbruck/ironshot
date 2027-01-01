@@ -317,3 +317,69 @@ fn multilayer_plates_read_combined_color_and_scalar_planes() {
         assert!(error < 0.0001, "{channel} error {error}");
     }
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn reconstruct_exposed_and_transparent_lighting_passes() {
+    use exr::prelude::{FlatSamples, read_first_flat_layer_from_file};
+    use ironshot::trace::passes::LightPass;
+    let dir = tempfile::tempdir().unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ironshot"))
+        .current_dir(dir.path())
+        .args([
+            "--width",
+            "42",
+            "--height",
+            "32",
+            "--trace",
+            "4",
+            "--studio",
+            "strip",
+            "--at",
+            "17",
+            "--multilayer",
+            "--lighting-passes",
+            "--shutter",
+            "3",
+            "--transparent",
+            "--scale",
+            "2",
+            "-o",
+            "result.exr",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let image = read_first_flat_layer_from_file(dir.path().join("result.exr")).unwrap();
+    let data = |key: &str| {
+        let name = format!("ViewLayer.{key}");
+        let channel = image
+            .layer_data
+            .channel_data
+            .list
+            .iter()
+            .find(|c| c.name == *name)
+            .unwrap();
+        let FlatSamples::F32(values) = &channel.sample_data else {
+            panic!()
+        };
+        values
+    };
+    assert!(data("Combined.A").iter().any(|x| *x > 0. && *x < 1.));
+    for c in ["R", "G", "B"] {
+        let rgb = data(&format!("Combined.{c}"));
+        let parts = LightPass::ALL.map(|p| data(&format!("{}.{c}", p.name())));
+        assert!(rgb.iter().any(|x| *x > 0.01));
+        for (i, &x) in rgb.iter().enumerate() {
+            let sum = parts.iter().map(|s| s[i]).sum::<f32>();
+            assert!(
+                (sum - x).abs() < 0.0001 * (1. + x.abs()),
+                "pixel {i} {c} {x} vs {sum}"
+            );
+        }
+    }
+}

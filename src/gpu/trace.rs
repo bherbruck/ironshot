@@ -5,8 +5,9 @@
 //! count or scene starts a new image. Submit each recorded pass in order.
 //! If a host discards a command encoder, call [GpuPathTracer::reset].
 //!
-//! The CPU builds a world-space BVH on scene changes. Camera-only changes
-//! reuse it. Glass supports nested closed solids with consistently oriented
+//! The default traversal uses a CPU-built world-space BVH. Native Vulkan
+//! hosts can opt into experimental hardware ray queries. Camera-only changes
+//! reuse either structure. Glass supports nested closed solids with consistently oriented
 //! normals, GGX transmission, absorption and homogeneous volume scattering.
 //! Set [crate::Material::abbe] on transmitting glass for wavelength-dependent
 //! refraction. Only camera samples that reach this glass replay other bands.
@@ -18,6 +19,8 @@
 
 mod atlas;
 mod emitters;
+#[cfg(not(target_arch = "wasm32"))]
+mod hardware;
 mod importance;
 mod pipeline;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -109,6 +112,21 @@ impl GpuPathTracer {
     /// Create a standalone native tracer on the high-performance adapter.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn headless(samples: u32, bounces: u32) -> Result<Self, GpuError> {
+        Self::open(samples, bounces, false)
+    }
+
+    /// Request experimental wgpu ray queries on native Vulkan. If the
+    /// adapter lacks support or rejects the device request, fall back to
+    /// the default GPU compute traversal. Check [Self::uses_ray_query].
+    /// This opts into wgpu's experimental API risks, including possible
+    /// driver or library bugs. Keep the default for untrusted workloads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn headless_with_ray_query(samples: u32, bounces: u32) -> Result<Self, GpuError> {
+        Self::open(samples, bounces, true)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open(samples: u32, bounces: u32, prefer_query: bool) -> Result<Self, GpuError> {
         check(samples, bounces)?;
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -122,8 +140,13 @@ impl GpuPathTracer {
         desc.required_limits.max_buffer_size = limits.max_buffer_size;
         desc.required_limits.max_storage_buffer_binding_size =
             limits.max_storage_buffer_binding_size;
-        let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
-        let mut tracer = Self::from_device(device, queue, samples, bounces)?;
+        let ray_query = prefer_query && hardware::request(&adapter, &mut desc);
+        let (device, queue) = match pollster::block_on(adapter.request_device(&desc)) {
+            Err(_) if ray_query => return Self::headless(samples, bounces),
+            result => result?,
+        };
+        let mut tracer =
+            pollster::block_on(Self::init(device, queue, samples, bounces, ray_query))?;
         tracer.adapter_name = Some(format!("{} ({:?})", info.name, info.backend));
         Ok(tracer)
     }
@@ -146,6 +169,38 @@ impl GpuPathTracer {
         samples: u32,
         bounces: u32,
     ) -> Result<Self, GpuError> {
+        Self::init(device, queue, samples, bounces, false).await
+    }
+
+    /// Use a shared Vulkan device explicitly created with experimental ray
+    /// queries and acceleration structure limits. Other devices retain
+    /// the portable compute path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_device_with_ray_query(
+        device: Device,
+        queue: Queue,
+        samples: u32,
+        bounces: u32,
+    ) -> Result<Self, GpuError> {
+        let limits = device.limits();
+        let enabled = device.adapter_info().backend == wgpu::Backend::Vulkan
+            && device
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            && limits.max_acceleration_structures_per_shader_stage > 0
+            && limits.max_blas_geometry_count > 0
+            && limits.max_blas_primitive_count > 0
+            && limits.max_tlas_instance_count > 0;
+        pollster::block_on(Self::init(device, queue, samples, bounces, enabled))
+    }
+
+    async fn init(
+        device: Device,
+        queue: Queue,
+        samples: u32,
+        bounces: u32,
+        ray_query: bool,
+    ) -> Result<Self, GpuError> {
         check(samples, bounces)?;
         if device.limits().max_storage_buffers_per_shader_stage < 8 {
             return Err(GpuError::Limit(
@@ -154,7 +209,7 @@ impl GpuPathTracer {
         }
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipelines = Pipelines::new(&device, &queue);
+        let pipelines = Pipelines::new(&device, &queue, ray_query);
         let validation = scope.pop().await;
         if let Some(error) = validation.or(internal.pop().await) {
             return Err(GpuError::Validation(error.to_string()));
@@ -179,6 +234,10 @@ impl GpuPathTracer {
 
     pub fn adapter_name(&self) -> Option<&str> {
         self.adapter_name.as_deref()
+    }
+    /// True when the integrator delegates ray traversal to Vulkan.
+    pub fn uses_ray_query(&self) -> bool {
+        self.pipelines.ray_query
     }
     pub fn device(&self) -> &Device {
         &self.device
@@ -257,6 +316,7 @@ impl GpuPathTracer {
                 &self.queue,
                 scene,
                 self.world.as_ref(),
+                self.uses_ray_query(),
             )?);
             self.reset();
         }

@@ -6,11 +6,11 @@ use super::{PreparedScene, Ray, Sample, dielectric::Media, dispersion::PhotonSpe
 use crate::Material;
 use glam::Vec3;
 use rayon::prelude::*;
-use source::Sources;
+use source::{Launch, Sources};
 use std::f32::consts::PI;
 
 /// Opt-in forward transport through closed glass objects from directional
-/// lights, rectangular cards and emissive meshes. HDR environments continue
+/// lights, point lights, spot lights, cards and meshes. HDR environments continue
 /// to use the ordinary camera path estimator.
 #[derive(Debug, Clone, Copy)]
 pub struct Caustics {
@@ -79,7 +79,12 @@ impl PreparedScene<'_> {
             self.settings.seed ^ 0x62e2_49c1,
             index % 1024,
         );
-        let (target, mut ray, mut flux) = sources.emit(self, sample, options.photons)?;
+        let Launch {
+            target,
+            mut ray,
+            mut flux,
+            point,
+        } = sources.emit(self, sample, options.photons)?;
         let mut media = Media::default();
         let mut spectrum = PhotonSpectrum::default();
         for depth in 0..=options.max_interfaces {
@@ -89,6 +94,13 @@ impl PreparedScene<'_> {
             }
             let incoming = -ray.direction;
             let position = ray.origin + hit.distance * ray.direction;
+            if depth == 0
+                && let Some(light) = point
+            {
+                let (beam, distance) = light.sample(position)?;
+                // Photon density supplies inverse-square falloff naturally.
+                flux *= beam.radiance * distance.powi(2);
+            }
             let smooth = self.bvh.smooth_normal(self.scene, &hit, incoming);
             let (mut mat, mapped) =
                 self.scene.instances[hit.instance].surface(hit.face, hit.weights, smooth);

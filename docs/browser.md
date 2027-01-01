@@ -12,6 +12,8 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Left / right arrows | Step one frame |
 | Timeline | Seek to an absolute pose |
 | Animation clip | Switch between animations in a local GLB or glTF |
+| Studio → Model scene or Model camera | Choose a glTF scene or view through an authored camera when available |
+| Sequence | Arrange snapshots of scenes and clips, trim, change speed and add transitions |
 | Clip time | Enter seconds and press Enter to inspect an exact pose |
 | Loop | Repeat the clip or stop at its final key |
 | Drag or touch | Orbit relative to the image |
@@ -47,13 +49,27 @@ Choose **Studio → Save project** to pause at the displayed frame and download 
 
 The project restores the active scene and animation clip, frame or exact clip time, loop and speed, camera and lens, camera keys for all edited clips of that model, pending camera adjustments, lighting, floor, assembly and part finishes, and render and export settings. Playback resumes paused. The viewer fits the view to the current window and restarts path tracing. For matching framing use the same viewport proportions. A device without WebGPU falls back to CPU preview. If the browser cannot encode WebM, it selects GIF.
 
-The file stores one viewer scene. Other scenes in the menu, edit history and rendered frames are excluded. The [native film CLI](film.md) uses a separate JSON project format for multi-shot edits. For a camera-only exchange use **Camera keyframes → Save JSON**.
+If you have added shots, **Save project** includes every shot, its assets, the editable source, the sequence playhead, speed and selection, even when the sequence panel is closed. Unused menu entries, undo history and rendered frames are excluded. The [native film CLI](film.md) uses a separate JSON project format. For a camera-only exchange use **Camera keyframes → Save JSON**.
 
 ### Viewer file format
 
 Version 1 uses an eight-byte ASCII `IRONSHOT` signature followed by five little-endian unsigned 32-bit integers. The fields are version, UTF-8 JSON settings length, model length, HDR length and CRC-32 over the concatenated payload. The three sections follow in that order, uncompressed. A missing asset has zero length. The checksum detects accidental damage. It does not authenticate a file.
 
-The reader checks all section lengths before allocating their contents. Limits are 2 MiB of settings, 32 MiB of model data and 16 MiB of HDR data. Normal mesh, image, animation and camera-key limits still apply. Only the selected animation is decoded on load. Other camera tracks are checked against their clip lengths on first use.
+The reader checks all section lengths before allocating their contents. Single scenes use version 1 with limits of 2 MiB of settings, 32 MiB of model data and 16 MiB of HDR data. Normal mesh, image, animation and camera-key limits still apply. Other camera tracks are checked against their clip lengths on first use.
+
+Sequences use version 2 with the same header. JSON holds the source, edit state, ordered shots and byte lengths for the pooled assets. The model and HDR sections contain the corresponding concatenated files. Multiple shots from the same loaded file share one copy. Limits are 4 MiB of settings, 64 MiB of models and 32 MiB of HDR data, with the same per-file limits as version 1. The viewer stages each shot in turn before switching projects. During playback it caches at most two decoded shots alongside the source.
+
+## Edit a sequence
+
+1. Click **Sequence** in the header. In **Source**, choose a scene, animation clip, view and studio settings. Record any pending camera adjustment with **K**. Select **Add shot** to capture this source, including its entire camera track.
+2. Switch scenes or clips, adjust the view and add another shot. Each shot keeps its own settings. The row under the shots edits the selected shot. On narrow screens scroll the row sideways for the remaining controls.
+3. Enter inclusive **In** and **Out** frame numbers. **Speed** changes the shot's duration. A negative speed reverses it. Use the arrows to reorder shots, the copy button to duplicate a shot or the trash button to remove it. Undo restores the previous edit.
+4. For a shot after the first, choose **Entry**. **Cut** starts on the next frame. **Dissolve**, **Wipe** and **Dip to black** overlap the previous shot by up to the requested frame count. The shot label shows the effective overlap. The viewer reserves one frame outside transitions in each shot, so a single-frame shot always cuts.
+5. Select a shot to jump to its first frame, or choose **Sequence** beside **Source** to return to the sequence playhead. The shared transport, clock, scrubber and export controls now operate on the complete sequence. The speed beside the transport scales the whole sequence independently of individual shots. Open **Studio** to set the output format and render quality.
+
+Choose **Edit source** to load the selected shot into the source editor. This replaces the current source. Change its camera keys, clip or look and press **Replace** to update the shot. Switching to **Source** alone returns to the previous source without loading the selected shot. Closing the panel also returns to Source.
+
+Sequences support 32 shots and up to 72,000 frames at 24 fps before the global speed adjustment. Preview and export evaluate the same absolute frame plan. Overlaps render two scenes consecutively. The Rust compositor mixes opaque sRGB renders in linear light for fades and copies whole columns for a left-to-right wipe. On the GPU, tracing an overlap completes each layer's sample budget separately before displaying the refined result. Preview may skip frames while decoding a new model.
 
 ## Part finishes
 
@@ -109,6 +125,8 @@ The viewer accepts GLB, self-contained glTF, OBJ and STL with the same geometry 
 
 ### Inspect a clip
 
+For a file with several scenes, **Studio → Model scene** reopens the chosen scene from the local file. This clears source edits, so add a shot first to retain them. **Model camera** selects a placed glTF camera and follows its animation. Orbit, zoom and framing apply relative to that view. Choose **Fit model** to restore the fitted camera. The viewer uses the viewport aspect ratio. **As modeled** preserves authored lights and their animation. A studio lighting preset replaces them until you switch back.
+
 The clip menu appears above the model when a file contains animations. The first clip loads automatically. The menu uses authored names and numbers unnamed clips in file order. Switching clips loads the requested animation from the local asset, fits a fixed camera to the motion and pauses at time zero. Orbit, zoom, material overrides and studio settings carry over. Only one clip stays decoded. A failed switch leaves the previous clip active.
 
 The clock shows the current time and the time of the last key in seconds. Type a value into the first field to inspect a pose between frames. The timeline steps at 24 frames per second and its right edge shows the exact last key. Turn **Loop** off to stop there during playback. Press play again to restart. A zero-duration pose has no playback or scrubbing controls. The speed menu changes playback and export speed while the clock stays in the animation's original time.
@@ -159,6 +177,8 @@ Use `player.part_at(aspect, x, y)` with the same normalized coordinates as `focu
 
 After opening a local asset, enumerate zero-based indices from 0 to `player.clip_count() - 1` and read their labels with `player.clip_name(index)`. Call `player.select_clip(index)` to change clips. Reapply `player.look(...)` if using fitted lights or a floor because the animation bounds may change. Read the current choice with `player.clip_index()` and its duration in seconds with `player.clip_duration()`. Both return `undefined` for a static asset. For an exact pose, pass `duration > 0 ? seconds / duration : 0` to `player.pose` as the phase.
 
+For glTF, pass an optional zero-based scene index as the third argument to `player.open`. Read `scene_count()`, `scene_name(index)`, `scene_index()` and the corresponding `camera_*` methods. Pass an index to `player.select_camera`, or call it without an argument to fit the model. CPU pixels reference Wasm memory. Copy them with `image.data.slice()` before making another Wasm call that could reallocate memory. The [sequence editor](../web/sequence.js) demonstrates rendering independent shots and calling `wasm_bindgen.blend_frames(outgoing, incoming, width, transition, mix)` on two opaque RGBA byte arrays.
+
 For GIF export create `new wasm_bindgen.GifEncoder(width, height, fps)` with dimensions from 1 to 1280 and a frame rate from 1 to 50. Call `encoder.push(image.data)` once per full RGBA frame. Yield to the browser between frames for cancellation and progress. Call `encoder.finish()` to consume the encoder and return a `Uint8Array` or `encoder.free()` to cancel.
 
 For video export load [movie.js](../web/movie.js) as a classic script and check `await WebMovie.supported()`. Create `new WebMovie(width, height, fps)` with even dimensions. When `movie.busy` is true, wait for another animation frame. Otherwise call `movie.push(canvas, index)` with a zero-based sequential index for each rendered frame. Use `await movie.finish(frameCount)` to get a WebM blob. Call `movie.free()` on completion or cancellation.
@@ -173,4 +193,6 @@ node web/tests/browser.mjs dist/ironshot.html
 
 To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run or `CPU_ONLY=1` to disable GPU acceleration and skip that run.
 
-The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, GLB and glTF clip selection, exact seeking, failure recovery, camera editing, project and JSON round trips, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page. The CPU run also checks pixel equality after reopening an animated project with a local HDR panorama and compares a decoded GIF frame to the keyed preview. Tests ran on Chromium under Windows, including a simulated portrait viewport.
+The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, glTF scenes, placed cameras, clip selection, exact seeking, failure recovery, camera editing, project and JSON round trips, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page.
+
+The sequence test edits three shots, reverses a clip, reorders shots, scrubs a dissolve, restores the edit from a portable project and decodes the exported GIF. The CPU run verifies pixel equality after reopening both a single scene with an HDR panorama and a sequence paused during a transition. It also compares a decoded GIF frame to the keyed preview.

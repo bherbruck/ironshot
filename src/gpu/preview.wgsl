@@ -7,7 +7,7 @@ struct Globals {
     background: vec4f,
     counts: vec4u,
 }
-struct Light { direction: vec4f, radiance: vec4f }
+struct Light { direction: vec4f, radiance: vec4f, u: vec4f, v: vec4f }
 struct Material { albedo: vec4f, emission: vec4f, surface: vec4f }
 struct Object {
     model: mat4x4f,
@@ -107,6 +107,6 @@ fn fragment(v: Vertex) -> Fragment {
             n = surface_normal(n, v, dx, dy, du, dv, normal_map, bitcast<f32>(atlas[maps+5u]));
         }
     }
-    let rgb = shade(m,n,view,transmission);
+    let rgb = shade(m,n,view,transmission,v.world);
     return Fragment(vec4f(grade(rgb),1.), vec4f(rgb,1.), vec2u(obj.keys.x, v.face));
 }

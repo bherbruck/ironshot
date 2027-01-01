@@ -101,6 +101,7 @@ impl<'a> Output<'a> {
         frame: &Frame,
         index: u64,
         passes: &ironshot::trace::passes::Passes,
+        lights: Option<&ironshot::trace::passes::LightPasses>,
     ) -> Result<()> {
         let path = match self {
             Self::Exr(path) => path.to_path_buf(),
@@ -112,7 +113,11 @@ impl<'a> Output<'a> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let tmp = tempfile::NamedTempFile::new_in(directory)?;
-        ironshot::trace::passes::Multilayer::new(frame, passes)?.write(tmp.path())?;
+        let mut writer = ironshot::trace::passes::Multilayer::new(frame, passes)?;
+        if let Some(lights) = lights {
+            writer.lighting(lights)?;
+        }
+        writer.write(tmp.path())?;
         tmp.persist(path)?;
         Ok(())
     }

@@ -2,11 +2,16 @@
 //! overlapping glass projections never count the same beam twice.
 use super::super::emitters::luminance;
 use super::{PreparedScene, Ray, Sample};
-use crate::shading::AreaLight;
+use crate::shading::{AreaLight, PunctualLight};
 use glam::{Vec2, Vec3};
 use std::f32::consts::TAU;
 
 enum Beam {
+    Point {
+        light: PunctualLight,
+        center: Vec3,
+        radius: f32,
+    },
     Parallel {
         center: Vec3,
         u: Vec3,
@@ -20,6 +25,12 @@ enum Beam {
         center: Vec3,
         radius: f32,
     },
+}
+pub(super) struct Launch {
+    pub target: usize,
+    pub ray: Ray,
+    pub flux: Vec3,
+    pub point: Option<PunctualLight>,
 }
 struct Target {
     instance: usize,
@@ -77,6 +88,25 @@ impl Sources {
                         v: y * height,
                         direction: -w,
                         flux,
+                    },
+                );
+            }
+            for &light in &scene.lighting.punctual {
+                let delta = center - light.position;
+                if light
+                    .range
+                    .is_some_and(|range| delta.length() - radius >= range)
+                {
+                    continue;
+                }
+                let angle = TAU * cone_width(radius, delta.length_squared());
+                sources.push(
+                    id,
+                    luminance(light.intensity) * f64::from(angle),
+                    Beam::Point {
+                        light,
+                        center,
+                        radius,
                     },
                 );
             }
@@ -151,12 +181,24 @@ impl Sources {
         prepared: &PreparedScene<'_>,
         sample: Sample,
         photons: u32,
-    ) -> Option<(usize, Ray, Vec3)> {
+    ) -> Option<Launch> {
         let choice = f64::from(sample.draw(2)) * self.total;
         let target = self
             .targets
             .get(self.targets.partition_point(|p| p.cumulative <= choice))?;
+        let mut punctual = None;
         let (ray, flux) = match target.beam {
+            Beam::Point {
+                light,
+                center,
+                radius,
+            } => {
+                let (direction, angle) = cone(center - light.position, radius, Vec3::Z, sample);
+                // Evaluate the spot falloff and finite range once the
+                // distance to the first glass boundary is known.
+                punctual = Some(light);
+                (Ray::new(light.position, direction), Vec3::splat(angle))
+            }
             Beam::Parallel {
                 center,
                 u,
@@ -193,14 +235,7 @@ impl Sources {
                         p.radiance * p.area_pdf.recip() as f32,
                     )
                 };
-                let delta = center - point;
-                let axis = delta.try_normalize().unwrap_or(normal);
-                let cap = cone_width(radius, delta.length_squared());
-                let height = cap * sample.draw(3);
-                let radial = (height * (2.0 - height)).sqrt();
-                let (sin, cos) = (TAU * sample.draw(4)).sin_cos();
-                let (x, y) = axis.any_orthonormal_pair();
-                let direction = (axis * (1.0 - height) + radial * (x * cos + y * sin)).normalize();
+                let (direction, angle) = cone(center - point, radius, normal, sample);
                 let facing = direction.dot(normal);
                 let cosine = if two_sided { facing.abs() } else { facing };
                 if cosine <= 0.0 {
@@ -211,14 +246,30 @@ impl Sources {
                     let bias = (point.abs().max_element() + radius) * 8.0 * f32::EPSILON;
                     point += normal * (facing.signum() * bias);
                 }
-                let flux = power * (cosine * TAU * cap);
+                let flux = power * (cosine * angle);
                 (Ray::new(point, direction), flux)
             }
         };
         // Divide by launched paths, including misses and occluded beams.
         let inv_probability = (self.total / (target.mass * f64::from(photons))) as f32;
-        Some((target.instance, ray, flux * inv_probability))
+        Some(Launch {
+            target: target.instance,
+            ray,
+            flux: flux * inv_probability,
+            point: punctual,
+        })
     }
+}
+
+fn cone(delta: Vec3, radius: f32, fallback: Vec3, sample: Sample) -> (Vec3, f32) {
+    let axis = delta.try_normalize().unwrap_or(fallback);
+    let cap = cone_width(radius, delta.length_squared());
+    let height = cap * sample.draw(3);
+    let radial = (height * (2.0 - height)).sqrt();
+    let (sin, cos) = (TAU * sample.draw(4)).sin_cos();
+    let (x, y) = axis.any_orthonormal_pair();
+    let direction = (axis * (1.0 - height) + radial * (x * cos + y * sin)).normalize();
+    (direction, TAU * cap)
 }
 
 // Rationalized 1 - cos(theta_max) for precision on distant lights.

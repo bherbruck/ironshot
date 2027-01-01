@@ -9,6 +9,7 @@ use super::{
     dielectric::{self, Media},
     dispersion::Band,
     guiding::{self, Observation, Proposal},
+    passes::{LightPass, Recorder},
     sampling::{self, Sample},
     subsurface,
 };
@@ -61,6 +62,25 @@ impl Vertex<'_> {
 }
 
 impl Surface<'_> {
+    // The reflection evaluator multiplies only the diffuse lobe by
+    // (1 - transmission). Suppress it to isolate GGX and clearcoat,
+    // including metallic tint, anisotropy and Fresnel attenuation.
+    fn glossy_share(&self, dir: Vec3) -> Vec3 {
+        if self.diffuse_exit {
+            return Vec3::ZERO;
+        }
+        if self.eta.is_some() || self.material.metallic == 1.0 {
+            return Vec3::ONE;
+        }
+        let specular = Material {
+            transmission: 1.0,
+            ..self.material
+        };
+        let full = self.material.brdf(self.normal, self.view, dir);
+        let gloss = specular.brdf(self.normal, self.view, dir);
+        (gloss / full.max(Vec3::splat(f32::MIN_POSITIVE))).clamp(Vec3::ZERO, Vec3::ONE)
+    }
+
     fn response(&self, dir: Vec3) -> (Vec3, f32) {
         let m = &self.material;
         let n = self.normal;
@@ -154,13 +174,22 @@ impl PreparedScene<'_> {
         dimension: usize,
         terminal: bool,
         media: &Media,
+        mut glossy: Option<&mut Vec3>,
     ) -> Vec3 {
         let lights = &self.scene.lighting;
         let origin = match &vertex {
             Vertex::Surface(s) => s.origin,
             Vertex::Volume { position, .. } => *position,
         };
-        let incident = |dir: Vec3, max: f32, radiance: Vec3, proposal: Option<f32>| {
+        let mut record = |dir: Vec3, value: Vec3| {
+            if let Some(target) = glossy.as_deref_mut()
+                && let Vertex::Surface(surface) = &vertex
+            {
+                *target += value * surface.glossy_share(dir);
+            }
+            value
+        };
+        let mut incident = |dir: Vec3, max: f32, radiance: Vec3, proposal: Option<f32>| {
             if !vertex.accepts(dir)
                 || self
                     .bvh
@@ -169,14 +198,17 @@ impl PreparedScene<'_> {
             {
                 return Vec3::ZERO;
             }
-            // Directional sources have no competing BSDF sample.
+            // Delta sources have no competing BSDF sample.
             if proposal.is_none()
                 && let Vertex::Surface(surface) = &vertex
                 && surface.eta.is_none()
                 && !surface.diffuse_exit
             {
                 let n = surface.normal;
-                return surface.material.brdf(n, surface.view, dir) * radiance * n.dot(dir);
+                return record(
+                    dir,
+                    surface.material.brdf(n, surface.view, dir) * radiance * n.dot(dir),
+                );
             }
             let (transfer, path_pdf) = vertex.response(dir, media);
             let factor = match proposal {
@@ -190,7 +222,7 @@ impl PreparedScene<'_> {
                 }
                 Some(_) => return Vec3::ZERO,
             };
-            transfer * radiance * factor
+            record(dir, transfer * radiance * factor)
         };
         let mut sum = Vec3::ZERO;
         // An infinite source is never visible directly from a scattering
@@ -198,6 +230,16 @@ impl PreparedScene<'_> {
         if matches!(vertex, Vertex::Surface(_)) {
             for light in &lights.lights {
                 sum += incident(light.direction, f32::INFINITY, light.radiance, None);
+            }
+        }
+        for light in &lights.punctual {
+            if let Some((beam, distance)) = light.sample(origin) {
+                sum += incident(
+                    beam.direction,
+                    distance,
+                    beam.radiance * media.unscattered(distance),
+                    None,
+                );
             }
         }
         let cards = lights.areas.len();
@@ -239,8 +281,10 @@ impl PreparedScene<'_> {
             {
                 let (transfer, pdf) = vertex.response(light.direction, media);
                 let w = if terminal { 1.0 } else { mis(light.pdf, pdf) };
-                sum +=
-                    transfer * light.radiance * media.unscattered(light.distance) * (w / light.pdf);
+                sum += record(
+                    light.direction,
+                    transfer * light.radiance * media.unscattered(light.distance) * (w / light.pdf),
+                );
             }
         }
         sum
@@ -253,6 +297,7 @@ impl PreparedScene<'_> {
         sample: Sample,
         band: &mut Band,
         mut training: Option<&mut Vec<Observation>>,
+        mut passes: Option<&mut Recorder>,
     ) -> Vec3 {
         let lights = &self.scene.lighting;
         let mut weight = Vec3::ONE;
@@ -290,7 +335,11 @@ impl PreparedScene<'_> {
                     {
                         let w =
                             continuation.map_or(1.0, |p| mis(p, pdf / lights.areas.len() as f32));
-                        sum += weight * media.attenuation(distance) * light.radiance * w;
+                        let value = weight * media.attenuation(distance) * light.radiance * w;
+                        sum += value;
+                        if let Some(out) = passes.as_deref_mut() {
+                            out.deposit(value, depth == 1);
+                        }
                     }
                 }
             }
@@ -301,9 +350,13 @@ impl PreparedScene<'_> {
                 let forward = ray.direction;
                 let terminal = depth == self.settings.bounces;
                 let finite_lights = !lights.areas.is_empty() || !self.emitters.is_empty();
-                if finite_lights {
+                if finite_lights || !lights.punctual.is_empty() {
                     let vertex = Vertex::Volume { position, forward };
-                    sum += weight * self.direct(vertex, sample, dim, terminal, &media);
+                    let value = weight * self.direct(vertex, sample, dim, terminal, &media, None);
+                    sum += value;
+                    if let Some(out) = passes.as_deref_mut() {
+                        out.deposit(value, depth == 0);
+                    }
                 }
                 if terminal || weight.max_element() <= 0.0 {
                     break;
@@ -316,6 +369,9 @@ impl PreparedScene<'_> {
             }
             let Some(hit) = next else {
                 if depth == 0 {
+                    if let Some(out) = passes.as_deref_mut() {
+                        out.primary(LightPass::Environment, lights.background);
+                    }
                     return lights.background;
                 }
                 let mut sky = lights.dome(ray.direction);
@@ -324,7 +380,11 @@ impl PreparedScene<'_> {
                     let w = continuation.map_or(1.0, |p| mis(p, pdf));
                     sky += radiance * w;
                 }
-                return sum + weight * sky;
+                let value = weight * sky;
+                if let Some(out) = passes.as_deref_mut() {
+                    out.deposit(value, depth == 1);
+                }
+                return sum + value;
             };
             let instance = &self.scene.instances[hit.instance];
             let view = -ray.direction;
@@ -356,7 +416,15 @@ impl PreparedScene<'_> {
                 // Reflected illumination on this surface keeps full weight.
                 let w = continuation
                     .map_or(1.0, |pdf| mis(pdf, self.emitters.pdf(&hit, ray.direction)));
-                sum += weight * material.emission * w;
+                let value = weight * material.emission * w;
+                sum += value;
+                if let Some(out) = passes.as_deref_mut() {
+                    if depth == 0 {
+                        out.primary(LightPass::Emission, value);
+                    } else {
+                        out.deposit(value, depth == 1);
+                    }
+                }
             }
             if !glass && glass_fraction > 0.0 {
                 material.metallic = (material.metallic / (1.0 - glass_fraction)).min(1.0);
@@ -404,23 +472,61 @@ impl PreparedScene<'_> {
                     } else {
                         p
                     };
-                    sum += weight
-                        * map.radiance(
+                    let gather = |mat: &Material| {
+                        map.radiance(
                             hit.instance,
                             point,
                             surface.geometric,
                             surface.normal,
                             surface.view,
-                            &surface.material,
-                        );
+                            mat,
+                        )
+                    };
+                    let value = weight * gather(&surface.material);
+                    sum += value;
+                    if let Some(out) = passes.as_deref_mut() {
+                        // Focused photons have already crossed at least
+                        // two interfaces before reaching this surface.
+                        if depth == 0 {
+                            let gloss = if surface.diffuse_exit {
+                                Vec3::ZERO
+                            } else {
+                                weight
+                                    * gather(&Material {
+                                        transmission: 1.0,
+                                        ..surface.material
+                                    })
+                            };
+                            out.split(value, gloss, false);
+                        } else {
+                            out.deposit(value, false);
+                        }
+                    }
                     chain = Some(0);
                 } else if !glass {
                     chain = None;
                 }
             }
             if !glass || (material.roughness > 0.0 && eta != Some(1.0)) {
-                sum +=
-                    weight * self.direct(Vertex::Surface(&surface), sample, dim, terminal, &media);
+                let mut glossy = Vec3::ZERO;
+                let split = (depth == 0 && passes.is_some()).then_some(&mut glossy);
+                let value = weight
+                    * self.direct(
+                        Vertex::Surface(&surface),
+                        sample,
+                        dim,
+                        terminal,
+                        &media,
+                        split,
+                    );
+                sum += value;
+                if let Some(out) = passes.as_deref_mut() {
+                    if depth == 0 {
+                        out.split(value, weight * glossy, true);
+                    } else {
+                        out.deposit(value, false);
+                    }
+                }
             }
             if terminal {
                 if !glass {
@@ -429,7 +535,30 @@ impl PreparedScene<'_> {
                         local.albedo *= 1.0 - local.transmission;
                         local.transmission = 0.0;
                     }
-                    sum += weight * lights.terminal(&local, surface.normal, surface.view);
+                    let value = weight * lights.terminal(&local, surface.normal, surface.view);
+                    sum += value;
+                    if let Some(out) = passes.as_deref_mut() {
+                        if depth == 0 {
+                            // Preserve F0 and eliminate diffuse studio response.
+                            // Ambient is an albedo approximation for both lobes.
+                            let metal = Material {
+                                metallic: 1.0,
+                                albedo: local.f0(),
+                                ..local
+                            };
+                            let gloss = lights.terminal(&metal, surface.normal, surface.view)
+                                - lights.ambient * metal.albedo
+                                + lights.ambient * local.albedo * local.metallic;
+                            let glossy = if surface.diffuse_exit {
+                                Vec3::ZERO
+                            } else {
+                                weight * gloss
+                            };
+                            out.split(value, glossy, true);
+                        } else {
+                            out.deposit(value, false);
+                        }
+                    }
                 }
                 break;
             }
@@ -455,6 +584,15 @@ impl PreparedScene<'_> {
                     break;
                 }
                 weight *= event.factor;
+                if depth == 0
+                    && let Some(out) = passes.as_deref_mut()
+                {
+                    if event.transmitted {
+                        out.transmission();
+                    } else {
+                        out.reflection(Vec3::ONE);
+                    }
+                }
                 if event.transmitted {
                     eta_compensation /= event.eta * event.eta;
                     ray = Ray::new(p - offset, dir);
@@ -476,6 +614,11 @@ impl PreparedScene<'_> {
                 }
                 if eligible && let Some(records) = training.as_deref_mut() {
                     records.push(Observation::new(origin, normal, dir, sum));
+                }
+                if depth == 0
+                    && let Some(out) = passes.as_deref_mut()
+                {
+                    out.reflection(surface.glossy_share(dir));
                 }
                 weight *= factor;
                 continuation = Some(pdf);

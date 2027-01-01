@@ -130,7 +130,12 @@ impl Shot {
         };
         let center = lo * 0.5 + hi * 0.5;
         let radius = (hi - lo).length() * 0.5;
-        let mut light = self.original.lighting.clone();
+        let replaces_lights = self.rig.has_lighting && studio != "original";
+        let mut light = if replaces_lights {
+            crate::Lighting::default()
+        } else {
+            self.original.lighting.clone()
+        };
         let yaw = angle.to_radians();
         let rotate = Quat::from_rotation_y(yaw);
         let card = |offset: Vec3, width: f32, height: f32, radiance| {
@@ -247,6 +252,10 @@ impl Shot {
                 .push(Instance::new(mesh, slate).with_transform(transform));
         } else if !floor {
             self.scene.instances.truncate(parts);
+        }
+        self.rig.studio = replaces_lights;
+        if let super::Source::Animated(clip, ..) = &mut self.source {
+            clip.motion.set_lights_enabled(!replaces_lights);
         }
         self.scene.lighting = light;
         self.materials.base = material;

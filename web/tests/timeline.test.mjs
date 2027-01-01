@@ -3,7 +3,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
-const source = readFileSync(new URL("../timeline.js", import.meta.url), "utf8");
+const source = ["timeline.js", "sequence.js"]
+  .map((file) => readFileSync(new URL("../" + file, import.meta.url), "utf8"))
+  .join("\n");
+const ShotSequence = runInNewContext(source + "\nShotSequence");
 const Timeline = runInNewContext(source + "\nTimeline");
 const CameraTrack = runInNewContext(source + "\nCameraTrack");
 const ViewerProject = runInNewContext(source + "\nViewerProject", {
@@ -375,4 +378,104 @@ test("movie and GIF plans sample the full loop at every playback speed", () => {
       assert.equal(frames / fps, 4 / speed);
     }
   }
+});
+const shot = (overrides = {}) => ({
+  name: "Sample",
+  first: 2,
+  last: 7,
+  rate: 1,
+  transition: "cut",
+  overlap: 3,
+  project: { state: JSON.parse(JSON.stringify(projectState)) },
+  ...overrides,
+});
+
+test("inclusive trims, fractional and reverse playback sample absolute source frames", () => {
+  const sequence = new ShotSequence([
+    shot({ rate: -2 }),
+    shot({ rate: 0.5 }),
+    shot({ rate: 4, last: 2 }),
+  ]);
+  assert.equal(sequence.length, 16);
+  assert.deepEqual(
+    Array.from({ length: 16 }, (_, i) => sequence.sample(i).layers[0].frame),
+    [7, 5, 3, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7, 2],
+  );
+  assert.equal(sequence.sample(0).layers[0].frame, 7);
+  for (const frame of [-1, 16, NaN, 1.5]) assert.throws(() => sequence.sample(frame));
+});
+
+test("overlap is attached to the incoming shot and never needs three render layers", () => {
+  const sequence = new ShotSequence([
+    shot(),
+    shot({ transition: "wipe" }),
+    shot({ transition: "dissolve", overlap: 120 }),
+  ]);
+  assert.equal(sequence.length, 13);
+  assert.equal(sequence.entries[2].mix, 2);
+  assert.equal(sequence.sample(2).transition, "cut");
+  assert.equal(sequence.sample(3).transition, "wipe");
+  assert.equal(sequence.sample(4).mix, 0.5);
+  assert.deepEqual(
+    Array.from(sequence.sample(4).layers, (layer) => layer.frame),
+    [6, 3],
+  );
+  assert.equal(sequence.sample(6).layers.length, 1);
+  assert.equal(sequence.sample(7).transition, "dissolve");
+  assert.equal(sequence.sample(9).layers.length, 1);
+  assert.equal(sequence.sample(12).layers[0].frame, 7);
+});
+
+test("malformed shot lists are rejected before playback", () => {
+  for (const bad of [
+    { first: -1 },
+    { last: 192 },
+    { first: 12 },
+    { rate: 0 },
+    { rate: "1" },
+    { transition: "bad" },
+    { overlap: 0 },
+    { overlap: 241 },
+    { overlap: 0.5 },
+    { name: " " },
+    { project: {} },
+  ])
+    assert.throws(() => new ShotSequence([shot(bad)]));
+  assert.throws(() => new ShotSequence(Array(33).fill(shot())));
+  assert.throws(
+    () =>
+      new ShotSequence([
+        shot({ last: 72000, first: 0, project: { state: { track: { lastFrame: 72000 } } } }),
+      ]),
+  );
+});
+
+test("version 2 keeps separate states and shared model and HDR byte ranges", async () => {
+  const source = {
+    ...shot().project,
+    model: Uint8Array.of(0, 255, 100),
+    hdr: Uint8Array.of(45, 67),
+  };
+  const other = {
+    ...source,
+    model: Uint8Array.of(10, 11),
+    state: { ...source.state, model: "two.obj" },
+  };
+  const sequence = new ShotSequence([
+    shot({ project: source }),
+    shot({ project: other, transition: "black" }),
+  ]);
+  const edit = { frame: 4, selected: 1, speed: ".5", preview: true, open: true };
+  const file = ViewerProject.packSequence(source, sequence, edit);
+  const restored = await ViewerProject.unpack(file);
+  assert.equal(restored.sequence.items[0].project.model, restored.model);
+  assert.equal(restored.sequence.items[1].project.hdr, restored.hdr);
+  assert.deepEqual([...restored.sequence.items[1].project.model], [10, 11]);
+  assert.equal(restored.sequence.sample(restored.edit.frame).mix, 0.5);
+  assert.equal(restored.edit.speed, ".5");
+  for (const invalid of [{ frame: 9 }, { selected: 2 }, { speed: 1 }, { preview: 0 }])
+    await assert.rejects(
+      ViewerProject.unpack(ViewerProject.packSequence(source, sequence, { ...edit, ...invalid })),
+    );
+  await assert.rejects(ViewerProject.unpack(file.slice(0, -1)), /truncated/);
 });

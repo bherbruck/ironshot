@@ -1,8 +1,9 @@
 FROM rust:1.100.0-slim-trixie AS build
 WORKDIR /build
-COPY Cargo.toml Cargo.lock LICENSE ./
+COPY Cargo.toml Cargo.lock LICENSE build.rs ./
 COPY src/ src/
-COPY examples/titles.rs examples/
+COPY examples/ examples/
+COPY docs/ docs/
 RUN cargo build --locked --release --features portable-math --bin ironshot \
     && install -s target/release/ironshot /build/ironshot-portable
 RUN cargo build --locked --release --features gpu --bin ironshot && strip target/release/ironshot

@@ -34,7 +34,7 @@ fn prev(h: usize) -> usize {
     h / 3 * 3 + (h + 2) % 3
 }
 
-const MANIFOLD: &str = "bevel requires a consistently wound, closed two-manifold";
+const MANIFOLD: &str = "expected a consistently wound, closed two-manifold";
 const COLLAPSE: &str = "bevel collapses a triangle, reduce its width";
 
 /// One directed edge per triangle corner. Welding only exact positions
@@ -119,6 +119,10 @@ impl Topology {
         }
         Ok(q)
     }
+}
+
+pub(super) fn validate_topology(mesh: &Mesh) -> Result<(), GeometryError> {
+    Topology::new(mesh).map(drop)
 }
 
 /// The support point on the original edge sets the tangents of this
@@ -217,9 +221,8 @@ impl Output {
 /// triangles keep their face labels and UVs. Each new strip and corner
 /// inherits a neighboring face label and gets its own texture chart.
 ///
-/// Sharp edges ending in a smooth fan taper to a point. Local inversions
-/// are rejected. Leave clearance between unrelated surfaces for the
-/// requested width, as distant self-intersections are not tested.
+/// Sharp edges ending in a smooth fan taper to a point. The generated
+/// surface is checked for local inversions and self-intersections.
 pub fn bevel(mesh: &Mesh, options: BevelOptions) -> Result<Mesh, GeometryError> {
     let BevelOptions {
         width,
@@ -345,5 +348,7 @@ pub fn bevel(mesh: &Mesh, options: BevelOptions) -> Result<Mesh, GeometryError> 
             }
         }
     }
-    out.finish(segments > 1)
+    let mesh = out.finish(segments > 1)?;
+    super::validate_solid(&mesh)?;
+    Ok(mesh)
 }

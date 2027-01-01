@@ -18,7 +18,7 @@
 //! [PathTracer::bounces] to cover every crossed interface and volume event.
 //! The medium stack assumes nested solids. It does not resolve overlapping
 //! boundaries. Use [PreparedScene::with_caustics] to focus directional,
-//! rectangular and emissive mesh lights through glass onto opaque surfaces.
+//! point, spot, rectangular and mesh lights through glass onto opaque surfaces.
 //! A positive [Material::abbe](crate::Material::abbe) enables Cauchy
 //! dispersion in both camera and photon paths. Each affected camera path
 //! samples one wavelength per RGB band, reusing its lens and BSDF draws.
@@ -205,6 +205,7 @@ impl Progressive<'_, '_> {
                 self.count..end,
                 None,
                 Some(&mut self.sums),
+                None,
             );
             self.count = end;
         }
@@ -227,7 +228,14 @@ impl<'s> PreparedScene<'s> {
     /// Render a camera view. IDs and depths always come from the center ray
     /// through the pinhole, even when depth of field is enabled.
     pub fn render(&self, camera: &Camera, frame: &mut Frame) {
-        self.integrate(camera, frame, 0..self.settings.samples.max(1), None, None);
+        self.integrate(
+            camera,
+            frame,
+            0..self.settings.samples.max(1),
+            None,
+            None,
+            None,
+        );
     }
 
     /// Render until each pixel meets the error budget or exhausts its samples.
@@ -244,6 +252,7 @@ impl<'s> PreparedScene<'s> {
             0..self.settings.samples.max(1),
             Some(adaptive),
             None,
+            None,
         )
     }
 
@@ -254,6 +263,7 @@ impl<'s> PreparedScene<'s> {
         range: Range<u32>,
         adaptive: Option<AdaptiveSampling>,
         previous: Option<&mut [Vec3]>,
+        lighting: Option<&mut [passes::LightSample]>,
     ) -> u64 {
         let width = frame.width;
         let height = frame.height;
@@ -281,88 +291,101 @@ impl<'s> PreparedScene<'s> {
             frame.faces.par_iter_mut(),
             optional_plane(linear, size),
             optional_plane(previous, size),
+            optional_plane(lighting, size),
         )
             .into_par_iter()
             .enumerate()
-            .map(|(pixel, (rgba, id, depth, face, linear, prior))| {
-                let corner = Vec2::new((pixel % width) as f32, (pixel / width) as f32) * scale
-                    + Vec2::new(-1.0, 1.0);
-                let (origin, direction) = rays.ray(corner + scale * 0.5);
-                let center = Ray::new(origin, direction);
-                let (near, far) = clip(direction);
-                let hit = self.bvh.intersect(&center, near, far, false);
-                (*id, *face, *depth) = match &hit {
-                    Some(h) => {
-                        let inst = &self.scene.instances[h.instance];
-                        (
-                            inst.id,
-                            inst.mesh.face(h.face),
-                            vp.project_point3(origin + direction * h.distance)
-                                .z
-                                .clamp(0.0, 1.0),
-                        )
-                    }
-                    None => (0, 0, f32::INFINITY),
-                };
-                let mut sum = prior.as_deref().copied().unwrap_or_default();
-                let mut count = range.start;
-                if self.settings.samples <= 1 && camera.lens_radius == 0.0 {
-                    sum = self.path(center, hit, Sample::new(pixel, self.settings.seed, 0));
-                    count = 1;
-                } else {
-                    let mut moments = Moments::default();
-                    for i in range.clone() {
-                        let sample = Sample::new(pixel, self.settings.seed, i);
-                        let jitter = if self.settings.samples <= 1 {
-                            Vec2::splat(0.5)
-                        } else {
-                            // Separable tent filter matching the GPU film footprint.
-                            // Truncate and renormalize the CDF where the tent crosses the film.
-                            let crop = |edge: bool| if edge { 0.125 } else { 0. };
-                            let x = pixel % width;
-                            let y = pixel / width;
-                            let lo = Vec2::new(crop(x == 0), crop(y == 0));
-                            let hi =
-                                Vec2::ONE - Vec2::new(crop(x + 1 == width), crop(y + 1 == height));
-                            let d = (lo + sample.pair(0) * (hi - lo)) * 2. - Vec2::ONE;
-                            Vec2::splat(0.5) + d.signum() * d.abs().map(|v| 1. - (1. - v).sqrt())
-                        };
-                        let disk = if camera.lens_radius > 0.0 {
-                            sample.disk(2)
-                        } else {
-                            Vec2::ZERO
-                        };
-                        let (o, d) = rays.pupil(corner + scale * jitter, disk);
-                        let ray = Ray::new(o, d);
-                        let (near, far) = clip(d);
-                        let primary = self.bvh.intersect(&ray, near, far, false);
-                        let value = self.path(ray, primary, sample);
-                        sum += value;
-                        count += 1;
-                        if adaptive.is_some_and(|options| moments.converged(value, count, options))
-                        {
-                            break;
+            .map(
+                |(pixel, (rgba, id, depth, face, linear, prior, mut lighting))| {
+                    let corner = Vec2::new((pixel % width) as f32, (pixel / width) as f32) * scale
+                        + Vec2::new(-1.0, 1.0);
+                    let (origin, direction) = rays.ray(corner + scale * 0.5);
+                    let center = Ray::new(origin, direction);
+                    let (near, far) = clip(direction);
+                    let hit = self.bvh.intersect(&center, near, far, false);
+                    (*id, *face, *depth) = match &hit {
+                        Some(h) => {
+                            let inst = &self.scene.instances[h.instance];
+                            (
+                                inst.id,
+                                inst.mesh.face(h.face),
+                                vp.project_point3(origin + direction * h.distance)
+                                    .z
+                                    .clamp(0.0, 1.0),
+                            )
+                        }
+                        None => (0, 0, f32::INFINITY),
+                    };
+                    let mut sum = prior.as_deref().copied().unwrap_or_default();
+                    let mut count = range.start;
+                    if self.settings.samples <= 1 && camera.lens_radius == 0.0 {
+                        sum = self.path(
+                            center,
+                            hit,
+                            Sample::new(pixel, self.settings.seed, 0),
+                            lighting.as_deref_mut(),
+                        );
+                        count = 1;
+                    } else {
+                        let mut moments = Moments::default();
+                        for i in range.clone() {
+                            let sample = Sample::new(pixel, self.settings.seed, i);
+                            let jitter = if self.settings.samples <= 1 {
+                                Vec2::splat(0.5)
+                            } else {
+                                // Separable tent filter matching the GPU film footprint.
+                                // Truncate and renormalize the CDF where the tent crosses the film.
+                                let crop = |edge: bool| if edge { 0.125 } else { 0. };
+                                let x = pixel % width;
+                                let y = pixel / width;
+                                let lo = Vec2::new(crop(x == 0), crop(y == 0));
+                                let hi = Vec2::ONE
+                                    - Vec2::new(crop(x + 1 == width), crop(y + 1 == height));
+                                let d = (lo + sample.pair(0) * (hi - lo)) * 2. - Vec2::ONE;
+                                Vec2::splat(0.5)
+                                    + d.signum() * d.abs().map(|v| 1. - (1. - v).sqrt())
+                            };
+                            let disk = if camera.lens_radius > 0.0 {
+                                sample.disk(2)
+                            } else {
+                                Vec2::ZERO
+                            };
+                            let (o, d) = rays.pupil(corner + scale * jitter, disk);
+                            let ray = Ray::new(o, d);
+                            let (near, far) = clip(d);
+                            let primary = self.bvh.intersect(&ray, near, far, false);
+                            let value = self.path(ray, primary, sample, lighting.as_deref_mut());
+                            sum += value;
+                            count += 1;
+                            if adaptive
+                                .is_some_and(|options| moments.converged(value, count, options))
+                            {
+                                break;
+                            }
                         }
                     }
-                }
-                if let Some(s) = prior {
-                    *s = sum;
-                }
-                let color = sum / count as f32;
-                if let Some(out) = linear {
-                    *out = color;
-                }
-                rgba.copy_from_slice(&self.scene.lighting.rgba(color));
-                u64::from(count - range.start)
-            })
+                    if let Some(s) = prior {
+                        *s = sum;
+                    }
+                    let color = sum / count as f32;
+                    if let Some(layers) = lighting {
+                        layers.scale(1.0 / count as f32);
+                    }
+                    if let Some(out) = linear {
+                        *out = color;
+                    }
+                    rgba.copy_from_slice(&self.scene.lighting.rgba(color));
+                    u64::from(count - range.start)
+                },
+            )
             .sum()
     }
 }
 
-fn optional_plane(
-    data: Option<&mut [Vec3]>,
+fn optional_plane<T: Send>(
+    data: Option<&mut [T]>,
     size: usize,
-) -> impl IndexedParallelIterator<Item = Option<&mut Vec3>> {
+) -> impl IndexedParallelIterator<Item = Option<&mut T>> {
     match data {
         Some(plane) => Either::Left(plane.par_iter_mut().map(Some)),
         None => Either::Right((0..size).into_par_iter().map(|_| None)),

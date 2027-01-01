@@ -121,13 +121,14 @@ impl Rasterizer {
                         let instance = &scene.instances[tri.instance];
                         let (normal, view) = tri.surface(hit.u, hit.v);
                         let lighting = &scene.lighting;
-                        let rgb = if instance.textures.is_none() && lighting.areas.is_empty() {
+                        let distant = lighting.areas.is_empty() && lighting.punctual.is_empty();
+                        let rgb = if instance.textures.is_none() && distant {
                             lighting.shade(&instance.material, normal, view)
                         } else {
                             let w = tri.barycentric * Vec3::new(1. - hit.u - hit.v, hit.u, hit.v);
                             let w = w / w.element_sum();
                             let (mat, n) = instance.surface(tri.source, w, normal);
-                            if lighting.areas.is_empty() {
+                            if distant {
                                 lighting.shade(&mat, n, view)
                             } else {
                                 let points = instance.mesh.indices()[tri.source]

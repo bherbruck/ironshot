@@ -19,18 +19,22 @@ required-features = ["cli"]
 name = "titles"
 required-features = ["cli"]
 
+[[example]]
+name = "gltf_scene"
+required-features = ["import"]
+
 [features]
 # Use the same math implementation for supported CPU preview paths across systems.
 portable-math = ["dep:libm", "glam/libm"]
 graphics = ["dep:tiny-skia", "dep:rustybuzz", "dep:unicode-bidi", "dep:unicode-script"]
 default = ["cli"]
-cli = ["dep:clap", "dep:gif", "dep:png", "cycles", "graphics", "dep:serde", "dep:sha2"]
+cli = ["dep:clap", "dep:gif", "dep:png", "cycles", "graphics", "dep:serde", "dep:sha2", "dep:quote", "dep:syn"]
 cycles = ["import", "dep:anyhow", "dep:exr", "dep:tempfile"]
 import = ["dep:gltf", "dep:base64", "dep:image", "dep:serde_json"]
 
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
 
-browser = ["gltf/names", "dep:gif", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+browser = ["dep:gif", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { version = "=0.2.129", optional = true }
@@ -55,7 +59,7 @@ half = { version = "2", optional = true }
 glam = "0.33"
 rayon = "1.12"
 thiserror = "2"
-gltf = { version = "1.4", default-features = false, features = ["utils", "extras", "extensions", "KHR_materials_volume", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_emissive_strength", "KHR_texture_transform"], optional = true }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_lights_punctual", "extras", "extensions", "KHR_materials_volume", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_emissive_strength", "KHR_texture_transform"], optional = true }
 image = { version = "0.25", default-features = false, features = ["hdr", "png", "jpeg"], optional = true }
 exr = { version = "1.74", default-features = false, optional = true }
 base64 = { version = "0.22", optional = true }
@@ -64,5 +68,10 @@ clap = { version = "4.6", features = ["derive"], optional = true }
 gif = { version = "0.14", optional = true }
 png = { version = "0.18", optional = true }
 
+[build-dependencies]
+syn = { version = "2", features = ["full"], optional = true }
+quote = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"

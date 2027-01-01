@@ -37,6 +37,54 @@
     cameraDraft = false;
   let activeMarker;
   const pad = (n) => String(n).padStart(3, "0");
+  const compositor = new SequenceRenderer(prepareProject, $("program"), gpu);
+  let sourceTimeline;
+  const editor = new SequenceEditor($, {
+    source() {
+      if (cameraDraft) throw Error("Record your camera change with K before adding a shot.");
+      const name = clip.options.length
+        ? clip.selectedOptions[0].textContent
+        : scene.selectedOptions[0].textContent;
+      return { project: snapshot(), name: name.trim() || "Shot", length: timeline.length };
+    },
+    load(project) {
+      const ready = prepareProject(project);
+      ++importId;
+      editor.sourceMode();
+      activateProject(project, ready, true);
+    },
+    switchView(preview) {
+      toggle(false);
+      showProjectAssets();
+      if (preview) {
+        sourceTimeline ??= timeline;
+        timeline = new Timeline(editor.sequence.length, 24);
+        timeline.seek(editor.frame);
+        $("speed").value = editor.speed;
+        timeline.setSpeed(Number(editor.speed), performance.now());
+        viewport.classList.remove("picking");
+      } else if (sourceTimeline) {
+        timeline = sourceTimeline;
+        sourceTimeline = null;
+        $("speed").value = speedText(timeline);
+        compositor.clear();
+      }
+      syncTimeline();
+    },
+    notify,
+  });
+  function speedText(t) {
+    return String(t.speed).replace(/^0\./, ".");
+  }
+  function sequenceJob(frame, width, height, limit = 0) {
+    return compositor.job(
+      editor.sequence.sample(frame),
+      width,
+      height,
+      active === "gpu" ? device : null,
+      limit,
+    );
+  }
   function notify(message) {
     clearTimeout(timer);
     $("notice").textContent = String(message);
@@ -394,6 +442,22 @@
     );
     const width = Math.max(1, Math.round(w * density)),
       height = Math.max(1, Math.round(h * density));
+    if (sourceTimeline) {
+      try {
+        sequenceJob(timeline.frame, width, height).step();
+        if (limit && !timeline.playing && !exporting) {
+          const job = sequenceJob(timeline.frame, width, height, limit);
+          trace.start(limit, job.step, reportSamples, traceFailed);
+        }
+        showFrame();
+        return;
+      } catch (error) {
+        if (active !== "gpu") throw error;
+        disableGpu();
+        notify("WebGPU stopped. Switched to CPU rendering.");
+        return draw(exporting);
+      }
+    }
     pose(w / h);
     if (active === "gpu") {
       try {
@@ -426,6 +490,11 @@
       (100 * index) / Math.max(1, timeline.maxFrame) + "%",
     );
     $("frame").value = pad(index);
+    if (sourceTimeline) {
+      if (frame === undefined) editor.frame = index;
+      editor.show(index, timeline.speed);
+      return;
+    }
     if (frame === undefined) syncKeyActions(index);
     if (timeline.duration !== null && document.activeElement !== elapsed) {
       elapsed.value = timeline.seconds(timeline.playing ? index : frame).toFixed(3);
@@ -440,7 +509,7 @@
   }
   function toggle(play) {
     if (play) {
-      cameraDraft = false;
+      if (!sourceTimeline) cameraDraft = false;
       timeline.play(performance.now());
     } else {
       if (timeline.playing) timeline.seek(timeline.frame);
@@ -452,11 +521,13 @@
     queueDraw();
   }
   function jump(frame) {
-    cameraDraft = false;
+    if (!sourceTimeline) cameraDraft = false;
     toggle(false);
     timeline.seek(frame);
+    if (sourceTimeline) editor.frame = timeline.frame;
   }
   function setup(name, restoredTimeline) {
+    editor.sourceMode();
     current = name;
     scene.value = name;
     localHdr = null;
@@ -478,6 +549,18 @@
     document.body.removeAttribute("data-bright");
     $("degrees").value = "0°";
     $("stops").value = "0.0 EV";
+    const scenes = $("gltfScene");
+    scenes.replaceChildren();
+    for (let i = 0; i < engine.scene_count(); i++)
+      scenes.add(new Option(engine.scene_name(i), String(i)));
+    $("gltfSceneRow").hidden = scenes.length < 2;
+    scenes.value = String(engine.scene_index() ?? "");
+    const views = $("gltfCamera");
+    views.replaceChildren(new Option("Fit model", ""));
+    for (let i = 0; i < engine.camera_count(); i++)
+      views.add(new Option(engine.camera_name(i) || "Camera " + (i + 1), String(i)));
+    $("gltfCameraRow").hidden = views.length === 1;
+    views.value = String(engine.camera_index() ?? "");
     const clips = document.createDocumentFragment();
     const count = engine.clip_count();
     for (let i = 0; i < count; i++) {
@@ -519,6 +602,9 @@
     }
     track = cameras.get(trackId()) ?? new CameraTrack(timeline.maxFrame);
     rebuildKeys();
+    syncTimeline();
+  }
+  function syncTimeline() {
     exportOptions();
     for (const id of ["prev", "nextFrame", "seek", "play", "loop", "elapsed"]) {
       $(id).disabled = !timeline.maxFrame;
@@ -546,21 +632,30 @@
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (id !== importId) return;
-      engine.open(file.name, bytes);
-      for (const key of cameras.keys()) if (key.startsWith("local-")) cameras.delete(key);
-      setLocalModel({ name: file.name, bytes });
-      setup("local");
+      loadModel({ name: file.name, bytes });
       $("notice").hidden = true;
     } catch (e) {
       if (id === importId) notify(e);
     }
   }
+  function loadModel(model, sceneIndex) {
+    engine.open(model.name, model.bytes, sceneIndex);
+    for (const key of cameras.keys()) if (key.startsWith("local-")) cameras.delete(key);
+    setLocalModel(model);
+    setup("local");
+  }
   function setLocalModel(model) {
-    localModel = model;
+    localModel = model ? { ...model, sceneIndex: engine.scene_index() } : null;
     if (scene.options.length > 2) scene.remove(2);
     if (model) scene.add(new Option(model.name, "local"));
   }
   function showProjectAssets() {
+    if (editor.sequence.length) {
+      $("projectAssets").hidden = false;
+      $("projectAssets").textContent =
+        "Saved projects include the source, all shots and their local files.";
+      return;
+    }
     const assets = [];
     if (current === "local") assets.push("model");
     if (localHdr) assets.push("HDR");
@@ -575,57 +670,72 @@
     "gifSize",
     "movieSize",
   ];
+  function snapshot() {
+    const source = sourceTimeline ?? timeline;
+    const model = current === "local" ? localModel : null;
+    const otherTracks = [];
+    if (model && engine.clip_count()) {
+      for (const [id, camera] of cameras) {
+        if (id.startsWith("local-") && id !== trackId())
+          otherTracks.push([Number(id.slice(6)), camera]);
+      }
+    }
+    const state = {
+      scene: current,
+      model: model?.name ?? null,
+      hdr: localHdr?.name ?? null,
+      clip: engine.clip_index() ?? null,
+      gltfScene: engine.scene_index() ?? null,
+      gltfCamera: engine.camera_index() ?? null,
+      frame: source.frame,
+      seconds: source.duration === null ? null : source.seconds(),
+      loop: source.loop,
+      speed: speedText(source),
+      camera: cameraControls(),
+      draft: cameraDraft,
+      track,
+      otherTracks,
+      studio: {
+        light: $("light").value,
+        strength: Number($("strength").value),
+        angle: Number($("angle").value),
+        ev: Number($("ev").value),
+        floor: $("floor").checked,
+        bounces: Number($("bounces").value),
+        finish: baseFinish,
+        part: Number(part.value),
+        parts: Array.from(part.options)
+          .slice(1)
+          .map((option) => {
+            const id = Number(option.value);
+            return [id, overrides.get(id) ?? "inherit"];
+          }),
+      },
+      output: {
+        backend: active,
+        quality: preferredSamples,
+        ...Object.fromEntries(exportFields.map((id) => [id, $(id).value])),
+      },
+    };
+    return { state: JSON.parse(JSON.stringify(state)), model: model?.bytes, hdr: localHdr?.bytes };
+  }
   function saveProject() {
     if (busy) return;
     try {
       if (timeline.playing) toggle(false);
-      const model = current === "local" ? localModel : null;
-      const otherTracks = [];
-      if (model && engine.clip_count()) {
-        for (const [id, camera] of cameras) {
-          if (id.startsWith("local-") && id !== trackId())
-            otherTracks.push([Number(id.slice(6)), camera]);
-        }
+      const project = snapshot();
+      if (sourceTimeline) editor.frame = timeline.frame;
+      if (editor.sequence.length) {
+        downloadBlob(
+          ViewerProject.packSequence(project, editor.sequence, editor.state()),
+          "sequence.ironshot",
+        );
+      } else {
+        downloadBlob(
+          ViewerProject.pack(project.state, project.model, project.hdr),
+          basename() + ".ironshot",
+        );
       }
-      const state = {
-        scene: current,
-        model: model?.name ?? null,
-        hdr: localHdr?.name ?? null,
-        clip: engine.clip_index() ?? null,
-        frame: timeline.frame,
-        seconds: timeline.duration === null ? null : timeline.seconds(),
-        loop: timeline.loop,
-        speed: $("speed").value,
-        camera: cameraControls(),
-        draft: cameraDraft,
-        track,
-        otherTracks,
-        studio: {
-          light: $("light").value,
-          strength: Number($("strength").value),
-          angle: Number($("angle").value),
-          ev: Number($("ev").value),
-          floor: $("floor").checked,
-          bounces: Number($("bounces").value),
-          finish: baseFinish,
-          part: Number(part.value),
-          parts: Array.from(part.options)
-            .slice(1)
-            .map((option) => {
-              const id = Number(option.value);
-              return [id, overrides.get(id) ?? "inherit"];
-            }),
-        },
-        output: {
-          backend: active,
-          quality: preferredSamples,
-          ...Object.fromEntries(exportFields.map((id) => [id, $(id).value])),
-        },
-      };
-      downloadBlob(
-        ViewerProject.pack(state, model?.bytes, localHdr?.bytes),
-        basename() + ".ironshot",
-      );
     } catch (error) {
       notify("Could not save project. " + error);
     }
@@ -635,7 +745,8 @@
   function prepareProject({ state, model, hdr }) {
     const player = new wasm_bindgen.Player(state.scene === "local" ? "bearing" : state.scene);
     try {
-      if (state.model) player.open(state.model, model);
+      if (state.model) player.open(state.model, model, state.gltfScene ?? undefined);
+      if (state.gltfCamera != null) player.select_camera(state.gltfCamera);
       if ((state.clip !== null) !== Boolean(player.clip_count()))
         throw Error("Missing or unexpected animation clip.");
       if (state.clip !== null) {
@@ -702,55 +813,72 @@
     try {
       const project = await ViewerProject.unpack(file);
       if (id !== importId) return;
+      // Check every referenced camera and model before touching the active
+      // source. Drop staged players one at a time to bound the live set.
+      for (const { project: shot } of project.sequence?.items ?? []) {
+        prepareProject(shot).player.free();
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (id !== importId) return;
+      }
       const ready = prepareProject(project);
-      const { state, model, hdr } = project;
-      const { output, studio } = state;
-      toggle(false);
-      engine.free();
-      engine = ready.player;
-      setLocalModel(state.model ? { name: state.model, bytes: model } : null);
-      cameras.clear();
-      const activeId = state.scene === "local" ? "local-" + (state.clip ?? "static") : state.scene;
-      cameras.set(activeId, ready.activeTrack);
-      for (const [index, camera] of ready.others) cameras.set("local-" + index, camera);
-      $("speed").value = state.speed;
-      setup(state.scene, ready.timeline);
-      if (state.hdr) {
-        localHdr = { name: state.hdr, bytes: hdr };
-        $("environment").disabled = false;
-        $("environment").textContent = state.hdr;
-      }
-      showProjectAssets();
-      baseFinish = studio.finish;
-      const options = document.createDocumentFragment();
-      for (const [id, finish] of studio.parts) {
-        options.append(new Option(`Part ${id}`, String(id)));
-        if (finish !== "inherit") overrides.set(id, finish);
-      }
-      part.append(options);
-      part.value = String(studio.part);
-      syncFinish();
-      $("floor").checked = studio.floor;
-      for (const field of ["light", "angle", "ev", "strength", "bounces"])
-        $(field).value = studio[field];
-      preferredSamples = output.quality;
-      useBackend(output.backend === "gpu" && backend.options[0].disabled ? "cpu" : output.backend);
-      followCamera(state.camera);
-      cameraDraft = state.draft;
-      for (const field of exportFields) $(field).value = output[field];
-      const fallback = [];
-      if (active !== output.backend) fallback.push("Switched to CPU.");
-      if (output.format === "webm" && $("webm").disabled) {
-        $("format").value = "gif";
-        fallback.push("WebM unavailable. Selected GIF.");
-      }
-      syncTracingControls();
-      exportOptions();
-      applyLook();
-      notify(["Project opened.", ...fallback].join(" "));
+      editor.sourceMode();
+      activateProject(project, ready);
+      editor.restore(project);
     } catch (error) {
       if (id === importId) notify("Could not open project. " + error);
     }
+  }
+  function activateProject(project, ready, editing = false) {
+    const { state, model, hdr } = project;
+    const { output, studio } = state;
+    toggle(false);
+    engine.free();
+    engine = ready.player;
+    setLocalModel(state.model ? { name: state.model, bytes: model } : null);
+    cameras.clear();
+    const activeId = state.scene === "local" ? "local-" + (state.clip ?? "static") : state.scene;
+    cameras.set(activeId, ready.activeTrack);
+    for (const [index, camera] of ready.others) cameras.set("local-" + index, camera);
+    $("speed").value = state.speed;
+    setup(state.scene, ready.timeline);
+    if (state.hdr) {
+      localHdr = { name: state.hdr, bytes: hdr };
+      $("environment").disabled = false;
+      $("environment").textContent = state.hdr;
+    }
+    showProjectAssets();
+    baseFinish = studio.finish;
+    const options = document.createDocumentFragment();
+    for (const [id, finish] of studio.parts) {
+      options.append(new Option(`Part ${id}`, String(id)));
+      if (finish !== "inherit") overrides.set(id, finish);
+    }
+    part.append(options);
+    part.value = String(studio.part);
+    syncFinish();
+    $("floor").checked = studio.floor;
+    for (const field of ["light", "angle", "ev", "strength", "bounces"])
+      $(field).value = studio[field];
+    followCamera(state.camera);
+    cameraDraft = state.draft;
+    if (editing) {
+      syncTracingControls();
+      applyLook();
+      return;
+    }
+    preferredSamples = output.quality;
+    useBackend(output.backend === "gpu" && backend.options[0].disabled ? "cpu" : output.backend);
+    for (const field of exportFields) $(field).value = output[field];
+    const fallback = [];
+    if (active !== output.backend) fallback.push("Switched to CPU.");
+    if (output.format === "webm" && $("webm").disabled) {
+      $("format").value = "gif";
+      fallback.push("WebM unavailable. Selected GIF.");
+    }
+    syncTracingControls();
+    exportOptions();
+    applyLook();
+    notify(["Project opened.", ...fallback].join(" "));
   }
   function stillSize() {
     const edge = Number($("resolution").value);
@@ -802,10 +930,12 @@
     button.querySelector("span").textContent = label;
   }
   function basename() {
+    if (sourceTimeline) return "sequence";
     return current === "local" ? localModel.name.split(".").slice(0, -1).join(".") : current;
   }
   function renderAnimation() {
-    if (cameraDraft) return notify("Press K to record this camera change or seek to discard it.");
+    if (!sourceTimeline && cameraDraft)
+      return notify("Press K to record this camera change or seek to discard it.");
     $("notice").hidden = true;
     toggle(false);
     cancelAnimationFrame(raf);
@@ -818,7 +948,7 @@
     // Copy the GPU canvas while its current texture is still presented.
     // CPU frames already have directly accessible RGBA bytes.
     let reader;
-    if (active === "gpu") {
+    if (!sourceTimeline && active === "gpu") {
       const canvas = document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
@@ -833,6 +963,7 @@
     exportState(true);
     let index = 0;
     let posed = false;
+    let composite;
     function report(samples) {
       const fraction = (index + (limit ? samples / limit : 0)) / frames;
       progress.hidden = false;
@@ -848,12 +979,21 @@
           return;
         }
         if (!posed) {
-          pose(width / height, index * step);
+          if (sourceTimeline) composite = sequenceJob(index * step, width, height, limit);
+          else pose(width / height, index * step);
           showFrame(index * step);
           posed = true;
         }
         let pixels;
-        if (reader) {
+        if (composite) {
+          const samples = composite.step();
+          if (samples < limit) {
+            report(samples);
+            job.raf = requestAnimationFrame(tick);
+            return;
+          }
+          if (!movie) pixels = composite.pixels;
+        } else if (reader) {
           if (limit) {
             const samples = device.refine(engine, width, height);
             report(samples);
@@ -864,8 +1004,11 @@
           } else device.capture(engine, width, height);
           reader.drawImage(gpu, 0, 0);
           if (!movie) pixels = reader.getImageData(0, 0, width, height).data;
-        } else pixels = paintCpu(width, height);
-        if (movie) encoder.push(reader?.canvas ?? cpu, index);
+        } else {
+          const rgba = paintCpu(width, height);
+          if (!movie) pixels = rgba.slice();
+        }
+        if (movie) encoder.push(composite ? $("program") : (reader?.canvas ?? cpu), index);
         else encoder.push(pixels);
         index++;
         if (index === frames) {
@@ -900,7 +1043,10 @@
     cancelAnimationFrame(raf);
     raf = 0;
     const [width, height] = stillSize();
-    pose(width / height);
+    const composite = sourceTimeline
+      ? sequenceJob(timeline.frame, width, height, Number(quality.value))
+      : null;
+    if (!composite) pose(width / height);
     if (active === "gpu" && Number(quality.value)) {
       // Reuse the viewport surface at output resolution. A control change
       // cancels the job before any partial file can be downloaded.
@@ -918,7 +1064,7 @@
       report(0, limit);
       trace.start(
         limit,
-        () => device.refine(engine, width, height),
+        composite?.step ?? (() => device.refine(engine, width, height)),
         report,
         (error) => {
           notify("Could not render this PNG. " + error);
@@ -928,7 +1074,8 @@
       );
       return;
     }
-    if (active === "gpu") device.capture(engine, width, height);
+    if (composite) composite.step();
+    else if (active === "gpu") device.capture(engine, width, height);
     else paintCpu(width, height);
     download();
     queueDraw();
@@ -938,7 +1085,12 @@
       if (busy) return queueDraw();
       if ($("format").value !== "png") return renderAnimation();
       if (Number($("resolution").value)) return renderStill();
-      if (active === "gpu" && trace.samples > 0) {
+      if (sourceTimeline) {
+        if (timeline.playing || !trace.samples) {
+          toggle(false);
+          draw(true);
+        }
+      } else if (active === "gpu" && trace.samples > 0) {
         // Present the existing accumulation again in the same task as toBlob.
         device.snapshot(engine, gpu.width, gpu.height);
       } else {
@@ -952,7 +1104,7 @@
     }
   }
   function download() {
-    const canvas = active === "gpu" ? gpu : cpu;
+    const canvas = sourceTimeline ? $("program") : active === "gpu" ? gpu : cpu;
     const filename = basename() + "-" + pad(timeline.frame) + ".png";
     // Request the snapshot before WebGPU presents and releases the texture.
     canvas.toBlob((blob) => {
@@ -1138,10 +1290,30 @@
     };
     $("speed").onchange = (e) => {
       timeline.setSpeed(Number(e.target.value), performance.now());
+      if (sourceTimeline) editor.speed = e.target.value;
       exportOptions();
       queueDraw();
     };
     seek.oninput = () => jump(Number(seek.value));
+    $("gltfScene").onchange = (event) => {
+      try {
+        ++importId;
+        loadModel(localModel, Number(event.target.value));
+      } catch (error) {
+        event.target.value = String(engine.scene_index());
+        notify(error);
+      }
+    };
+    $("gltfCamera").onchange = (event) => {
+      const value = event.target.value;
+      try {
+        engine.select_camera(value === "" ? undefined : Number(value));
+        queueDraw();
+      } catch (error) {
+        event.target.value = String(engine.camera_index() ?? "");
+        notify(error);
+      }
+    };
     clip.onchange = () => {
       try {
         engine.select_clip(Number(clip.value));
@@ -1168,7 +1340,8 @@
     scene.onchange = () => {
       importId++;
       try {
-        if (scene.value === "local") engine.open(localModel.name, localModel.bytes);
+        if (scene.value === "local")
+          engine.open(localModel.name, localModel.bytes, localModel.sceneIndex);
         else engine.example(scene.value);
         setup(scene.value);
       } catch (error) {
@@ -1186,7 +1359,15 @@
       }
     };
     window.addEventListener("keydown", (e) => {
-      if (e.code === "KeyK" && !e.ctrlKey && !e.metaKey && !e.altKey && e.target !== elapsed) {
+      if (e.target.closest("#editor input,#editor select")) return;
+      if (
+        !sourceTimeline &&
+        e.code === "KeyK" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.target !== elapsed
+      ) {
         if (!e.repeat) recordKey();
         e.preventDefault();
         return;
@@ -1216,7 +1397,7 @@
           jump(timeline.frame + 1);
           break;
         case "KeyR":
-          orbit.reset();
+          if (!sourceTimeline) orbit.reset();
           break;
         default:
           return;

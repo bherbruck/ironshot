@@ -32,8 +32,31 @@ impl Player {
         Ok(())
     }
 
-    pub fn open(&mut self, name: &str, bytes: &[u8]) -> Result<(), JsValue> {
-        self.shot = Shot::open(name, bytes)?;
+    pub fn open(&mut self, name: &str, bytes: &[u8], scene: Option<usize>) -> Result<(), JsValue> {
+        self.shot = Shot::open_scene(name, bytes, scene)?;
+        Ok(())
+    }
+
+    pub fn scene_index(&self) -> Option<usize> {
+        self.shot.rig.scene
+    }
+    pub fn scene_count(&self) -> usize {
+        self.shot.rig.scenes.len()
+    }
+    pub fn scene_name(&self, index: usize) -> Option<String> {
+        self.shot.rig.scenes.get(index).cloned()
+    }
+    pub fn camera_index(&self) -> Option<usize> {
+        self.shot.rig.camera
+    }
+    pub fn camera_count(&self) -> usize {
+        self.shot.rig.cameras.len()
+    }
+    pub fn camera_name(&self, index: usize) -> Option<String> {
+        self.shot.rig.cameras.get(index)?.name.clone()
+    }
+    pub fn select_camera(&mut self, index: Option<usize>) -> Result<(), JsValue> {
+        self.shot.select_camera(index)?;
         Ok(())
     }
 
