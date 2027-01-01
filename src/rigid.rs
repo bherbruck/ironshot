@@ -1,8 +1,8 @@
 //! Seekable rigid-body dynamics for assembly drops and staged releases.
 //!
 //! This port of Bloodshot's rigid solver uses metres, seconds, kilograms,
-//! and Y up. The engine uses discrete contacts. Increase the tick rate if
-//! parts move farther than their narrowest dimension in a single tick.
+//! and Y up. Set [`World::ccd`] to `Some(CcdOptions::default())` when
+//! parts may cross each other within a single tick.
 //!
 //! ```
 //! use ironshot::{Instance, Material, Scene, geometry, glam::Vec3, rigid::{Body,World}};
@@ -26,6 +26,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod ccd;
+pub use ccd::CcdOptions;
 mod collision;
 mod convex;
 pub use convex::HullId;
@@ -46,7 +48,9 @@ pub enum RigidError {
     Hull,
     #[error("invalid collider, material, pose, velocity or mass")]
     Body,
-    #[error("invalid gravity, floor, tick rate or iteration count")]
+    #[error("CCD substep budget exhausted, increase the tick rate or CCD budget")]
+    CcdBudget,
+    #[error("invalid gravity, floor, tick rate, iteration count or CCD settings")]
     Settings,
     #[error("the mesh bounds require a nonsingular, unsheared instance transform")]
     Transform,
@@ -234,6 +238,8 @@ pub struct World {
     pub ticks_per_second: u16,
     pub iterations: u8,
     pub floor: Option<Floor>,
+    /// Opt into swept time-of-impact handling. Disabled by default.
+    pub ccd: Option<CcdOptions>,
     bodies: Vec<Body>,
     bindings: Vec<Binding>,
     impulses: Vec<Impulse>,
@@ -247,6 +253,7 @@ impl Default for World {
             ticks_per_second: 240,
             iterations: 12,
             floor: Some(Floor::default()),
+            ccd: None,
             bodies: Vec::new(),
             bindings: Vec::new(),
             impulses: Vec::new(),
@@ -339,6 +346,7 @@ impl World {
         if self.ticks_per_second == 0
             || self.iterations == 0
             || !self.gravity.is_finite()
+            || self.ccd.is_some_and(|c| !c.valid())
             || self
                 .floor
                 .is_some_and(|f| !f.height.is_finite() || !valid_surface(f.friction, f.restitution))
@@ -412,7 +420,19 @@ impl Solver<'_> {
         }
         self.display.copy_from_slice(&self.state);
         let fraction = (ticks % NANOS) as f32 / NANOS as f32;
-        if fraction > 0. {
+        if fraction > 0.
+            && let Some(ccd) = self.world.ccd
+        {
+            // Simulate the partial interval on a copy. Interpolating across
+            // a bounce would erase its actual time and approach trajectory.
+            if let Err(err) =
+                self.scratch
+                    .continuous(self.world, &mut self.display, self.tick, ccd, fraction)
+            {
+                self.display.copy_from_slice(&self.state);
+                return Err(err);
+            }
+        } else if fraction > 0. {
             if let Err(err) = self.scratch.step(self.world, &mut self.display, self.tick) {
                 self.display.copy_from_slice(&self.state);
                 return Err(err);

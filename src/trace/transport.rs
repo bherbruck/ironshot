@@ -8,6 +8,7 @@ use super::{
     bvh::{Hit, Ray},
     dielectric::{self, Media},
     dispersion::Band,
+    guiding::{self, Observation, Proposal},
     sampling::{self, Sample},
     subsurface,
 };
@@ -21,7 +22,7 @@ fn mis(pdf: f32, other: f32) -> f32 {
     1.0 / (1.0 + (other / pdf).powi(2))
 }
 
-struct Surface {
+struct Surface<'a> {
     material: Material,
     normal: Vec3,
     geometric: Vec3,
@@ -30,12 +31,13 @@ struct Surface {
     // The relative index is present only for the dielectric lobe.
     eta: Option<f32>,
     diffuse_exit: bool,
+    guide: Option<Proposal<'a>>,
 }
 
 /// Explicit samples of finite lights are available at both surfaces
 /// and volume collisions. The latter have no surface cosine or horizon.
 enum Vertex<'a> {
-    Surface(&'a Surface),
+    Surface(&'a Surface<'a>),
     Volume { position: Vec3, forward: Vec3 },
 }
 
@@ -58,7 +60,7 @@ impl Vertex<'_> {
     }
 }
 
-impl Surface {
+impl Surface<'_> {
     fn response(&self, dir: Vec3) -> (Vec3, f32) {
         let m = &self.material;
         let n = self.normal;
@@ -69,20 +71,35 @@ impl Surface {
         if let Some(eta) = self.eta {
             dielectric::reflection(m, n, self.view, dir, eta)
         } else {
+            let pdf = sampling::density(m, n, self.view, dir);
             (
                 m.brdf(n, self.view, dir) * n.dot(dir),
-                sampling::density(m, n, self.view, dir),
+                self.guide.map_or(pdf, |g| g.mixture_pdf(dir, pdf)),
             )
         }
     }
 
-    fn scatter(&self, sample: Sample, dim: usize) -> Option<(Vec3, Vec3, f32)> {
+    fn scatter(&self, sample: Sample, base: usize) -> Option<(Vec3, Vec3, f32)> {
+        let dim = base + 4;
         if self.diffuse_exit {
             let dir = subsurface::cosine(self.normal, sample.disk(dim));
             let pdf = dir.dot(self.normal) * std::f32::consts::FRAC_1_PI;
             return (pdf > 0.0).then_some((dir, Vec3::ONE, pdf));
         }
-        sampling::scatter(&self.material, self.normal, self.view, sample, dim)
+        if let Some(guide) = self.guide
+            && sample.draw(base) < guide.strength
+        {
+            let dir = guide.direction(sample.draw(dim + 2), sample.pair(dim));
+            let (transfer, pdf) = self.response(dir);
+            return (pdf > 0.0 && pdf.is_finite()).then(|| (dir, transfer / pdf, pdf));
+        }
+        let (dir, weight, pdf) =
+            sampling::scatter(&self.material, self.normal, self.view, sample, dim)?;
+        if let Some(guide) = self.guide {
+            let mixture = guide.mixture_pdf(dir, pdf);
+            return Some((dir, weight * (pdf / mixture), mixture));
+        }
+        Some((dir, weight, pdf))
     }
 }
 
@@ -91,7 +108,7 @@ impl PreparedScene<'_> {
     /// surface point. One branch owns both direct and indirect estimates.
     fn subsurface_vertex(
         &self,
-        surface: &mut Surface,
+        surface: &mut Surface<'_>,
         instance: usize,
         start: Vec3,
         sample: Sample,
@@ -235,6 +252,7 @@ impl PreparedScene<'_> {
         mut next: Option<Hit>,
         sample: Sample,
         band: &mut Band,
+        mut training: Option<&mut Vec<Observation>>,
     ) -> Vec3 {
         let lights = &self.scene.lighting;
         let mut weight = Vec3::ONE;
@@ -345,6 +363,13 @@ impl PreparedScene<'_> {
                 material.transmission = 0.0;
             }
             let eta = glass.then(|| media.eta(&material, hit.front_face));
+            let terminal = depth == self.settings.bounces;
+            // The component-selection variate is free only on an opaque
+            // surface with no subsurface walk. Glass keeps its own PDF.
+            let eligible = (self.guide.is_some() || training.is_some())
+                && !terminal
+                && glass_fraction == 0.0
+                && guiding::eligible(&material);
             let mut surface = Surface {
                 material,
                 normal,
@@ -353,6 +378,11 @@ impl PreparedScene<'_> {
                 view,
                 eta,
                 diffuse_exit: false,
+                guide: self
+                    .guide
+                    .as_ref()
+                    .filter(|_| eligible)
+                    .and_then(|g| g.proposal(origin, normal)),
             };
             if material.subsurface > 0.0
                 && material.scattering > 0.0
@@ -367,7 +397,6 @@ impl PreparedScene<'_> {
                 };
                 weight *= gain;
             }
-            let terminal = depth == self.settings.bounces;
             if let Some(map) = &self.caustics {
                 if glass_fraction == 0.0 && material.metallic < 1.0 && !media.inside() {
                     let point = if surface.diffuse_exit {
@@ -439,11 +468,14 @@ impl PreparedScene<'_> {
                     ray = Ray::new(origin, dir);
                 }
             } else {
-                let Some((dir, factor, pdf)) = surface.scatter(sample, dim + 4) else {
+                let Some((dir, factor, pdf)) = surface.scatter(sample, dim) else {
                     break;
                 };
                 if dir.dot(surface.geometric) <= 0.0 {
                     break;
+                }
+                if eligible && let Some(records) = training.as_deref_mut() {
+                    records.push(Observation::new(origin, normal, dir, sum));
                 }
                 weight *= factor;
                 continuation = Some(pdf);

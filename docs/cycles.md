@@ -66,7 +66,7 @@ The GPU tracer broadens glossy lobes after earlier scattering and samples area l
 
 - [Material graphs](../src/nodes.rs) bake procedural color, roughness, metallic, emission, transmission and normal maps for the texture-capable renderers. The [dial example](../examples/material_graph.rs) combines radial ramps, noise, rings, Voronoi cells and bump mapping.
 - [Rigid bodies](../src/rigid.rs) bind scene parts to moving boxes and spheres. Use release times and impulses for staged disassembly. For convex parts, [generate capped fragments](../examples/fracture.rs) and bind them to sphere proxies. Fast motion may require more simulation steps.
-- [Liquid simulation](../src/fluid.rs) provides emitters, obstacles and surface meshing for short pours. It approximates liquid motion with particles. It has no volumetric pressure solver.
+- [Liquid simulation](../src/fluid.rs) provides emitters, obstacles and surface meshing for short pours. For pressure projection, see the [particle and grid solver](liquid.md).
 - [Animated import](../src/import/motion.rs) applies morph targets before skinning. Use `Motion::try_pose` to handle invalid poses explicitly. Geometry and animation data have a 128 MiB allocation budget on WebAssembly and 512 MiB natively.
 
 ## Two triangular lights

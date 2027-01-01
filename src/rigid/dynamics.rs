@@ -1,7 +1,7 @@
 //! Sequential impulses with accumulated Coulomb friction and separate
 //! positional correction, following Bloodshot's sim/rigid/solver.
 use super::{
-    Body, Mat3, Quat, RigidError, Shape, Vec3, World,
+    Body, Mat3, Quat, RigidError, Shape, Vec3, World, ccd,
     collision::{self, Bounds, Contact},
     convex,
 };
@@ -203,13 +203,78 @@ impl Scratch {
         tick: u64,
     ) -> Result<(), RigidError> {
         let dt = 1. / f32::from(world.ticks_per_second);
+        match world.ccd {
+            Some(options) => self.continuous(world, bodies, tick, options, 1.)?,
+            None => self.integrate(world, bodies, tick, dt, dt)?,
+        }
+        events(world, bodies, tick + 1);
+        if bodies.iter().any(|b| !b.finite()) {
+            return Err(RigidError::Diverged);
+        }
+        Ok(())
+    }
+
+    pub fn continuous(
+        &mut self,
+        world: &World,
+        bodies: &mut [Body],
+        tick: u64,
+        options: ccd::CcdOptions,
+        fraction: f32,
+    ) -> Result<(), RigidError> {
+        let step = 1. / f32::from(world.ticks_per_second);
+        let end = f64::from(step);
+        let target = end * f64::from(fraction);
+        // Resolve pre-existing contacts, including touching parts launched
+        // by an impulse at this tick's start, before any sweep.
+        self.integrate(world, bodies, tick, 0., step)?;
+        let mut elapsed = 0.;
+        for _ in 0..options.max_substeps {
+            // Use the same look-ahead even for a fractional seek. The seek
+            // only shortens the final integration, never the sweep itself.
+            let horizon = (end - elapsed) as f32;
+            let dt = ccd::interval(
+                world,
+                bodies,
+                tick,
+                options,
+                horizon,
+                &mut self.poses,
+                &mut self.bounds,
+            );
+            let finish = dt >= horizon || f64::from(dt) >= target - elapsed;
+            let advance = if finish {
+                (target - elapsed) as f32
+            } else {
+                dt
+            };
+            if advance <= 0. || !advance.is_finite() {
+                return Err(RigidError::CcdBudget);
+            }
+            self.integrate(world, bodies, tick, advance, step)?;
+            if finish {
+                return Ok(());
+            }
+            elapsed += f64::from(dt);
+        }
+        Err(RigidError::CcdBudget)
+    }
+
+    fn integrate(
+        &mut self,
+        world: &World,
+        bodies: &mut [Body],
+        tick: u64,
+        advance_dt: f32,
+        dt: f32,
+    ) -> Result<(), RigidError> {
         self.mobility.clear();
         self.velocity.clear();
         self.pseudo.clear();
         for body in bodies.iter_mut() {
             let free = body.mass > 0. && u128::from(tick) >= world.tick(body.release);
-            if free {
-                advance(world, body, world.gravity, dt);
+            if free && advance_dt > 0. {
+                advance(world, body, world.gravity, advance_dt);
             }
             if !body.finite() {
                 return Err(RigidError::Diverged);
@@ -254,7 +319,6 @@ impl Scratch {
             body.rotation =
                 (Quat::from_scaled_axis(self.pseudo[i].angular * dt) * body.rotation).normalize();
         }
-        events(world, bodies, tick + 1);
         if bodies.iter().any(|b| !b.finite()) {
             return Err(RigidError::Diverged);
         }

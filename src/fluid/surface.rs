@@ -13,6 +13,19 @@ impl Solver<'_> {
     /// the first drop. Half the particle spacing is a good preview voxel size.
     /// The occupied box must fit the cell and triangle budgets of [Grid].
     pub fn mesh(&self, voxel: f32) -> Result<Option<Mesh>, FluidError> {
+        self.reconstruct(voxel, false)
+    }
+
+    /// Adjust the global isosurface level to match [Self::marker_volume].
+    /// Bisection measures the enclosed volume on the same tetrahedra used
+    /// for extraction, including obstacle and tank clipping. Fully crowded
+    /// tanks may not have room for the requested volume. A global fit may
+    /// also suppress isolated drops below the selected density threshold.
+    pub fn volume_mesh(&self, voxel: f32) -> Result<Option<Mesh>, FluidError> {
+        self.reconstruct(voxel, true)
+    }
+
+    fn reconstruct(&self, voxel: f32, fit: bool) -> Result<Option<Mesh>, FluidError> {
         if !voxel.is_finite() || voxel <= 0.0 || voxel > self.liquid.spacing * 0.5 {
             return Err(FluidError::Voxel);
         }
@@ -63,11 +76,14 @@ impl Solver<'_> {
         let inside_min = self.liquid.min;
         let inside_max = self.liquid.max;
         let obstacles = self.liquid.obstacles.clone();
+        if fit {
+            super::volume::fit(self, grid, &mut values)?;
+        }
         let field = Sdf::new(move |p| {
             let UVec3 { x, y, z } = ((p - origin) / voxel).round().as_uvec3().min(cells);
             let density = values[z as usize * slice + y as usize * row + x as usize];
             // Restrict the surface to the vessel and exclude the product.
-            if density >= 0.63 {
+            if fit || density >= 0.63 {
                 return density;
             }
             let mut exclusion = (inside_min - p).max(p - inside_max).max_element();

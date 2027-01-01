@@ -90,6 +90,12 @@ impl Player {
         Ok(())
     }
 
+    /// Replace all overrides using a JSON list of [part ID, finish] pairs.
+    pub fn part_finishes(&mut self, json: &str) -> Result<(), JsValue> {
+        self.shot.part_finishes(json)?;
+        Ok(())
+    }
+
     pub fn clear_part_finishes(&mut self) {
         self.shot.clear_part_finishes();
     }

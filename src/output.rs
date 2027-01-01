@@ -96,6 +96,26 @@ impl<'a> Output<'a> {
         }
         Ok(())
     }
+    pub fn layers(
+        &self,
+        frame: &Frame,
+        index: u64,
+        passes: &ironshot::trace::passes::Passes,
+    ) -> Result<()> {
+        let path = match self {
+            Self::Exr(path) => path.to_path_buf(),
+            Self::Sequence(dir, true) => dir.join(format!("f{index:06}.exr")),
+            _ => bail!("multilayer passes require EXR output"),
+        };
+        let directory = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let tmp = tempfile::NamedTempFile::new_in(directory)?;
+        ironshot::trace::passes::Multilayer::new(frame, passes)?.write(tmp.path())?;
+        tmp.persist(path)?;
+        Ok(())
+    }
     pub fn finish(self) -> Result<()> {
         match self {
             Self::Gif(encoder) => encoder.into_inner()?.flush()?,

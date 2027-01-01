@@ -44,6 +44,11 @@
   <details id="studio">
     <summary aria-label="Studio settings" title="Material, lighting and render quality"><svg><use href="#adjust"/></svg><span>Studio</span></summary>
     <div class="panel">
+      <div class="key-actions project-actions">
+        <button id="openProject" type="button" title="Open an Ironshot viewer project"><svg><use href="#folder"/></svg>Open project</button>
+        <button id="saveProject" type="button" title="Save the complete scene as an Ironshot viewer project"><svg><use href="#save"/></svg>Save project</button>
+      </div>
+      <p id="projectAssets" hidden></p>
       <label>Path tracing
         <select id="quality" disabled>
           <option value="0">Off</option><option value="32">32 samples</option><option value="128" selected>128 samples</option><option value="512">512 samples</option>
@@ -131,8 +136,9 @@
     </div>
   </details>
   <input type="file" id="hdrFile" accept=".hdr" hidden>
-  <input id="file" type="file" hidden accept=".stl,.obj,.glb,.gltf">
-  <button id="open" aria-label="Open model" title="Open a local GLB, glTF, OBJ or STL"><svg><use href="#folder"/></svg><span>Open model</span></button>
+  <input id="projectFile" type="file" hidden accept=".ironshot">
+  <input id="file" type="file" hidden accept=".stl,.obj,.glb,.gltf,.ironshot">
+  <button id="open" aria-label="Open model or project" title="Open a local GLB, glTF, OBJ, STL or Ironshot project"><svg><use href="#folder"/></svg><span>Open file</span></button>
   <button id="export" aria-label="Export PNG" title="Save current frame as PNG"><svg><use href="#save"/></svg><span>Export PNG</span></button>
 </header>
 <main>

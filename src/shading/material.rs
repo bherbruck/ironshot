@@ -18,10 +18,10 @@ pub struct Material {
     pub emission: Vec3,
     /// Refractive index of the dielectric fraction at the helium d line (587.6 nm).
     pub base_ior: f32,
-    /// Abbe number Vd for CPU glass dispersion. Zero disables it.
+    /// Abbe number Vd for CPU and GPU path tracing. Zero disables dispersion.
     /// Typical crown glass has Vd near 60, while flint glass is nearer 30.
     /// Applies to transmitting solids with [Self::base_ior] above one.
-    /// The GPU tracer and rasterizer use the reference index only.
+    /// The rasterizer uses the reference index only.
     pub abbe: f32,
     /// Fraction of the surface covered by a dielectric coating.
     pub clearcoat: f32,

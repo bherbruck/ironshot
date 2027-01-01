@@ -492,11 +492,123 @@ try {
       return { count, end };
     }, exported.toString("base64"));
     assert.deepEqual(poses, { count: 30, end: 2500000 });
+    // Verify the saved project is portable across scene changes without
+    // referring back to either of the original files.
+    await page.selectOption("#clip", "0");
+    await page.click("#quickKey");
+    await page.selectOption("#clip", "1");
+    await page.click("#quickKey");
+    await page.locator("#seek").fill("48");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "048");
+    await page.click("#in");
+    await page.click("#quickKey");
+    await page.locator("#seek").fill("30");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "030");
+    await page.selectOption("#speed", ".5");
+    await page.click("#studio summary");
+    await page.selectOption("#finish", "steel");
+    if (mode === "cpu") {
+      await page.click("#pickPart");
+      const position = await page.evaluate(() => {
+        const c = document.getElementById("cpu");
+        const data = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+        let sumX = 0,
+          sumY = 0,
+          n = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i] < 75) continue;
+          sumX += (i / 4) % c.width;
+          sumY += Math.floor(i / 4 / c.width);
+          n++;
+        }
+        return {
+          x: ((sumX / n) * c.clientWidth) / c.width,
+          y: ((sumY / n) * c.clientHeight) / c.height,
+        };
+      });
+      await page.locator("#viewport").click({ position });
+      await page.selectOption("#finish", "copper");
+    }
+    const panorama = Buffer.from(
+      "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x40\x20\x81",
+      "latin1",
+    );
+    await page.setInputFiles("#hdrFile", {
+      name: "project.hdr",
+      mimeType: "image/vnd.radiance",
+      buffer: panorama,
+    });
+    await page.waitForFunction(() => document.querySelector("#light").value === "hdri");
+    await page.locator("#angle").fill("45");
+    await page.locator("#strength").fill("1.25");
+    await page.locator("#ev").fill("0.6");
+    await page.check("#floor");
+    const rasterSnapshot = () =>
+      page.evaluate(async () => {
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+        return document.getElementById("cpu").toDataURL();
+      });
+    const before = mode === "cpu" ? await rasterSnapshot() : null;
+    const projectDownload = page.waitForEvent("download");
+    await page.click("#saveProject");
+    const projectFile = await projectDownload;
+    assert.equal(projectFile.suggestedFilename(), "clips.ironshot");
+    const projectBytes = await readFile(await projectFile.path());
+    assert.equal(projectBytes.toString("ascii", 0, 8), "IRONSHOT");
+    assert.ok(projectBytes.includes(animationFixture(true)) && projectBytes.includes(panorama));
+    await page.selectOption("#scene", "planetary");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "000");
+    await page.setInputFiles("#projectFile", {
+      name: "clips.ironshot",
+      mimeType: "application/octet-stream",
+      buffer: projectBytes,
+    });
+    await page.waitForFunction(() => document.querySelector("#frame").value === "030");
+    assert.equal(await page.inputValue("#scene"), "local");
+    assert.equal(await page.inputValue("#clip"), "1");
+    assert.equal(await page.inputValue("#speed"), ".5");
+    assert.equal(await page.textContent("#environment"), "project.hdr");
+    assert.equal(await page.inputValue("#light"), "hdri");
+    assert.equal(await page.inputValue("#angle"), "45");
+    assert.equal(await page.inputValue("#strength"), "1.25");
+    assert.equal(await page.inputValue("#ev"), "0.6");
+    assert.ok(await page.isChecked("#floor"));
+    assert.equal(await page.locator("#keyMarkers button").count(), 2);
+    if (mode === "cpu") {
+      assert.equal(await page.inputValue("#finish"), "copper");
+      assert.ok(
+        before === (await rasterSnapshot()),
+        "Restored project must reproduce all CPU pixels",
+      );
+    }
+    await model("cut.ironshot", projectBytes.subarray(0, -1));
+    await page.waitForFunction(() =>
+      document.querySelector("#notice").textContent.includes("truncated"),
+    );
+    assert.equal(await page.inputValue("#clip"), "1");
+    if (mode === "cpu")
+      assert.ok(
+        before === (await rasterSnapshot()),
+        "Opening a corrupt project must preserve the view",
+      );
+    await page.selectOption("#clip", "0");
+    assert.equal(await page.locator("#keyMarkers button").count(), 1);
+    console.log("Viewer project", mode, projectBytes.length, "bytes");
     await page.setViewportSize({ width: 390, height: 844 });
     const controls = await page.locator("#clipControls").boundingBox();
     assert.ok(controls.x >= 0 && controls.x + controls.width <= 390);
     await page.selectOption("#scene", "bearing");
     assert.ok(await page.isHidden("#clipControls"));
+    await page.click("#studio summary");
+    const builtInDownload = page.waitForEvent("download");
+    await page.click("#saveProject");
+    const builtIn = await readFile(await (await builtInDownload).path());
+    assert.equal(builtIn.readUInt32LE(16), 0, "Unrelated local models stay out of the project");
+    assert.equal(builtIn.readUInt32LE(20), 0, "A prior scene's HDR stays out of the project");
+    await page.selectOption("#scene", "planetary");
+    await model("bearing.ironshot", builtIn);
+    await page.waitForFunction(() => document.querySelector("#scene").value === "bearing");
+    assert.equal(await page.textContent("#parts"), "56 parts");
     await page.waitForTimeout(200);
     assert.equal(await active(), mode);
     if (mode === "gpu") {

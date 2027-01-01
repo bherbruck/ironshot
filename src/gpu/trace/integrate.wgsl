@@ -1,12 +1,28 @@
-fn path(start: Ray) -> vec3f {
+fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
     var ray = start;
-    var hit = primary_hit(ray);
+    var hit = first;
     var result = vec3f(0.);
     var weight = vec3f(1.);
     // At most one entry per bounce. The host enforces a 32-bounce limit.
     var media: array<u32,32>;
     var count = 0u;
+    var dispersed=false;
+    var delta=0.;
+    if DISPERSION && first.index!=MISS {
+        // A back face on a fully transmitting first hit means the camera
+        // starts inside this shell. Reflections must stay in that medium.
+        let tri=triangles[first.index];
+        let obj=objects[tri.object];
+        if obj.material.medium.w>0. && obj.glass.w==1. && obj.material.albedo.w==0. &&
+           dot(cross(tri.e,tri.f),ray.d)>0. {
+            media[0]=tri.object;
+            count=1u;
+            delta=sensor_delta(band);
+            dispersed=true;
+        }
+    }
     var pdf = 0.;
+    var phase_pdf=0.;
     // The filter threshold is the largest density that can trigger blur.
     // Start there so primary hits and chains of ideal interfaces stay sharp.
     var min_pdf = globals.studio.w;
@@ -21,7 +37,7 @@ fn path(start: Ray) -> vec3f {
         if count>0u {
             let medium = objects[media[count-1u]];
             absorption = medium.glass.rgb;
-            incident_ior = medium.material.surface.x;
+            incident_ior = index_at(medium.material,delta);
             let sigma = medium.material.medium.y;
             extinction=absorption+sigma;
             if sigma>0. {
@@ -36,18 +52,28 @@ fn path(start: Ray) -> vec3f {
             if depth==globals.counts.z {break;}
             pdf=0.;
             weight *= exp(-absorption*flight);
-            ray = Ray(ray.o+flight*ray.d,phase(ray.d,g));
+            let point=ray.o+flight*ray.d;
+            let outgoing=phase(ray.d,g);
+            if mesh_cells()>0u {
+                result+=weight*mesh_in_scatter(point,ray.d,g,extinction);
+                phase_pdf=phase_density(ray.d,outgoing,g);
+            }
+            ray = Ray(point,outgoing);
             hit = intersect(ray,0.,FAR,false);
             continue;
         }
         if hit.index == MISS {
-            if depth == 0u { return globals.background.rgb; }
-            return result + weight * (environment(ray.d)+dome_escape(ray.d,pdf));
+            if depth == 0u { return BandResult(globals.background.rgb,false); }
+            result+=weight*(environment(ray.d)+dome_escape(ray.d,pdf));
+            break;
         }
         weight *= exp(-absorption*hit.t);
         let tri = triangles[hit.index];
         let obj = objects[tri.object];
         var m = obj.material;
+        // The local BSDF reuses this lane for a relative index, set only
+        // on a rough dielectric event. The stored medium stays immutable.
+        m.medium.w=0.;
         var transmission = obj.glass.w;
         let v = -ray.d;
         let outside = normalize(cross(tri.e,tri.f));
@@ -77,14 +103,24 @@ fn path(start: Ray) -> vec3f {
         let bias = max(peak(abs(p))+hit.t,0.001)*0.000001;
         let origin = p + geo * bias;
         if peak(m.emission.rgb)>0. {
-            result += weight * mesh_hit(tri,hit,ray.d,pdf);
+            // A phase sample competes only with the mesh proposal. For a
+            // surface continuation the corresponding density is the BSDF PDF.
+            result += weight * mesh_hit(tri,hit,ray.d,max(pdf,phase_pdf));
         }
+        phase_pdf=0.;
         let min_slope=filter_slope(min_pdf);
         if transmission > 0. && random() < transmission {
+            if DISPERSION && obj.material.medium.w>0. {
+                if !dispersed {
+                    delta=sensor_delta(band);
+                    dispersed=true;
+                }
+                m.surface.x=index_at(obj.material,delta);
+            }
             var eta = incident_ior/m.surface.x;
             if !entering {
                 eta = incident_ior;
-                if count>1u {eta /= objects[media[count-2u]].material.surface.x;}
+                if count>1u {eta /= index_at(objects[media[count-2u]].material,delta);}
                 if count==0u {
                     eta = m.surface.x;
                     weight *= exp(-obj.glass.rgb*hit.t);
@@ -160,7 +196,7 @@ fn path(start: Ray) -> vec3f {
         }
         hit = intersect(ray,0.,FAR,false);
     }
-    return result;
+    return BandResult(result,dispersed);
 }
 
 fn film(pixel: vec2u) -> vec2f {

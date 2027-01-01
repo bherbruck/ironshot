@@ -30,7 +30,7 @@ fn mesh_emission(tri:Triangle,w:vec2f)->vec3f {
 }
 
 // Only the emitted term competes with mesh next-event estimation. Direct
-// camera hits, ideal specular bounces and volume events keep full weight.
+// camera hits and ideal specular bounces keep full weight.
 fn mesh_hit(tri:Triangle,hit:Hit,d:vec3f,pdf:f32)->vec3f {
     let rgb=mesh_emission(tri,hit.uv);
     if pdf<=0. || tri.nb.w==0. || mesh_cells()==0u {return rgb;}
@@ -42,7 +42,9 @@ fn mesh_hit(tri:Triangle,hit:Hit,d:vec3f,pdf:f32)->vec3f {
     return rgb*mis(pdf,mesh_pdf(tri,cell,d,hit.t*hit.t));
 }
 
-fn mesh_direct(s:Surface,m:Material,b:Lobe)->vec3f {
+struct MeshPoint { position:vec3f, emission:vec3f, index:u32, cell:u32 }
+
+fn sample_mesh(skip:u32)->MeshPoint {
     let ticket=u32(random()*TICKETS);
     var lo=0u;
     var hi=mesh_cells();
@@ -52,7 +54,7 @@ fn mesh_direct(s:Surface,m:Material,b:Lobe)->vec3f {
         else {hi=mid;}
     }
     let index=mesh_entry(lo).y;
-    if index==s.triangle {return vec3f(0.);}
+    if index==skip {return MeshPoint();}
     let tri=triangles[index];
     let side=u32(tri.nb.w);
     let local=lo-u32(tri.na.w);
@@ -60,15 +62,38 @@ fn mesh_direct(s:Surface,m:Material,b:Lobe)->vec3f {
     let square=(vec2f(ij)+vec2f(random(),random()))/tri.nb.w;
     let w=square-0.5*min(square.x,square.y);
     let rgb=mesh_emission(tri,w);
-    if peak(rgb)<=0. {return vec3f(0.);}
     let point=tri.p+tri.e*w.x+tri.f*w.y;
-    let opposite=s.through && dot(s.geo,point-s.origin)<0.;
-    let delta=point-select(s.origin,s.other,opposite);
+    return MeshPoint(point,rgb,index,lo);
+}
+
+fn mesh_direct(s:Surface,m:Material,b:Lobe)->vec3f {
+    let lamp=sample_mesh(s.triangle);
+    if peak(lamp.emission)<=0. {return vec3f(0.);}
+    let opposite=s.through && dot(s.geo,lamp.position-s.origin)<0.;
+    let delta=lamp.position-select(s.origin,s.other,opposite);
     let r2=dot(delta,delta);
     if r2<=1e-20 {return vec3f(0.);}
     let t=sqrt(r2);
     let dir=delta/t;
-    let pdf=mesh_pdf(tri,lo,dir,r2);
+    let pdf=mesh_pdf(triangles[lamp.index],lamp.cell,dir,r2);
     if pdf<=0. {return vec3f(0.);}
-    return rgb*light_transfer(s,m,b,dir,t,pdf,index);
+    return lamp.emission*light_transfer(s,m,b,dir,t,pdf,lamp.index);
+}
+
+// A volume vertex has no surface cosine. The phase density is both its
+// angular response and the competing proposal for a path that hits a lamp.
+fn mesh_in_scatter(origin:vec3f,forward:vec3f,g:f32,extinction:vec3f)->vec3f {
+    let lamp=sample_mesh(MISS);
+    if peak(lamp.emission)<=0. {return vec3f(0.);}
+    let delta=lamp.position-origin;
+    let r2=dot(delta,delta);
+    if r2<=1e-20 {return vec3f(0.);}
+    let t=sqrt(r2);
+    let dir=delta/t;
+    let pdf=mesh_pdf(triangles[lamp.index],lamp.cell,dir,r2);
+    if pdf<=0. || trace_except(Ray(origin,dir),0.,t,true,lamp.index).index!=MISS {
+        return vec3f(0.);
+    }
+    let p=phase_density(forward,dir,g);
+    return lamp.emission*exp(-extinction*t)*(p*mis(pdf,p)/pdf);
 }

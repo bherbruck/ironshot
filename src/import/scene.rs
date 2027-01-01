@@ -4,7 +4,7 @@ use super::{
     budget::Budget,
     buffers,
     deform::Deformation,
-    materials,
+    materials, uv,
 };
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use gltf::{
@@ -62,6 +62,7 @@ pub(super) fn assemble(
     let mut deformers = Vec::new();
     let mut out = Scene::default();
     let mut meshes = HashMap::new();
+    let mut mixed = HashMap::new();
     while let Some((node, parent, parent_id)) = queue.pop_front() {
         if worlds[node.index()] != Mat4::ZERO {
             return Err(Invalid("repeated glTF node or cycle"));
@@ -123,11 +124,17 @@ pub(super) fn assemble(
             let vertices = positions.count();
             let indices = primitive.indices().map_or(vertices, |a| a.count());
             budget.instance(vertices, indices)?;
+            let mat = primitive.material();
+            let surface = mat.index().map(|i| surfaces[i]).unwrap_or_default();
+            let source = maps.get(&mat, surface.normal)?;
+            let primary = source.channels.primary();
             // Blender can emit separate meshes that differ only by material.
             let key = (
                 positions.index(),
                 normals.as_ref().map(Accessor::index),
-                primitive.get(&Semantic::TexCoords(0)).map(|a| a.index()),
+                primitive
+                    .get(&Semantic::TexCoords(primary))
+                    .map(|a| a.index()),
                 primitive.get(&Semantic::Tangents).map(|a| a.index()),
                 primitive.indices().map(|a| a.index()),
             );
@@ -136,26 +143,49 @@ pub(super) fn assemble(
                 Entry::Vacant(slot) => {
                     budget.bytes(vertices, 48)?;
                     budget.bytes(indices, 4)?;
-                    Arc::clone(
-                        slot.insert(Arc::new(decode(&primitive, positions, normals, buffers)?)),
-                    )
+                    Arc::clone(slot.insert(Arc::new(decode(
+                        &primitive, positions, normals, buffers, primary,
+                    )?)))
                 }
             };
-            let mat = primitive.material();
-            let surface = mat.index().map(|i| surfaces[i]).unwrap_or_default();
-            let mut instance = Instance::new(geometry, surface.material).with_transform(world);
-            instance.textures = maps.get(&mat, surface.normal)?;
-            if instance.textures.is_some() && instance.mesh.uvs().is_none() {
-                return Err(Invalid("glTF texture needs TEXCOORD_0"));
+            let mut instance =
+                Instance::new(geometry.clone(), surface.material).with_transform(world);
+            let mut layout = None;
+            if let Some(textures) = source.maps {
+                if geometry.uvs().is_none() {
+                    return Err(ImportError::MissingUv(primary));
+                }
+                if source.channels.mixed() {
+                    // Bindings depend on the primitive's attributes, not just its
+                    // material. Repeated instances can share the entire bake.
+                    let binding = match mixed.entry((mesh.index(), primitive.index())) {
+                        Entry::Occupied(slot) => slot.into_mut(),
+                        Entry::Vacant(slot) => slot.insert(uv::resolve(
+                            &primitive,
+                            &geometry,
+                            source.channels,
+                            &textures,
+                            buffers,
+                            &mut maps,
+                            budget,
+                        )?),
+                    };
+                    instance.mesh = binding.mesh.clone();
+                    instance.textures = Some(binding.maps.clone());
+                    layout = binding.layout;
+                } else {
+                    instance.textures = Some(textures);
+                }
             }
             if target_count > 0 || node.skin().is_some() {
                 let deformation = Deformation::read(
                     &primitive,
                     node.skin(),
                     rest,
-                    &instance.mesh,
+                    &geometry,
                     buffers,
                     budget,
+                    layout,
                 )?;
                 deformers.push((out.instances.len(), deformation, surface.rotation));
             } else if let Some(rotation) = surface.rotation {
@@ -240,9 +270,10 @@ fn decode(
     positions: Accessor<'_>,
     normals: Option<Accessor<'_>>,
     buffers: &[Vec<u8>],
+    primary: u32,
 ) -> Result<Mesh, ImportError> {
     stream(&positions, Dimensions::Vec3)?;
-    let uv = primitive.get(&Semantic::TexCoords(0));
+    let uv = primitive.get(&Semantic::TexCoords(primary));
     let tangent = primitive.get(&Semantic::Tangents);
     for (attribute, dimensions) in [
         (&normals, Dimensions::Vec3),
@@ -284,7 +315,7 @@ fn decode(
     }
     if uv.is_some() {
         let coordinates = reader
-            .read_tex_coords(0)
+            .read_tex_coords(primary)
             .ok_or(Invalid("missing glTF UVs"))?
             .into_f32()
             .map(Vec2::from_array)

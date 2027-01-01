@@ -22,6 +22,8 @@
 //! A positive [Material::abbe](crate::Material::abbe) enables Cauchy
 //! dispersion in both camera and photon paths. Each affected camera path
 //! samples one wavelength per RGB band, reusing its lens and BSDF draws.
+//! For scenes dominated by indirect light, [PreparedScene::with_guiding]
+//! learns per-cell directional distributions in a separate training pass.
 //!
 //! For opaque wax or resin set [Material::subsurface](crate::Material::subsurface)
 //! and [Material::scattering](crate::Material::scattering) above zero on a
@@ -34,6 +36,8 @@ mod caustics;
 mod dielectric;
 mod dispersion;
 mod emitters;
+mod guiding;
+pub mod passes;
 mod sampling;
 mod subsurface;
 mod transport;
@@ -44,6 +48,7 @@ pub use bvh::{Bvh, BvhStats};
 pub use caustics::Caustics;
 use emitters::Emitters;
 use glam::{Vec2, Vec3};
+pub use guiding::Guiding;
 use rayon::{iter::Either, prelude::*};
 #[cfg(feature = "gpu")]
 pub(crate) use sampling::NET;
@@ -124,6 +129,7 @@ impl PathTracer {
             bvh: Cow::Owned(Bvh::new(scene)),
             emitters: Emitters::new(scene),
             caustics: None,
+            guide: None,
             settings: *self,
         }
     }
@@ -136,6 +142,7 @@ impl PathTracer {
             bvh: Cow::Borrowed(bvh),
             emitters: Emitters::new(scene),
             caustics: None,
+            guide: None,
             settings: *self,
         }
     }
@@ -163,6 +170,7 @@ pub struct PreparedScene<'s> {
     bvh: Cow<'s, Bvh>,
     emitters: Emitters,
     caustics: Option<Box<caustics::PhotonMap>>,
+    guide: Option<Box<guiding::Guide>>,
     settings: PathTracer,
 }
 

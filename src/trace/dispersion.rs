@@ -31,7 +31,7 @@ pub(super) struct Band {
 }
 
 impl Band {
-    fn new(channel: usize) -> Self {
+    pub(super) fn new(channel: usize) -> Self {
         Self {
             channel,
             wavelength: None,
@@ -55,12 +55,12 @@ impl PreparedScene<'_> {
         // glass. Replay only affected paths, keeping random choices common
         // across channels so noise does not create artificial color fringes.
         let mut red = Band::new(0);
-        let rgb = self.trace_band(ray, next, sample, &mut red);
+        let rgb = self.trace_band(ray, next, sample, &mut red, None);
         if red.wavelength.is_none() {
             return rgb;
         }
-        let green = self.trace_band(ray, next, sample, &mut Band::new(1));
-        let blue = self.trace_band(ray, next, sample, &mut Band::new(2));
+        let green = self.trace_band(ray, next, sample, &mut Band::new(1), None);
+        let blue = self.trace_band(ray, next, sample, &mut Band::new(2), None);
         Vec3::new(rgb.x, green.y, blue.z)
     }
 }

@@ -58,7 +58,11 @@ ironshot --project edit.json --fps 24 --width 1280 --height 720 -o frames
 ## Media and color
 
 PNG and JPEG decode as sRGB. Radiance HDR and OpenEXR are scene-linear.
-EXR uses the first readable flat RGB layer and expects premultiplied color
+EXR reads bare RGB or the first named Combined pass by default. Select an
+RGB or XYZ group with `"exr_pass": "ViewLayer.DiffCol"`, or repeat a single
+channel across RGB with `"exr_pass": "ViewLayer.Roughness.X"`. These fields
+belong on the clip alongside `plate`. See [native passes](passes.md).
+EXR expects premultiplied color
 when alpha is present. PNG uses straight alpha. Filters and dissolves work
 in premultiplied linear light to avoid colored fringes. The frame stores
 8-bit alpha and floating-point RGB. EXR output retains HDR values.
@@ -67,12 +71,60 @@ Projects with plates default to `"tone_map": "clip"` for sRGB round trips.
 Set `"tone_map": "agx"` for highlight compression on display outputs.
 The selected grade applies to the entire edit.
 
-MP4, MOV, M4V, MKV, WebM, AVI and GIF decoding requires FFmpeg on PATH.
-The first video stream is sampled as SDR RGBA8. Use linear EXR sequences
-for HDR. Plate audio is excluded. Add sound with [timed sound tracks](film.md#place-audio-on-the-timeline) or `--audio`.
+MP4, MOV, M4V, MKV, WebM, AVI and GIF decoding requires `ffmpeg` and
+`ffprobe` on PATH. Ironshot probes the first video stream when the clip
+first becomes visible. Ordinary SDR footage follows the RGBA8/sRGB path.
+Plate audio is excluded. Add sound with [timed sound tracks](film.md#place-audio-on-the-timeline) or `--audio`.
 Sequential playback keeps a decoder open and repeated samples reuse the
 last frame. Seeking or reversing can restart decoding. A missing image or
 a requested sample past the movie ends the render with an error.
 
 Decoded frames are limited to 8192 pixels per side and 33,554,432 pixels
 total. Use local regular files. URLs and playlists are unsupported.
+
+## Composite HDR footage
+
+Use the same `plate` field for a tagged PQ or HLG movie. To check highlights,
+render an EXR. For an SDR preview set the project's `tone_map` to `"agx"`.
+
+```json
+{
+  "tone_map": "agx",
+  "tracks": [[{"plate": "camera.mov", "start": 0, "end": 96}]]
+}
+```
+
+```sh
+ironshot --project hdr.json --fps 24 --at 36 -o linear.exr
+ironshot --project hdr.json --fps 24 --at 36 -o preview.png
+```
+
+Tagged video uses these stream fields from `ffprobe`.
+
+| Field | Accepted HDR values |
+| --- | --- |
+| `color_transfer` | `smpte2084` (PQ) or `arib-std-b67` (HLG) |
+| `color_primaries` | `bt2020`, `smpte432` (Display P3) or `bt709` |
+| `color_space` | `bt2020nc` or `bt709` for YUV, RGB identity for RGB formats |
+| `color_range` | `tv` (limited) or `pc` (full) for YUV, full for RGB |
+
+HDR YUV requires an FFmpeg build with `zscale`. It expands the specified
+range and converts the source matrix to RGB. The decoder transports encoded
+RGBA at 16 bits per channel. Rust applies the
+[BT.2100 transfer functions](https://www.itu.int/rec/R-REC-BT.2100-3-202502-I/en)
+and converts the linear source primaries to the renderer's linear BT.709
+working space. Straight alpha from the decoder bypasses the transfer
+function and is premultiplied before interpolation.
+
+One linear working unit represents 100 cd/m² of reference display light.
+PQ reaches 100 units. HLG uses a 1000 cd/m² reference display with system
+gamma 1.2, giving 10 units at peak and about 2.03 at 75% signal. This
+matches the [ITU HDR reference white guidance](https://www.itu.int/dms_pub/itu-r/opb/rep/R-REP-BT.2408-3-2019-PDF-E.pdf#page=7).
+Values above one and negative out-of-gamut components survive compositing
+and linear EXR export. Display outputs apply the project grade.
+
+Keep color tags constant for each clip. Dolby Vision, unsupported HDR
+matrices and incomplete HDR color tags are rejected. Dynamic metadata is
+not applied. Untagged video is treated as SDR unless BT.2020 metadata
+indicates an ambiguous transfer. For untagged HDR footage or a decoder
+that cannot expose the source alpha, supply linear EXR frames.

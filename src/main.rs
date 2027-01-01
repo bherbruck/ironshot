@@ -84,9 +84,12 @@ struct Args {
     /// Write linear EXR frames instead of PNGs to an output directory.
     #[arg(long, conflicts_with_all=["outline","bench"])]
     exr_sequence: bool,
-    /// Write the enabled Blender view-layer passes in a multilayer EXR.
-    #[arg(long, requires = "input")]
+    /// Write native surface, motion and Cryptomatte passes or authored .blend passes.
+    #[arg(long)]
     multilayer: bool,
+    /// Camera samples per shutter tap for native object mattes (default 8).
+    #[arg(long, requires="multilayer",value_parser=clap::value_parser!(u32).range(1..=64))]
+    matte_samples: Option<u32>,
     /// A GLB, glTF, OBJ, STL or BLEND file. Omit for the bearing.
     input: Option<PathBuf>,
     /// Render an edit with layered shots and frame-accurate transitions from JSON.
@@ -163,6 +166,9 @@ struct Args {
     /// Broaden glossy paths after diffuse scattering (GPU tracer, 0 disables).
     #[arg(long, requires = "gpu", conflicts_with = "cycles")]
     glossy_filter: Option<f32>,
+    /// Train a diffuse path guide with this many extra CPU paths per shot.
+    #[arg(long,conflicts_with_all=["gpu","cycles"],value_parser=clap::value_parser!(u32).range(1..=10_000_000))]
+    guide: Option<u32>,
     /// Launch this many photons for CPU refractive caustics.
     #[arg(long, conflicts_with_all=["gpu","cycles"],value_parser=clap::value_parser!(u32).range(1..=10_000_000))]
     caustics: Option<u32>,
@@ -178,6 +184,9 @@ struct Args {
     /// Override all model materials.
     #[arg(long, value_enum)]
     material: Option<Finish>,
+    /// Set the Abbe number on transmissive materials. Zero disables dispersion.
+    #[arg(long, conflicts_with = "cycles")]
+    abbe: Option<f32>,
     /// Place a three-panel studio around the model.
     #[arg(long, value_enum)]
     studio: Option<Set>,
@@ -258,6 +267,7 @@ enum Backend {
     Cpu {
         bvh: Box<Bvh>,
         adaptive: bool,
+        guide: Option<u32>,
         caustics: Option<ironshot::trace::Caustics>,
         tracer: PathTracer,
     },
@@ -309,6 +319,7 @@ impl Backend {
             return Ok(Self::Cpu {
                 bvh,
                 adaptive: args.adaptive,
+                guide: args.guide,
                 caustics: args.caustics.map(|photons| ironshot::trace::Caustics {
                     photons,
                     radius: args.caustic_radius.unwrap_or(0.),
@@ -348,12 +359,23 @@ impl Backend {
                 tracer,
                 bvh,
                 adaptive,
+                guide,
                 caustics,
             } => {
                 tracer.seed = seed;
                 let mut prepared = tracer.prepare_cached(scene, bvh);
                 if let Some(options) = *caustics {
                     prepared = prepared.with_caustics(options);
+                }
+                if let Some(paths) = *guide {
+                    prepared = prepared.with_guiding(
+                        cam,
+                        target.aspect(),
+                        ironshot::trace::Guiding {
+                            paths,
+                            ..Default::default()
+                        },
+                    );
                 }
                 if *adaptive {
                     prepared.render_adaptive(cam, target, AdaptiveSampling::default());
@@ -412,6 +434,11 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
         if let Some(finish) = args.material {
             part.material = finish.material();
             part.textures = None;
+        }
+        if let Some(abbe) = args.abbe
+            && part.material.transmission > 0.
+        {
+            part.material.abbe = abbe;
         }
     }
     if args.gpu
@@ -516,7 +543,10 @@ fn main() -> Result<()> {
     {
         return blend::run(&args, &matches);
     }
-    ensure!(!args.multilayer, "--multilayer requires .blend input");
+    ensure!(
+        args.guide.is_none() || (args.trace > 0 && args.bounces != Some(0)),
+        "--guide needs positive CPU samples and bounces"
+    );
     let ext = args
         .output
         .extension()
@@ -526,6 +556,30 @@ fn main() -> Result<()> {
         !args.exr_sequence || args.output.extension().is_none(),
         "--exr-sequence requires a directory without an extension"
     );
+    if let Some(value) = args.abbe {
+        ensure!(
+            value.is_finite() && value >= 0. && (args.trace > 0 || ext.eq_ignore_ascii_case("glb")),
+            "--abbe requires a finite nonnegative value and native tracing or GLB output"
+        );
+    }
+    if args.multilayer {
+        ensure!(
+            ext.eq_ignore_ascii_case("exr") || args.exr_sequence,
+            "--multilayer requires .exr or --exr-sequence"
+        );
+        ensure!(
+            !args.cycles
+                && args.project.is_none()
+                && !args.bench
+                && !args.shadow_catcher
+                && args.title.is_none(),
+            "native passes need one 3D shot without a title or shadow catcher. For authored Cycles passes supply a .blend file"
+        );
+        ensure!(
+            args.width.saturating_mul(args.height) <= 16_777_216,
+            "native passes support up to 16 megapixels"
+        );
+    }
     let checkpointed = args.resume || args.shard.is_some();
     ensure!(
         !checkpointed || args.output.extension().is_none(),
@@ -833,7 +887,39 @@ fn main() -> Result<()> {
         if let Some(qa) = &mut report {
             qa.push(&frame, index)?;
         }
-        out.write(&frame, index, args.fps)?;
+        if args.multilayer {
+            use ironshot::trace::passes::{Passes, View};
+            let mut at = |time| -> Result<_> {
+                let camera = pose(&mut scene, time)?;
+                Ok((scene.clone(), camera))
+            };
+            // The loop supplies both neighbors without reading earlier frames.
+            let prev = index.checked_sub(1).unwrap_or(u64::from(args.frames - 1));
+            let before = at(rate.time(prev))?;
+            let after = at(rate.time(index + 1))?;
+            let center = at(rate.time(index))?;
+            let mut taps = Vec::new();
+            if args.shutter > 1 {
+                for (time, weight) in shutter.samples(rate, index) {
+                    taps.push((at(time)?, weight));
+                }
+            }
+            let views = taps
+                .iter()
+                .map(|((scene, camera), weight)| (View::new(scene, camera), *weight))
+                .collect::<Vec<_>>();
+            let passes = Passes::render(
+                [frame.width(), frame.height()],
+                View::new(&center.0, &center.1),
+                Some(View::new(&before.0, &before.1)),
+                Some(View::new(&after.0, &after.1)),
+                &views,
+                args.matte_samples.unwrap_or(8),
+            )?;
+            out.layers(&frame, index, &passes)?;
+        } else {
+            out.write(&frame, index, args.fps)?;
+        }
         if let Some(job) = &batch {
             job.record(index)?;
         }

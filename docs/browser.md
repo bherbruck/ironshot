@@ -23,6 +23,8 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Camera keyframes | Edit transitions, framing and key timing, or save and reopen a camera track |
 | Backend | Switch between available renderers |
 | Studio | Change materials, lighting, environment strength, rotation, ground plane and exposure |
+| Save project | Download the current scene and its assets as a single `.ironshot` file |
+| Open project, Open file or drop | Restore a viewer project or open a local model |
 | Pick part | Select one visible instance to edit its finish |
 | HDR | Load a local Radiance panorama, up to 16 MiB and 4,194,304 pixels |
 | Quality | Choose 32, 128 or 512 paths per pixel, or turn refinement off |
@@ -36,6 +38,22 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 The WebGPU path submits the same Rust preview pipeline and WGSL shaders as the desktop renderer. A fullscreen triangle transfers the color attachment to the browser surface. A separate Canvas2D surface uses the Rust CPU rasterizer compiled to Wasm when WebGPU is unavailable, initialization times out, or the device is lost. CPU playback uses a smaller image budget to keep interaction responsive. Browser playback samples absolute time and can skip frames on slower devices.
 
 On a supported WebGPU device the image starts refining after 280 ms of stillness. Moving the view or playing the animation returns to rasterization. GPU preview samples material maps. Refraction, area-light shadows and indirect reflections resolve during path tracing. CPU fallback uses rasterization only.
+
+## Save and reopen a project
+
+Choose **Studio → Save project** to pause at the displayed frame and download a self-contained `.ironshot` file. To continue on another machine, open the viewer and drag the file onto the viewport. You can also use **Open file** or **Studio → Open project**. The viewer checks the file and prepares its scene before replacing your work. Save your current project first if you want to return to it later.
+
+**A project includes the original local model and any loaded HDR panorama.** This includes embedded textures and all clips in a GLB or glTF. The viewer keeps the loaded panorama available even when a different lighting preset is selected. Check the asset reminder in Studio before sharing a file. Saving a built-in scene excludes a local model left in the scene menu.
+
+The project restores the active scene and animation clip, frame or exact clip time, loop and speed, camera and lens, camera keys for all edited clips of that model, pending camera adjustments, lighting, floor, assembly and part finishes, and render and export settings. Playback resumes paused. The viewer fits the view to the current window and restarts path tracing. For matching framing use the same viewport proportions. A device without WebGPU falls back to CPU preview. If the browser cannot encode WebM, it selects GIF.
+
+The file stores one viewer scene. Other scenes in the menu, edit history and rendered frames are excluded. The [native film CLI](film.md) uses a separate JSON project format for multi-shot edits. For a camera-only exchange use **Camera keyframes → Save JSON**.
+
+### Viewer file format
+
+Version 1 uses an eight-byte ASCII `IRONSHOT` signature followed by five little-endian unsigned 32-bit integers. The fields are version, UTF-8 JSON settings length, model length, HDR length and CRC-32 over the concatenated payload. The three sections follow in that order, uncompressed. A missing asset has zero length. The checksum detects accidental damage. It does not authenticate a file.
+
+The reader checks all section lengths before allocating their contents. Limits are 2 MiB of settings, 32 MiB of model data and 16 MiB of HDR data. Normal mesh, image, animation and camera-key limits still apply. Only the selected animation is decoded on load. Other camera tracks are checked against their clip lengths on first use.
 
 ## Part finishes
 
@@ -155,4 +173,4 @@ node web/tests/browser.mjs dist/ironshot.html
 
 To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run or `CPU_ONLY=1` to disable GPU acceleration and skip that run.
 
-The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, GLB and glTF clip selection, exact seeking, failure recovery, camera editing and JSON round trips, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page. The CPU run also compares a decoded GIF frame to the keyed preview. Tests ran on Chromium under Windows, including a simulated portrait viewport.
+The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, GLB and glTF clip selection, exact seeking, failure recovery, camera editing, project and JSON round trips, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page. The CPU run also checks pixel equality after reopening an animated project with a local HDR panorama and compares a decoded GIF frame to the keyed preview. Tests ran on Chromium under Windows, including a simulated portrait viewport.

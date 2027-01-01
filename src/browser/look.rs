@@ -30,6 +30,30 @@ fn preset(finish: &str) -> Result<Option<Material>, String> {
 }
 
 impl Shot {
+    /// Restore all picked instances in one pass. A malformed project cannot
+    /// leave a partially applied finish list on the active scene.
+    pub(super) fn part_finishes(&mut self, json: &str) -> Result<(), String> {
+        use std::collections::{HashMap, HashSet};
+        if json.len() > 512 * 1024 {
+            return Err("Part finish list exceeds 512 KiB.".into());
+        }
+        let entries: Vec<(u32, String)> =
+            serde_json::from_str(json).map_err(|_| "Invalid part finish list.")?;
+        let mut available: HashSet<_> = self.original.instances.iter().map(|p| p.id).collect();
+        let mut parts = HashMap::new();
+        for (id, finish) in entries {
+            if !available.remove(&id) {
+                return Err(format!("Part {id} is missing or repeated."));
+            }
+            if finish != "inherit" {
+                parts.insert(id, preset(&finish)?);
+            }
+        }
+        self.materials.parts = parts;
+        self.apply_materials();
+        Ok(())
+    }
+
     pub(super) fn part_finish(&mut self, id: u32, finish: &str) -> Result<(), String> {
         if !self.original.instances.iter().any(|part| part.id == id) {
             return Err("Part is not in this model".into());
@@ -301,6 +325,29 @@ mod tests {
         );
         assert!(!shot.scene.instances[1].visible);
         shot.scene.validate().unwrap();
+    }
+
+    #[test]
+    fn project_restore_validates_all_part_ids_before_replacing_finishes() {
+        let mut shot = Shot::example("bearing").unwrap();
+        shot.look("steel", "warm", 0., 0., false, 1.).unwrap();
+        shot.part_finishes(r#"[[1,"copper"],[2,"inherit"],[3,"original"]]"#)
+            .unwrap();
+        assert_eq!(shot.scene.instances[0].material, Material::copper());
+        assert_eq!(shot.scene.instances[1].material, Material::steel());
+        assert_eq!(
+            shot.scene.instances[2].material,
+            shot.original.instances[2].material
+        );
+        for invalid in [
+            r#"[[1,"glass"],[1,"steel"]]"#,
+            r#"[[0,"inherit"]]"#,
+            r#"[[1,"bad"]]"#,
+            "null",
+        ] {
+            assert!(shot.part_finishes(invalid).is_err());
+            assert_eq!(shot.scene.instances[0].material, Material::copper());
+        }
     }
 
     #[test]

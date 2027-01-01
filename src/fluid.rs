@@ -1,9 +1,10 @@
 //! Deterministic pouring and splashes for product shots.
 //!
-//! The preview solver uses equal-mass position-based particle contacts,
-//! short-range cohesion and viscous velocity exchange. It models the visible
-//! motion of a pour without a pressure grid. Units are metres and seconds.
-//! Use signed distance fields for solid objects inside the tank.
+//! [Liquid::solver] uses position-based particle contacts for a quick preview.
+//! [Liquid::flip_solver] adds a staggered velocity grid, pressure projection
+//! and optional spray. Both use equal-mass markers, cohesion and viscous
+//! velocity exchange. Units are metres and seconds. Use signed distance
+//! fields for solid objects inside the tank.
 //!
 //! ```
 //! use ironshot::{Instance, Material, Scene, fluid::{Emitter, Liquid}};
@@ -22,10 +23,12 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod flip;
 mod neighbors;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod volume;
 
 use std::time::Duration;
 
@@ -33,6 +36,7 @@ use glam::Vec3;
 use thiserror::Error;
 
 use crate::geometry::{GeometryError, sdf::Sdf};
+pub use flip::{Flip, ProjectionStats, Spray};
 use neighbors::Neighbors;
 
 #[derive(Debug, Error)]
@@ -193,8 +197,17 @@ impl Liquid {
             tick: 0,
             before: Vec::new(),
             neighbors: Neighbors::default(),
+            grid: None,
         };
         solver.reset()?;
+        Ok(solver)
+    }
+
+    /// Build a PIC/FLIP playhead. The pressure grid and static boundaries
+    /// are allocated once and reused on every tick and rewind.
+    pub fn flip_solver(&self, options: Flip) -> Result<Solver<'_>, FluidError> {
+        let mut solver = self.solver()?;
+        solver.grid = Some(flip::Grid::new(self, options)?);
         Ok(solver)
     }
 
@@ -229,6 +242,7 @@ pub struct Solver<'a> {
     tick: u64,
     before: Vec<Vec3>,
     neighbors: Neighbors,
+    grid: Option<flip::Grid>,
 }
 
 impl Solver<'_> {
@@ -236,8 +250,27 @@ impl Solver<'_> {
         &self.particles
     }
 
+    /// Last pressure substep, or None before the first projection.
+    pub fn projection(&self) -> Option<ProjectionStats> {
+        self.grid.as_ref()?.stats
+    }
+
+    /// Secondary visual tracers. These do not contribute to liquid volume.
+    pub fn spray(&self) -> &[Spray] {
+        self.grid.as_ref().map_or(&[], |grid| &grid.spray)
+    }
+
+    /// Cubic metres represented by the markers, assuming initial cubic
+    /// packing at the specified spacing. Mesh volume depends on sampling.
+    pub fn marker_volume(&self) -> f64 {
+        self.particles.len() as f64 * f64::from(self.liquid.spacing).powi(3)
+    }
+
     fn reset(&mut self) -> Result<(), FluidError> {
         self.tick = 0;
+        if let Some(grid) = &mut self.grid {
+            grid.reset();
+        }
         self.particles.clone_from(&self.liquid.particles);
         // Correct initial penetration before measuring displacements so
         // projection out of a solid does not become a spurious impulse.
@@ -310,7 +343,13 @@ impl Solver<'_> {
         for p in &mut self.particles {
             self.before.push(p.position);
             p.velocity += self.liquid.gravity * dt;
-            p.position += p.velocity * dt;
+        }
+        if let Some(grid) = &mut self.grid {
+            grid.advance(self.liquid, &mut self.particles, dt)?;
+        } else {
+            for p in &mut self.particles {
+                p.position += p.velocity * dt;
+            }
         }
         self.neighbors.build(&self.particles, spacing * 1.6)?;
         for _ in 0..self.liquid.iterations {
@@ -329,11 +368,20 @@ impl Solver<'_> {
                 }
             }
             for p in &mut self.particles {
+                let trial = p.position;
                 self.liquid.constrain(&mut p.position)?;
+                if self.grid.is_some() {
+                    // Redistributing nearby markers must not inject energy.
+                    // Remove only inward impact velocity at a solid.
+                    let normal = (p.position - trial).normalize_or_zero();
+                    p.velocity -= normal * normal.dot(p.velocity).min(0.);
+                }
             }
         }
-        for (p, &old) in self.particles.iter_mut().zip(&self.before) {
-            p.velocity = (p.position - old) / dt;
+        if self.grid.is_none() {
+            for (p, &old) in self.particles.iter_mut().zip(&self.before) {
+                p.velocity = (p.position - old) / dt;
+            }
         }
         let viscosity = 0.5 * (1.0 - (-self.liquid.viscosity * dt).exp());
         for &[i, j] in &self.neighbors.pairs {

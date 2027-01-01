@@ -20,6 +20,12 @@ render model.obj --frames 4 -o turntable.gif
 file "$tmp/turntable.gif" | grep -F 'GIF image data' | grep -F '128 x 72'
 render --trace 4 --studio strip --denoise --transparent -o plate.exr
 test -s "$tmp/plate.exr"
+render --at 19 --multilayer -o layers.exr
+printf '%s\n' '{"tracks":[[{"plate":"layers.exr","exr_pass":"ViewLayer.DiffCol","start":0,"end":1}]]}' > "$tmp/grade.json"
+render --project grade.json -o composite.png
+test -s "$tmp/composite.png"
+render --trace 4 --guide 512 -o guided.png
+test -s "$tmp/guided.png"
 render --frames 3 --exr-sequence -o passes
 test "$(find "$tmp/passes" -name '*.exr' | wc -l)" -eq 3
 render --frames 3 --qa-report frames.jsonl -o frames

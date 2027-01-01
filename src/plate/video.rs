@@ -1,19 +1,26 @@
 //! FFmpeg streams one self-describing RGBA PAM per sampled frame. A decoder
 //! stays alive while the clip plays forward and is re-created for a seek.
+mod color;
+
 use std::{
     io::{BufRead, BufReader, Read},
     path::PathBuf,
     process::{Child, ChildStdout, Command, Stdio},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
 use ironshot::shading::srgb;
 
 use super::{Pixels, check_size};
+use color::Color;
+
+const FORMATS: &str = "mov,matroska,avi,gif";
 
 pub(super) struct Decoder {
     path: PathBuf,
     fps: u32,
+    color: Option<Arc<Color>>,
     stream: Option<Stream>,
 }
 
@@ -22,6 +29,7 @@ impl Decoder {
         Self {
             path,
             fps,
+            color: None,
             stream: None,
         }
     }
@@ -44,7 +52,7 @@ impl Decoder {
         let stream = self.stream.as_mut().unwrap();
         while stream.next < index {
             let (w, h) = stream.header()?;
-            let bytes = (w * h * 4) as u64;
+            let bytes = (w * h * stream.color.bytes_per_pixel()) as u64;
             let skipped = std::io::copy(
                 &mut stream.reader.by_ref().take(bytes),
                 &mut std::io::sink(),
@@ -63,13 +71,31 @@ impl Decoder {
         Ok(pixels)
     }
 
-    fn seek(&self, index: u64) -> Result<Stream> {
+    fn seek(&mut self, index: u64) -> Result<Stream> {
+        // Delay probing until the first visible frame and reuse the same
+        // transfer, matrix and range on every subsequent seek.
+        let color = match &self.color {
+            Some(color) => Arc::clone(color),
+            None => {
+                let profile = color::probe(&self.path)
+                    .with_context(|| format!("probing video plate {}", self.path.display()))?;
+                Arc::clone(self.color.insert(Arc::new(profile)))
+            }
+        };
         // Seek to whole seconds with preroll, then trim in integer output
         // frames. Keeping timestamps avoids drifting onto a different cadence.
         let fps = self.fps;
         let start = (index / u64::from(fps)).saturating_sub(2);
         let skip = index - start * u64::from(fps);
-        let filter = format!("fps=fps={fps}:start_time={start}:round=near,trim=start_frame={skip}");
+        let mut filter =
+            format!("fps=fps={fps}:start_time={start}:round=near,trim=start_frame={skip}");
+        let format = match color.as_ref() {
+            Color::Sdr => "rgba",
+            Color::Hdr(hdr) => {
+                filter.push_str(&hdr.filter);
+                "rgba64be"
+            }
+        };
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-nostdin",
@@ -78,7 +104,7 @@ impl Decoder {
             "-protocol_whitelist",
             "file,pipe",
             "-format_whitelist",
-            "mov,matroska,avi,gif",
+            FORMATS,
             "-copyts",
             "-start_at_zero",
         ]);
@@ -101,7 +127,7 @@ impl Decoder {
                 "-c:v",
                 "pam",
                 "-pix_fmt",
-                "rgba",
+                format,
                 "-f",
                 "image2pipe",
                 "pipe:1",
@@ -114,6 +140,7 @@ impl Decoder {
         Ok(Stream {
             child,
             reader,
+            color,
             next: index,
         })
     }
@@ -122,6 +149,7 @@ impl Decoder {
 struct Stream {
     child: Child,
     reader: BufReader<ChildStdout>,
+    color: Arc<Color>,
     next: u64,
 }
 
@@ -130,6 +158,13 @@ impl Stream {
         let mut header = String::new();
         loop {
             let n = self.reader.read_line(&mut header)?;
+            if n == 0 && matches!(*self.color, Color::Hdr(_)) {
+                let status = self.child.wait()?;
+                ensure!(
+                    status.success(),
+                    "FFmpeg could not decode HDR video ({status}). HDR YUV plates require the zscale filter and RGBA64 PAM support"
+                );
+            }
             ensure!(
                 n != 0,
                 "video ended or ffmpeg could not decode the requested frame"
@@ -151,23 +186,29 @@ impl Stream {
         let width = field("WIDTH ")?;
         let height = field("HEIGHT ")?;
         check_size(width, height)?;
+        let bits = self.color.bytes_per_pixel() * 2;
         ensure!(
-            field("MAXVAL ")? == 255 && field("DEPTH ")? == 4,
-            "expected RGBA8 video"
+            field("MAXVAL ")? == (1 << bits) - 1 && field("DEPTH ")? == 4,
+            "expected {bits}-bit RGBA video from FFmpeg"
         );
         Ok((width, height))
     }
 
     fn frame(&mut self) -> Result<Pixels> {
         let (width, height) = self.header()?;
-        let mut row = vec![0; width * 4];
+        let mut row = vec![0; width * self.color.bytes_per_pixel()];
         let mut data = Vec::with_capacity(width * height);
         for _ in 0..height {
             self.reader.read_exact(&mut row)?;
-            data.extend(row.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| {
-                let a = f32::from(a) / 255.;
-                (srgb([r, g, b]) * a).extend(a)
-            }));
+            match self.color.as_ref() {
+                Color::Sdr => data.extend(row.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| {
+                    let a = f32::from(a) / 255.;
+                    (srgb([r, g, b]) * a).extend(a)
+                })),
+                Color::Hdr(hdr) => {
+                    data.extend(row.as_chunks::<8>().0.iter().map(|p| hdr.decode(p)))
+                }
+            }
         }
         Ok(Pixels {
             width,

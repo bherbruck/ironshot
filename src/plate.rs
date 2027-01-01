@@ -26,6 +26,7 @@ pub(super) enum Fit {
 }
 
 pub(super) struct Settings {
+    pub exr_pass: Option<String>,
     pub fit: Fit,
     pub position: [f32; 2],
     pub scale: f32,
@@ -45,6 +46,7 @@ enum Media {
 }
 
 pub(super) struct Plate {
+    exr_pass: Option<String>,
     media: Media,
     fit: Fit,
     center: Vec2,
@@ -70,6 +72,13 @@ impl Plate {
             "plate timestamps must fit in 64-bit nanoseconds"
         );
         let ext = extension(&path);
+        ensure!(
+            settings.exr_pass.as_deref().is_none_or(|pass| ext == "exr"
+                && !pass.is_empty()
+                && pass.len() <= 255
+                && pass.is_ascii()),
+            "exr_pass requires an EXR plate and a valid pass name"
+        );
         let image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "exr" | "hdr");
         let name = path
             .file_name()
@@ -105,6 +114,7 @@ impl Plate {
             }
         };
         Ok(Self {
+            exr_pass: settings.exr_pass,
             media,
             fit: settings.fit,
             center,
@@ -146,7 +156,7 @@ impl Plate {
         {
             self.cache = None;
             let pixels = match &mut self.media {
-                Media::Still(path) => Pixels::read(path)?,
+                Media::Still(path) => Pixels::read(path, self.exr_pass.as_deref())?,
                 Media::Sequence {
                     path,
                     pattern,
@@ -163,7 +173,7 @@ impl Plate {
                             pattern.as_str(),
                             &format!("{number:0width$}", width = pattern.len()),
                         );
-                    Pixels::read(&path.with_file_name(name))?
+                    Pixels::read(&path.with_file_name(name), self.exr_pass.as_deref())?
                 }
                 Media::Movie(movie) => movie.read(index)?,
             };
@@ -209,34 +219,89 @@ struct Pixels {
 }
 
 impl Pixels {
-    fn read(path: &Path) -> Result<Self> {
+    fn read(path: &Path, pass: Option<&str>) -> Result<Self> {
         check_file(path)?;
-        Self::decode(path).with_context(|| format!("decoding plate {}", path.display()))
+        Self::decode(path, pass).with_context(|| format!("decoding plate {}", path.display()))
     }
 
-    fn decode(path: &Path) -> Result<Self> {
+    fn decode(path: &Path, pass: Option<&str>) -> Result<Self> {
         let ext = extension(path);
         let pixels = if ext == "exr" {
-            use exr::prelude::{MetaData, read_first_rgba_layer_from_file};
-            for header in MetaData::read_from_file(path, false)?.headers {
+            use exr::prelude::{MetaData, read, traits::*};
+            let headers = MetaData::read_from_file(path, false)?.headers;
+            for header in &headers {
                 check_size(header.layer_size.width(), header.layer_size.height())?;
             }
-            let image = read_first_rgba_layer_from_file(
-                path,
-                |size, _| Self {
-                    width: size.width(),
-                    height: size.height(),
-                    data: vec![Vec4::ZERO; size.area()],
-                },
-                |dst, p, (r, g, b, a): (f32, f32, f32, f32)| {
-                    dst.data[p.y() * dst.width + p.x()] = if a == 0. {
-                        Vec4::ZERO
-                    } else {
-                        vec4(r, g, b, a)
-                    };
-                },
-            )?;
-            image.layer_data.channel_data.pixels
+            let channels = headers
+                .iter()
+                .flat_map(|h| &h.channels.list)
+                .map(|c| c.name.to_string())
+                .collect::<std::collections::BTreeSet<_>>();
+            let loader = read()
+                .no_deep_data()
+                .largest_resolution_level()
+                .specific_channels();
+            if let Some(channel) = pass.filter(|name| channels.contains(*name)) {
+                loader
+                    .required(channel)
+                    .collect_pixels(
+                        |size, _| Self {
+                            width: size.width(),
+                            height: size.height(),
+                            data: vec![Vec4::ZERO; size.area()],
+                        },
+                        |dst, p, (v,): (f32,)| {
+                            dst.data[p.y() * dst.width + p.x()] = vec4(v, v, v, 1.);
+                        },
+                    )
+                    .first_valid_layer()
+                    .all_attributes()
+                    .from_file(path)?
+                    .layer_data
+                    .channel_data
+                    .pixels
+            } else {
+                let prefix = match pass {
+                    Some(name) => format!("{name}."),
+                    None if channels.contains("R") => String::new(),
+                    None => channels
+                        .iter()
+                        .find_map(|name| name.strip_suffix("Combined.R"))
+                        .map(|s| format!("{s}Combined."))
+                        .context("EXR has no RGB or Combined pass")?,
+                };
+                let components = if !channels.contains(&format!("{prefix}R"))
+                    && channels.contains(&format!("{prefix}X"))
+                {
+                    ["X", "Y", "Z", "A"]
+                } else {
+                    ["R", "G", "B", "A"]
+                };
+                let [r, g, b, a] = components.map(|c| format!("{prefix}{c}"));
+                let image = loader
+                    .required(r.as_str())
+                    .required(g.as_str())
+                    .required(b.as_str())
+                    .optional(a.as_str(), 1.0f32)
+                    .collect_pixels(
+                        |size, _| Self {
+                            width: size.width(),
+                            height: size.height(),
+                            data: vec![Vec4::ZERO; size.area()],
+                        },
+                        |dst, p, (r, g, b, a): (f32, f32, f32, f32)| {
+                            dst.data[p.y() * dst.width + p.x()] = if a == 0. {
+                                Vec4::ZERO
+                            } else {
+                                vec4(r, g, b, a)
+                            };
+                        },
+                    )
+                    .first_valid_layer()
+                    .all_attributes()
+                    .from_file(path)?;
+                image.layer_data.channel_data.pixels
+            }
         } else {
             let (w, h) = image::image_dimensions(path)?;
             check_size(w as usize, h as usize)?;

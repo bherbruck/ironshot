@@ -25,6 +25,14 @@ fn phase(forward:vec3f,g:f32)->vec3f {
     return forward*cosine+ring*sqrt(max(0.,1.-cosine*cosine));
 }
 
+fn phase_density(forward:vec3f,dir:vec3f,g:f32)->f32 {
+    if abs(g)<=1e-4 {return 0.25*INV_PI;}
+    let projected=clamp(dot(forward,dir),-1.,1.);
+    let a=abs(g);
+    let d=(1.-a)*(1.-a)+2.*a*(1.-sign(g)*projected);
+    return 0.25*INV_PI*(1.-g*g)/(d*sqrt(d));
+}
+
 struct BoundaryEvent {
     direction:vec3f, factor:f32, transmitted:bool, pdf:f32, reflection:vec3f,
 }

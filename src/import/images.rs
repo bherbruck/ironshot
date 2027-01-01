@@ -14,6 +14,7 @@ use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
 use super::{
     ImportError::{self, Invalid},
     buffers,
+    uv::{Channels, SourceMaps},
 };
 use crate::texture::{Filter, Texture, TextureMap, TextureSet, Wrap};
 
@@ -29,7 +30,7 @@ pub(super) struct Maps<'a> {
     buffers: &'a [Vec<u8>],
     root: Option<&'a Path>,
     images: HashMap<usize, Texture>,
-    materials: HashMap<usize, Option<Arc<TextureSet>>>,
+    materials: HashMap<usize, SourceMaps>,
     remaining: u64,
 }
 
@@ -48,29 +49,31 @@ impl<'a> Maps<'a> {
         &mut self,
         material: &gltf::Material<'_>,
         normal_transform: super::materials::NormalTransform,
-    ) -> Result<Option<Arc<TextureSet>>, ImportError> {
+    ) -> Result<SourceMaps, ImportError> {
         let Some(index) = material.index() else {
-            return Ok(None);
+            return Ok(SourceMaps::default());
         };
         if let Some(cached) = self.materials.get(&index) {
             return Ok(cached.clone());
         }
         let pbr = material.pbr_metallic_roughness();
         let normal = material.normal_texture();
+        let mut channels = Channels::default();
         let set = TextureSet {
-            base_color: self.info(pbr.base_color_texture())?,
-            metallic_roughness: self.info(pbr.metallic_roughness_texture())?,
-            emission: self.info(material.emissive_texture())?,
+            base_color: self.info(pbr.base_color_texture(), &mut channels.base)?,
+            metallic_roughness: self.info(pbr.metallic_roughness_texture(), &mut channels.metal)?,
+            emission: self.info(material.emissive_texture(), &mut channels.emission)?,
             transmission: self.info(
                 material
                     .transmission()
                     .and_then(|t| t.transmission_texture()),
+                &mut channels.transmission,
             )?,
             normal_scale: normal.as_ref().map_or(1.0, |n| n.scale()),
             normal: normal
                 .map(|n| {
-                    let mut map =
-                        self.map(n.texture(), normal_transform.set.unwrap_or(n.tex_coord()))?;
+                    channels.normal = Some(normal_transform.set.unwrap_or(n.tex_coord()));
+                    let mut map = self.map(n.texture())?;
                     map.transform = normal_transform.affine;
                     Ok::<_, ImportError>(map)
                 })
@@ -79,19 +82,28 @@ impl<'a> Maps<'a> {
         if !set.is_valid() {
             return Err(Invalid("invalid glTF texture parameters"));
         }
-        let maps = (!set.is_empty()).then(|| Arc::new(set));
+        let maps = SourceMaps {
+            maps: (!set.is_empty()).then(|| Arc::new(set)),
+            channels,
+        };
         self.materials.insert(index, maps.clone());
         Ok(maps)
     }
 
-    fn info(&mut self, info: Option<Info<'_>>) -> Result<Option<TextureMap>, ImportError> {
+    fn info(
+        &mut self,
+        info: Option<Info<'_>>,
+        channel: &mut Option<u32>,
+    ) -> Result<Option<TextureMap>, ImportError> {
         let Some(info) = info else { return Ok(None) };
         let transform = info.texture_transform();
-        let set = transform
-            .as_ref()
-            .and_then(|t| t.tex_coord())
-            .unwrap_or(info.tex_coord());
-        let mut map = self.map(info.texture(), set)?;
+        *channel = Some(
+            transform
+                .as_ref()
+                .and_then(|t| t.tex_coord())
+                .unwrap_or(info.tex_coord()),
+        );
+        let mut map = self.map(info.texture())?;
         if let Some(t) = transform {
             map.transform = Affine2::from_scale_angle_translation(
                 Vec2::from_array(t.scale()),
@@ -102,10 +114,7 @@ impl<'a> Maps<'a> {
         Ok(Some(map))
     }
 
-    fn map(&mut self, src: gltf::Texture<'_>, set: u32) -> Result<TextureMap, ImportError> {
-        if set != 0 {
-            return Err(Invalid("only TEXCOORD_0 is supported"));
-        }
+    fn map(&mut self, src: gltf::Texture<'_>) -> Result<TextureMap, ImportError> {
         let image = src.source();
         let index = image.index();
         let texture = if let Some(t) = self.images.get(&index) {
@@ -133,6 +142,15 @@ impl<'a> Maps<'a> {
             },
             ..TextureMap::new(texture)
         })
+    }
+
+    pub fn available(&self) -> u64 {
+        self.remaining
+    }
+
+    pub fn reserve(&mut self, bytes: u64) -> Result<(), ImportError> {
+        self.remaining = self.remaining.checked_sub(bytes).ok_or(TOO_LARGE)?;
+        Ok(())
     }
 
     fn decode(&mut self, source: Source<'_>) -> Result<Texture, ImportError> {
@@ -200,7 +218,7 @@ impl<'a> Maps<'a> {
         // Check the final RGBA footprint before allocating pixels. A compact
         // indexed PNG can expand to much more than its compressed byte size.
         let cost = u64::from(width) * u64::from(height) * 4;
-        self.remaining = self.remaining.checked_sub(cost).ok_or(TOO_LARGE)?;
+        self.reserve(cost)?;
         let rgba = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
         Texture::from_rgba8(width, height, rgba.into_raw())
             .map_err(|_| Invalid("invalid glTF image dimensions"))

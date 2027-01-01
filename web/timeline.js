@@ -221,7 +221,10 @@ class CameraTrack {
   }
 
   static read(text, lastFrame) {
-    const file = JSON.parse(text);
+    return CameraTrack.fromObject(JSON.parse(text), lastFrame);
+  }
+
+  static fromObject(file, lastFrame) {
     if (
       file?.format !== "ironshot.camera" ||
       file.version !== 1 ||
@@ -240,6 +243,144 @@ class CameraTrack {
       track.set(key.frame, key, key.ease);
     }
     return track;
+  }
+}
+
+// A viewer project has a small UTF-8 manifest and optional uncompressed
+// model and HDR sections. Reading the header first bounds all allocations.
+class ViewerProject {
+  static #magic = "IRONSHOT";
+  static #headerSize = 28;
+  static #limits = [2 << 20, 32 << 20, 16 << 20];
+  static #crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
+    for (let bit = 0; bit < 8; bit++) n = (n >>> 1) ^ (n & 1 ? 0xedb88320 : 0);
+    return n;
+  });
+
+  static #checksum(sections) {
+    let crc = 0xffffffff;
+    for (const bytes of sections)
+      for (let i = 0; i < bytes.length; i++)
+        crc = (crc >>> 8) ^ this.#crcTable[(crc ^ bytes[i]) & 255];
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  static #checkSizes(sizes) {
+    for (let i = 0; i < sizes.length; i++) {
+      if (sizes[i] > this.#limits[i])
+        throw RangeError(
+          ["Project settings exceed 2 MiB.", "Model exceeds 32 MiB.", "HDR exceeds 16 MiB."][i],
+        );
+    }
+    if (!sizes[0]) throw Error("Missing project settings.");
+  }
+
+  static pack(state, model, hdr) {
+    const manifest = new TextEncoder().encode(JSON.stringify(state));
+    const sections = [manifest, model ?? new Uint8Array(), hdr ?? new Uint8Array()];
+    this.#checkSizes(sections.map((bytes) => bytes.length));
+    const header = new Uint8Array(this.#headerSize);
+    header.set(new TextEncoder().encode(this.#magic));
+    const words = new DataView(header.buffer);
+    words.setUint32(8, 1, true);
+    sections.forEach((bytes, i) => words.setUint32(12 + 4 * i, bytes.length, true));
+    words.setUint32(24, this.#checksum(sections), true);
+    return new Blob([header, ...sections], { type: "application/octet-stream" });
+  }
+
+  static async unpack(file) {
+    if (file.size < this.#headerSize) throw Error("Incomplete Ironshot project header.");
+    const header = await file.slice(0, this.#headerSize).arrayBuffer();
+    if (new TextDecoder().decode(header.slice(0, 8)) !== this.#magic)
+      throw Error("Choose a viewer project saved as .ironshot.");
+    const words = new DataView(header);
+    const version = words.getUint32(8, true);
+    if (version !== 1) throw Error(`Unsupported viewer project version ${version}.`);
+    const sizes = this.#limits.map((_, i) => words.getUint32(12 + i * 4, true));
+    this.#checkSizes(sizes);
+    if (file.size !== sizes.reduce((sum, n) => sum + n, this.#headerSize))
+      throw Error("The project is truncated or contains extra data.");
+    const sections = [];
+    let offset = this.#headerSize;
+    for (const size of sizes) {
+      sections.push(new Uint8Array(await file.slice(offset, offset + size).arrayBuffer()));
+      offset += size;
+    }
+    if (this.#checksum(sections) !== words.getUint32(24, true))
+      throw Error("The project checksum does not match. The file may be damaged.");
+    const [manifest, model, hdr] = sections;
+    let state;
+    try {
+      state = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(manifest));
+    } catch {
+      throw Error("Invalid project settings. Expected UTF-8 JSON.");
+    }
+    this.#validate(state, model.length, hdr.length);
+    return { state, model, hdr };
+  }
+
+  static #validate(state, modelSize, hdrSize) {
+    const require = (ok, name) => {
+      if (!ok) throw Error(`Invalid project setting for ${name}.`);
+    };
+    const integer = (v, max = Number.MAX_SAFE_INTEGER) =>
+      Number.isSafeInteger(v) && v >= 0 && v <= max;
+    const asset = (name, size) =>
+      size
+        ? typeof name === "string" &&
+          name.length > 0 &&
+          name.length <= 1024 &&
+          !/[\\/\x00-\x1f]/.test(name)
+        : name === null;
+    require(["local", "bearing", "planetary"].includes(state?.scene), "scene");
+    require((state.scene === "local") === Boolean(modelSize) &&
+      asset(state.model, modelSize), "model");
+    require(asset(state.hdr, hdrSize), "HDR file");
+    require(state.clip === null || integer(state.clip), "clip");
+    require(integer(state.frame), "frame");
+    require(state.seconds === null ||
+      (Number.isFinite(state.seconds) && state.seconds >= 0), "clip time");
+    require(typeof state.loop === "boolean" &&
+      [".25", ".5", "1", "2"].includes(state.speed), "playback");
+    require(typeof state.draft === "boolean" && Array.isArray(state.otherTracks), "camera tracks");
+    new CameraTrack(0).set(0, state.camera);
+    const look = state.studio;
+    require(["original", "softbox", "warm", "strips", "hdri"].includes(look?.light) &&
+      (look.light !== "hdri" || hdrSize), "lighting");
+    require(typeof look.floor === "boolean" &&
+      typeof look.finish === "string" &&
+      integer(look.part, 0xffffffff) &&
+      Array.isArray(look.parts) &&
+      look.parts.length <= 8192, "materials");
+    for (const pair of look.parts)
+      require(Array.isArray(pair) &&
+        pair.length === 2 &&
+        integer(pair[0], 0xffffffff) &&
+        typeof pair[1] === "string", "part finish");
+    require(!look.part || look.parts.some(([id]) => id === look.part), "selected part");
+    for (const [name, low, high, scale] of [
+      ["angle", -180, 180, 1],
+      ["strength", 0, 4, 20],
+      ["ev", -3, 3, 10],
+      ["bounces", 0, 12, 1],
+    ]) {
+      const value = look[name];
+      require(Number.isFinite(value) &&
+        value >= low &&
+        value <= high &&
+        Math.abs(value * scale - Math.round(value * scale)) < 1e-6, name);
+    }
+    for (const [name, options] of Object.entries({
+      backend: ["cpu", "gpu"],
+      quality: ["0", "32", "128", "512"],
+      format: ["png", "webm", "gif"],
+      resolution: ["0", "1920", "2560", "3840"],
+      frameStep: ["1", "2"],
+      animationSamples: ["0", "4", "16", "32"],
+      gifSize: ["320", "640", "960"],
+      movieSize: ["320", "640", "1280", "1920"],
+    }))
+      require(options.includes(state.output?.[name]), name);
   }
 }
 

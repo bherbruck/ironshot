@@ -956,6 +956,25 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
   height: 32px;
   padding: 0 4px;
 }
+.project-actions {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 12px;
+}
+.project-actions button {
+  background: #222f40;
+}
+.project-actions button:hover {
+  background: #324158;
+}
+.project-actions svg {
+  width: 14px;
+  color: #b5c6db;
+}
+#projectAssets {
+  font-size: 11px;
+  margin: -5px 0 12px;
+}
 #recordKey {
   background: var(--accent);
   color: #240e08;

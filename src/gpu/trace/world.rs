@@ -94,6 +94,7 @@ pub(super) struct World {
     pub dome: Buffer,
     pub distribution: Distribution,
     pub emitters: emitters::Table,
+    pub dispersive: bool,
     pub node_count: u32,
 }
 
@@ -174,6 +175,7 @@ impl World {
     ) -> Result<Self, GpuError> {
         let mut triangles = Vec::new();
         let mut objects = Vec::new();
+        let mut dispersive = false;
         let limit = device.limits().max_storage_buffer_binding_size as usize;
         let mut atlas = Atlas::new(limit);
         let mut emission = emitters::Builder::new(scene);
@@ -188,6 +190,12 @@ impl World {
             let mirrored = model.determinant() < 0.;
             let normal = Mat3::from_mat4(model).inverse().transpose();
             let m = inst.material;
+            let cauchy_b = if m.transmission > 0. && m.metallic < 1. {
+                m.cauchy_b()
+            } else {
+                0.
+            };
+            dispersive |= cauchy_b > 0.;
             let object = objects.len() as u32;
             let (keys, maps) = atlas.maps(inst)?;
             objects.push(Object {
@@ -195,7 +203,7 @@ impl World {
                 emission: m.emission.extend(m.roughness).into(),
                 surface: [m.base_ior, m.clearcoat, m.coat_roughness, m.coat_ior],
                 axis: m.tangent.extend(m.anisotropy).into(),
-                medium: [m.subsurface, m.scattering, m.phase_g, 0.],
+                medium: [m.subsurface, m.scattering, m.phase_g, cauchy_b],
                 glass: m.absorption.extend(m.transmission).into(),
                 keys,
                 maps,
@@ -281,6 +289,7 @@ impl World {
             };
         Ok(Self {
             emitters,
+            dispersive,
             distribution,
             atlas: upload(device, "trace texture atlas", &atlas.data)?,
             dome,

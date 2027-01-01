@@ -104,6 +104,9 @@ impl Op {
     pub(super) fn valid(&self) -> bool {
         let valid_cells = |cells: &[u32; 2]| cells.iter().all(|n| (1..=65536).contains(n));
         match self {
+            Self::Uniform(driver) => driver.valid(),
+            Self::Mapped(field) => field.valid(),
+            Self::Math(op) => op.valid(),
             Self::Noise(cells, n, _) => valid_cells(cells) && (1..=12).contains(n),
             Self::Voronoi(cells, ..) => valid_cells(cells),
             Self::Constant(v) => v.is_finite(),
@@ -122,6 +125,9 @@ impl Op {
     pub(super) fn eval(&self, uv: Vec2, values: &[Vec3], [a, b, c]: [usize; 3]) -> Vec3 {
         let wave = |phase: f32| Vec3::splat(0.5 - 0.5 * (TAU * (phase + values[a].x)).cos());
         match self {
+            Self::Uniform(_) => unreachable!("drivers are resolved once when binding inputs"),
+            Self::Mapped(field) => field.eval(values[a].truncate()),
+            Self::Math(op) => op.eval(values[a], values[b], values[c]),
             Self::Constant(value) => *value,
             Self::Radius(center) => Vec3::splat(uv.distance(*center)),
             Self::Axis(axis) => Vec3::splat(uv[*axis]),

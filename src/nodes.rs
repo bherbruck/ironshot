@@ -5,6 +5,29 @@
 //! in dependency order, with no recursive calls or allocations per sample.
 //! Baked maps are independent of this graph and can be shared between instances.
 //!
+//! [Scalar], [Color] and [Uv] provide typed connections. For animation,
+//! compile the graph once and bind the requested absolute time per frame.
+//! [Shader::bake_linear] preserves signed and HDR signals for intermediate
+//! maps, displacement and other CPU processing.
+//!
+//! ```
+//! use ironshot::nodes::{MaterialGraph, Output, Scalar, Uv};
+//! use ironshot::glam::Vec2;
+//! use std::time::Duration;
+//!
+//! let phase = Scalar::phase(Duration::from_secs(3));
+//! let coords = Uv::mesh() + Uv::combine(phase, 0.);
+//! let graph = MaterialGraph {
+//!     roughness: Some(coords.noise([5, 8], 3, 19).into()),
+//!     ..Default::default()
+//! };
+//! let program = graph.compile()?;
+//! let frame = program.at(Duration::from_secs(1))?;
+//! let sample = frame.sample_linear(Output::Roughness, Vec2::ZERO)?;
+//! assert!(sample.x >= 0. && sample.x <= 1.);
+//! # Ok::<(), ironshot::nodes::GraphError>(())
+//! ```
+//!
 //! ```
 //! use ironshot::nodes::{MaterialGraph, Signal};
 //! use ironshot::glam::Vec2;
@@ -19,15 +42,23 @@
 //! # Ok::<(), ironshot::nodes::GraphError>(())
 //! ```
 
+#[cfg(test)]
+mod animated_tests;
 mod bake;
+mod field;
+mod input;
 mod pattern;
+mod socket;
 #[cfg(test)]
 mod tests;
 
 use crate::Material;
-pub use bake::BakeOptions;
+pub use bake::{BakeOptions, CompiledGraph, Output, Shader};
+pub use field::{FloatTexture, Weave};
 use glam::{Vec2, Vec3};
+pub use input::Inputs;
 pub use pattern::Voronoi;
+pub use socket::{Color, Scalar, Socket, Uv, WeaveOutputs};
 use std::{
     ops::{Add, Mul},
     sync::Arc,
@@ -61,6 +92,9 @@ struct Node {
 
 #[derive(Debug)]
 enum Op {
+    Uniform(input::Driver),
+    Mapped(field::Field),
+    Math(socket::Math),
     Constant(Vec3),
     Radius(Vec2),
     Axis(usize),
@@ -76,6 +110,16 @@ enum Op {
 }
 
 impl Signal {
+    /// Treat the red channel of this legacy signal as a scalar socket.
+    pub fn scalar(&self) -> Scalar {
+        Scalar::red_channel(self)
+    }
+
+    /// Reuse an existing RGB signal in a typed expression.
+    pub fn color(&self) -> Color {
+        Color::from_signal(self.clone())
+    }
+
     fn new<const N: usize>(op: Op, inputs: [Signal; N]) -> Self {
         Self(Arc::new(Node {
             op,

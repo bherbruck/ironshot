@@ -30,6 +30,8 @@ pub(super) struct Hull {
     pub inertia: Mat3,
     pub inverse: Mat3,
     extent: f32,
+    pub(super) inner: f32,
+    pub(super) outer: f32,
 }
 
 impl World {
@@ -150,6 +152,11 @@ impl Hull {
             faces.push(Face { normal, ring });
         }
         Ok(Self {
+            inner: faces
+                .iter()
+                .map(|f| f.normal.dot(points[f.ring[0]]))
+                .fold(f32::INFINITY, f32::min),
+            outer: points.iter().map(|p| p.length()).fold(0., f32::max),
             points,
             faces,
             edges,
@@ -202,7 +209,7 @@ impl Posed {
     pub fn new(world: &World, body: Body) -> Result<Option<Self>, RigidError> {
         let hull = match body.shape {
             Shape::Convex(id) => world.hulls[id.0].clone(),
-            Shape::Box { half } if !world.hulls.is_empty() => {
+            Shape::Box { half } if !world.hulls.is_empty() || world.ccd.is_some() => {
                 let mesh = crate::geometry::cuboid(half * 2.).map_err(|_| RigidError::Hull)?;
                 Arc::new(Hull::new(&mesh, None)?)
             }
@@ -247,7 +254,19 @@ impl Posed {
         }
     }
 
-    fn polygon(&self, index: usize) -> impl Iterator<Item = Vec3> + '_ {
+    pub(super) fn points(&self) -> &[Vec3] {
+        &self.points
+    }
+    pub(super) fn normals(&self) -> &[Vec3] {
+        &self.normals
+    }
+    pub(super) fn edges(&self) -> impl Iterator<Item = [Vec3; 2]> + '_ {
+        self.hull
+            .edges
+            .iter()
+            .map(|edge| edge.map(|i| self.points[i]))
+    }
+    pub(super) fn polygon(&self, index: usize) -> impl Iterator<Item = Vec3> + '_ {
         self.hull.faces[index].ring.iter().map(|&i| self.points[i])
     }
 
@@ -259,7 +278,7 @@ impl Posed {
             .unwrap()
     }
 
-    fn sphere(&self, p: Vec3, r: f32) -> Option<(Vec3, Vec3, f32)> {
+    pub(super) fn sphere(&self, p: Vec3, r: f32) -> Option<(Vec3, Vec3, f32)> {
         let mut maximum = f32::NEG_INFINITY;
         let mut axis = Vec3::ZERO;
         let mut closest = Vec3::ZERO;

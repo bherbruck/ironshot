@@ -29,6 +29,8 @@
     current,
     raf = 0;
   let localModel = null;
+  let localHdr = null;
+  let importId = 0;
   const cameras = new Map();
   let track,
     undoTrack,
@@ -122,6 +124,9 @@
   }
   function clearParts() {
     engine.clear_part_finishes();
+    resetPartMenu();
+  }
+  function resetPartMenu() {
     overrides.clear();
     part.length = 1;
     part.value = "0";
@@ -451,12 +456,14 @@
     toggle(false);
     timeline.seek(frame);
   }
-  function setup(name) {
+  function setup(name, restoredTimeline) {
     current = name;
     scene.value = name;
+    localHdr = null;
+    showProjectAssets();
     $("appearance").reset();
     baseFinish = "original";
-    clearParts();
+    resetPartMenu();
     $("optics").reset();
     $("keyframes").reset();
     orbit.yaw = name === "planetary" ? 0.12 : 0;
@@ -478,29 +485,38 @@
     }
     clip.replaceChildren(clips);
     $("clipControls").hidden = !count;
-    $("loop").checked = true;
-    setupTimeline();
+    $("loop").checked = restoredTimeline?.loop ?? true;
+    setupTimeline(restoredTimeline);
     $("parts").textContent =
       engine.parts().toLocaleString("en-US") + (engine.parts() === 1 ? " part" : " parts");
     const triangles = engine.triangles();
     $("tris").textContent =
       triangles.toLocaleString("en-US") + (triangles === 1 ? " triangle" : " triangles");
   }
-  function setupTimeline() {
+  function sceneTimeline(name, duration) {
+    if (duration !== undefined) return Timeline.clip(duration);
+    return new Timeline(name === "planetary" ? 288 : name === "bearing" ? 96 : 192, 24);
+  }
+  function setupTimeline(restoredTimeline) {
     const duration = engine.clip_duration();
+    timeline = restoredTimeline ?? sceneTimeline(current, duration);
     if (duration !== undefined) {
-      timeline = Timeline.clip(duration);
       timeline.loop = $("loop").checked;
       clip.value = String(engine.clip_index());
       clip.title = clip.selectedOptions[0].textContent;
       elapsed.max = duration;
       $("duration").value = duration.toFixed(3) + " s";
-    } else {
-      timeline = new Timeline(current === "planetary" ? 288 : current === "bearing" ? 96 : 192, 24);
     }
     timeline.setSpeed(Number($("speed").value), performance.now());
     cameraDraft = false;
     undoTrack = null;
+    const saved = cameras.get(trackId());
+    if (saved && saved.toJSON().lastFrame !== timeline.maxFrame) {
+      // Inactive clips are decoded lazily when selected. Their durations
+      // cannot be checked without also decoding the model for each clip.
+      cameras.delete(trackId());
+      notify("Saved camera keys do not match this clip length. Open a matching camera file.");
+    }
     track = cameras.get(trackId()) ?? new CameraTrack(timeline.maxFrame);
     rebuildKeys();
     exportOptions();
@@ -520,23 +536,220 @@
   }
   async function openModel(file) {
     if (!file) return;
+    if (/\.ironshot$/i.test(file.name)) return openProject(file);
+    const id = ++importId;
+    $("file").value = "";
     if (file.size > 32 * 1024 * 1024) {
       notify("Choose a model no larger than 32 MiB.");
       return;
     }
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
+      if (id !== importId) return;
       engine.open(file.name, bytes);
       for (const key of cameras.keys()) if (key.startsWith("local-")) cameras.delete(key);
-      localModel = { name: file.name, bytes };
-      if (scene.options.length > 2) scene.remove(2);
-      scene.add(new Option(file.name, "local"));
+      setLocalModel({ name: file.name, bytes });
       setup("local");
       $("notice").hidden = true;
     } catch (e) {
-      notify(e);
-    } finally {
-      $("file").value = "";
+      if (id === importId) notify(e);
+    }
+  }
+  function setLocalModel(model) {
+    localModel = model;
+    if (scene.options.length > 2) scene.remove(2);
+    if (model) scene.add(new Option(model.name, "local"));
+  }
+  function showProjectAssets() {
+    const assets = [];
+    if (current === "local") assets.push("model");
+    if (localHdr) assets.push("HDR");
+    $("projectAssets").hidden = !assets.length;
+    $("projectAssets").textContent = "Saved projects include the " + assets.join(" and ") + ".";
+  }
+  const exportFields = [
+    "format",
+    "resolution",
+    "frameStep",
+    "animationSamples",
+    "gifSize",
+    "movieSize",
+  ];
+  function saveProject() {
+    if (busy) return;
+    try {
+      if (timeline.playing) toggle(false);
+      const model = current === "local" ? localModel : null;
+      const otherTracks = [];
+      if (model && engine.clip_count()) {
+        for (const [id, camera] of cameras) {
+          if (id.startsWith("local-") && id !== trackId())
+            otherTracks.push([Number(id.slice(6)), camera]);
+        }
+      }
+      const state = {
+        scene: current,
+        model: model?.name ?? null,
+        hdr: localHdr?.name ?? null,
+        clip: engine.clip_index() ?? null,
+        frame: timeline.frame,
+        seconds: timeline.duration === null ? null : timeline.seconds(),
+        loop: timeline.loop,
+        speed: $("speed").value,
+        camera: cameraControls(),
+        draft: cameraDraft,
+        track,
+        otherTracks,
+        studio: {
+          light: $("light").value,
+          strength: Number($("strength").value),
+          angle: Number($("angle").value),
+          ev: Number($("ev").value),
+          floor: $("floor").checked,
+          bounces: Number($("bounces").value),
+          finish: baseFinish,
+          part: Number(part.value),
+          parts: Array.from(part.options)
+            .slice(1)
+            .map((option) => {
+              const id = Number(option.value);
+              return [id, overrides.get(id) ?? "inherit"];
+            }),
+        },
+        output: {
+          backend: active,
+          quality: preferredSamples,
+          ...Object.fromEntries(exportFields.map((id) => [id, $(id).value])),
+        },
+      };
+      downloadBlob(
+        ViewerProject.pack(state, model?.bytes, localHdr?.bytes),
+        basename() + ".ironshot",
+      );
+    } catch (error) {
+      notify("Could not save project. " + error);
+    }
+  }
+  // Stage all fallible imports in a separate player. A corrupt asset or a
+  // missing clip cannot replace the current model or its camera keys.
+  function prepareProject({ state, model, hdr }) {
+    const player = new wasm_bindgen.Player(state.scene === "local" ? "bearing" : state.scene);
+    try {
+      if (state.model) player.open(state.model, model);
+      if ((state.clip !== null) !== Boolean(player.clip_count()))
+        throw Error("Missing or unexpected animation clip.");
+      if (state.clip !== null) {
+        if (state.clip >= player.clip_count()) throw Error("Unknown animation clip.");
+        player.select_clip(state.clip);
+      }
+      if (state.hdr) player.environment(hdr);
+      const t = sceneTimeline(state.scene, player.clip_duration());
+      if (state.frame > t.maxFrame || (state.seconds === null) !== (t.duration === null))
+        throw Error("Frame is outside this timeline.");
+      if (state.seconds !== null && state.seconds !== t.seconds(state.frame)) {
+        if (state.seconds > t.duration) throw Error("Time exceeds clip duration.");
+        t.seekSeconds(state.seconds);
+        if (t.frame !== state.frame) throw Error("Clip frame and time disagree.");
+      } else t.seek(state.frame);
+      t.loop = state.loop;
+      const activeTrack = CameraTrack.fromObject(state.track, t.maxFrame);
+      const others = new Map();
+      for (const pair of state.otherTracks) {
+        if (!Array.isArray(pair) || pair.length !== 2) throw Error("Invalid camera track.");
+        const [index, data] = pair;
+        if (
+          !Number.isSafeInteger(index) ||
+          index < 0 ||
+          index >= player.clip_count() ||
+          index === state.clip ||
+          others.has(index) ||
+          !Number.isSafeInteger(data?.lastFrame) ||
+          data.lastFrame < 0
+        )
+          throw Error("Unknown or repeated camera track.");
+        others.set(index, CameraTrack.fromObject(data, data.lastFrame));
+      }
+      const look = state.studio;
+      player.look(look.finish, look.light, look.ev, look.angle, look.floor, look.strength);
+      player.part_finishes(JSON.stringify(look.parts));
+      const camera = state.draft ? state.camera : (activeTrack.sample(t.frame) ?? state.camera);
+      player.framing(
+        camera.panX / 100,
+        camera.panY / 100,
+        (camera.roll * Math.PI) / 180,
+        activeTrack.turntable,
+      );
+      player.pose(
+        t.phase(),
+        viewport.clientWidth / Math.max(1, viewport.clientHeight),
+        camera.yaw,
+        camera.pitch,
+        camera.zoom,
+        camera.ortho,
+      );
+      player.lens(camera.aperture / 100, camera.focus / 100);
+      return { player, timeline: t, activeTrack, others };
+    } catch (error) {
+      player.free();
+      throw error;
+    }
+  }
+  async function openProject(file) {
+    if (!file) return;
+    const id = ++importId;
+    $("studio").open = false;
+    $("file").value = $("projectFile").value = "";
+    try {
+      const project = await ViewerProject.unpack(file);
+      if (id !== importId) return;
+      const ready = prepareProject(project);
+      const { state, model, hdr } = project;
+      const { output, studio } = state;
+      toggle(false);
+      engine.free();
+      engine = ready.player;
+      setLocalModel(state.model ? { name: state.model, bytes: model } : null);
+      cameras.clear();
+      const activeId = state.scene === "local" ? "local-" + (state.clip ?? "static") : state.scene;
+      cameras.set(activeId, ready.activeTrack);
+      for (const [index, camera] of ready.others) cameras.set("local-" + index, camera);
+      $("speed").value = state.speed;
+      setup(state.scene, ready.timeline);
+      if (state.hdr) {
+        localHdr = { name: state.hdr, bytes: hdr };
+        $("environment").disabled = false;
+        $("environment").textContent = state.hdr;
+      }
+      showProjectAssets();
+      baseFinish = studio.finish;
+      const options = document.createDocumentFragment();
+      for (const [id, finish] of studio.parts) {
+        options.append(new Option(`Part ${id}`, String(id)));
+        if (finish !== "inherit") overrides.set(id, finish);
+      }
+      part.append(options);
+      part.value = String(studio.part);
+      syncFinish();
+      $("floor").checked = studio.floor;
+      for (const field of ["light", "angle", "ev", "strength", "bounces"])
+        $(field).value = studio[field];
+      preferredSamples = output.quality;
+      useBackend(output.backend === "gpu" && backend.options[0].disabled ? "cpu" : output.backend);
+      followCamera(state.camera);
+      cameraDraft = state.draft;
+      for (const field of exportFields) $(field).value = output[field];
+      const fallback = [];
+      if (active !== output.backend) fallback.push("Switched to CPU.");
+      if (output.format === "webm" && $("webm").disabled) {
+        $("format").value = "gif";
+        fallback.push("WebM unavailable. Selected GIF.");
+      }
+      syncTracingControls();
+      exportOptions();
+      applyLook();
+      notify(["Project opened.", ...fallback].join(" "));
+    } catch (error) {
+      if (id === importId) notify("Could not open project. " + error);
     }
   }
   function stillSize() {
@@ -576,6 +789,7 @@
   }
   function exportState(running) {
     busy = running;
+    $("saveProject").disabled = busy;
     document.body.toggleAttribute("data-exporting", busy);
     const button = $("export");
     button.classList.toggle("busy", busy);
@@ -767,6 +981,9 @@
     backend.disabled = true;
     $("open").onclick = () => $("file").click();
     $("file").onchange = (event) => openModel(event.target.files[0]);
+    $("openProject").onclick = () => $("projectFile").click();
+    $("projectFile").onchange = (event) => openProject(event.target.files[0]);
+    $("saveProject").onclick = saveProject;
     $("export").onclick = save;
     $("play").onclick = () => toggle(!timeline.playing);
     $("prev").onclick = () => jump(timeline.frame - 1);
@@ -785,14 +1002,7 @@
         $("webm").title = "WebM export requires the WebCodecs VP8 encoder.";
       }
     });
-    for (const id of [
-      "resolution",
-      "format",
-      "frameStep",
-      "animationSamples",
-      "gifSize",
-      "movieSize",
-    ]) {
+    for (const id of exportFields) {
       $(id).onchange = () => {
         if (busy) queueDraw();
         exportOptions();
@@ -897,6 +1107,8 @@
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (shot !== timeline) return;
         engine.environment(bytes);
+        localHdr = { name: file.name, bytes };
+        showProjectAssets();
         $("environment").disabled = false;
         $("environment").textContent = file.name;
         $("light").value = "hdri";
@@ -954,6 +1166,7 @@
       timeline.loop = $("loop").checked;
     };
     scene.onchange = () => {
+      importId++;
       try {
         if (scene.value === "local") engine.open(localModel.name, localModel.bytes);
         else engine.example(scene.value);

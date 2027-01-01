@@ -47,6 +47,7 @@ struct Spec {
     end: u32,
     input: Option<PathBuf>,
     plate: Option<PathBuf>,
+    exr_pass: Option<String>,
     plate_fps: Option<u32>,
     first: Option<u32>,
     offset: Option<f64>,
@@ -249,6 +250,7 @@ impl Source {
                 "plate clips cannot also specify a 3D input or camera controls"
             );
             let settings = plate::Settings {
+                exr_pass: s.exr_pass,
                 fps: s.plate_fps.unwrap_or(args.fps),
                 first: s.first.unwrap_or(0),
                 offset: s.offset.unwrap_or(0.),
@@ -264,6 +266,7 @@ impl Source {
         }
         ensure!(
             s.plate_fps.is_none()
+                && s.exr_pass.is_none()
                 && s.first.is_none()
                 && s.offset.is_none()
                 && s.fit.is_none()

@@ -12,10 +12,9 @@ fn scramble(x: u32) -> u32 {
 var<private> pixel_seed: u32;
 var<private> path_index: u32;
 var<private> dimension: u32;
-fn random() -> f32 {
-    let cell = vec2u(dimension, path_index);
-    let key = pixel_seed + dimension;
-    dimension++;
+fn draw(stream:u32, axis:u32) -> f32 {
+    let cell = vec2u(axis, path_index);
+    let key = stream + axis;
     var bits = 0u;
     if all(cell < textureDimensions(sobol)) {
         let seed = scramble(key);
@@ -29,6 +28,12 @@ fn random() -> f32 {
         bits = scramble(key + path_index * 0x9e3779b9u);
     }
     return (f32(bits >> 9u) + 0.5) * (1.0 / 8388608.);
+}
+
+fn random() -> f32 {
+    let value = draw(pixel_seed, dimension);
+    dimension++;
+    return value;
 }
 
 fn sample_disk() -> vec2f {

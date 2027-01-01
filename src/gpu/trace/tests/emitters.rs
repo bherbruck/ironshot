@@ -71,6 +71,71 @@ fn small_textured_panel_lights_diffuse_receivers_and_casts_shadows() {
 
 #[test]
 #[ignore = "requires a GPU"]
+fn mesh_emitter_inside_scattering_glass_matches_single_scatter_integral() {
+    let mut scene = Scene::default();
+    scene.lighting.lights.clear();
+    scene.lighting.ambient = Vec3::ZERO;
+    scene.lighting.background = Vec3::ZERO;
+    let camera = Camera {
+        eye: Vec3::Z * 3.,
+        target: Vec3::ZERO,
+        projection: Projection::Orthographic { height: 0.01 },
+        ..Default::default()
+    };
+    let sigma = 0.4_f32;
+    let medium = Material {
+        base_ior: 1.,
+        roughness: 0.,
+        scattering: sigma,
+        ..Material::glass()
+    };
+    scene.push(Instance::new(
+        geometry::cuboid(vec3(4., 4., 2.)).unwrap(),
+        medium,
+    ));
+    // A small off-axis source entirely inside the medium. Camera rays miss
+    // it unless they scatter. Two bounces allow entry and one such event.
+    let vertices = vec![
+        vec3(1., -0.05, -0.05),
+        vec3(1., 0.05, -0.05),
+        vec3(1., 0.05, 0.05),
+        vec3(1., -0.05, 0.05),
+    ];
+    scene.push(Instance::new(
+        Mesh::new(vertices, vec![[0, 1, 2], [0, 2, 3]]).unwrap(),
+        Material {
+            emission: Vec3::splat(100.),
+            ..Default::default()
+        },
+    ));
+    let mut frame = Frame::new(24, 24).unwrap();
+    frame.enable_linear();
+    let mut tracer = GpuPathTracer::headless(128, 2).unwrap();
+    for g in [0., 0.5] {
+        scene.instances[0].material.phase_g = g;
+        tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+        let measured = frame.linear().unwrap().iter().map(|v| v.x).sum::<f32>() / 576.;
+        // Midpoint quadrature along the camera ray. For this lamp,
+        // area times radiance equals one and projected area scales as 1/r.
+        let expected = (0..512)
+            .map(|i| {
+                let z = 1. - (i as f32 + 0.5) / 256.;
+                let r = (1. + z * z).sqrt();
+                let phase = (1. - g * g)
+                    / (4. * std::f32::consts::PI * (1. + g * g - 2. * g * z / r).powf(1.5));
+                sigma * (-sigma * (1. - z + r)).exp() * phase / r.powi(3)
+            })
+            .sum::<f32>()
+            / 256.;
+        assert!(
+            (measured / expected - 1.).abs() < 0.02,
+            "g={g}: {measured} expected {expected}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU"]
 fn diffuse_square_matches_projected_solid_angle_across_sampling_methods() {
     let (mut scene, camera) = receiver();
     // A large panel covers a substantial fraction of the diffuse hemisphere.

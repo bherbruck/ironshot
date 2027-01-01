@@ -4,6 +4,7 @@ use super::{
     ImportError::{self, Invalid},
     budget::Budget,
     scene,
+    uv::Layout,
 };
 use crate::{Instance, Mesh};
 use glam::{Mat3, Mat4, Vec3, Vec4};
@@ -18,6 +19,7 @@ mod tests;
 #[derive(Debug)]
 pub(super) struct Deformation {
     base: Arc<Mesh>,
+    layout: Option<Layout>,
     targets: Vec<Target>,
     rest: Vec<f32>,
     skin: Option<Skin>,
@@ -244,6 +246,7 @@ impl Deformation {
         base: &Arc<Mesh>,
         buffers: &[Vec<u8>],
         budget: &mut Budget,
+        layout: Option<Layout>,
     ) -> Result<Self, ImportError> {
         let count = base.positions().len();
         let n = primitive.morph_targets().len();
@@ -253,6 +256,9 @@ impl Deformation {
         // Reserve for the posed mesh and a simultaneous replacement during a seek.
         budget.bytes(count, 96)?;
         budget.bytes(base.indices().len(), 24)?;
+        if layout.is_some() {
+            budget.bytes(base.indices().len(), 2 * 3 * 52)?;
+        }
         budget.bytes(n, 96)?;
         let mut read = |opt: Option<gltf::Accessor<'_>>| -> Result<Option<Vec<Vec3>>, ImportError> {
             let Some(a) = opt else { return Ok(None) };
@@ -294,6 +300,7 @@ impl Deformation {
         let rest = rest.map_or_else(|| vec![0.; n], <[f32]>::to_vec);
         Ok(Self {
             base: Arc::clone(base),
+            layout,
             targets,
             rest,
             skin,
@@ -382,6 +389,9 @@ impl Deformation {
         // excludes the mesh node's own transform from the skin equation.
         if self.skinned() {
             part.transform = Mat4::IDENTITY;
+        }
+        if let Some(layout) = self.layout {
+            result = layout.expand(&result)?;
         }
         part.mesh = Arc::new(result);
         Ok(())

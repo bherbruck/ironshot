@@ -18,15 +18,19 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 
 [Watch the 48-frame storm](https://github.com/bherbruck/ironshot/releases/download/lighting-preview/ironshot-storm.gif) · [Animate trees and arcs](docs/nature.md) · [Simulate shallow water](docs/water.md) · [Sculpt sparse fields](docs/sparse.md)
 
-Use [emissive meshes](docs/gpu-lights.md) to light a shot on the GPU. The CPU tracer also supports [glass dispersion](docs/dispersion.md). Read the [glTF material notes](docs/import.md) for transfer limits. For longer edits, [partition and resume a render](docs/batch.md) or [mix and measure audio](docs/audio.md).
+Use [emissive meshes](docs/gpu-lights.md) to light a shot on the GPU. Both path tracers support [glass dispersion](docs/dispersion.md). Use [CPU path guiding](docs/guiding.md) for difficult indirect light and [multilayer EXR](docs/passes.md) for object mattes, motion vectors and custom passes. Read the [glTF material notes](docs/import.md) for transfer limits. For longer edits, [partition and resume a render](docs/batch.md) or [mix and measure audio](docs/audio.md).
+
+Explore [animated shaders](examples/animated_shader.rs), [rigid-body collision detection](docs/rigid.md) and [pressure-projected liquid](docs/liquid.md) in Rust.
 
 ## Open in a browser
+
+[Download a sample project](https://github.com/bherbruck/ironshot/releases/download/passes-preview/ironshot-bearing.ironshot) and drop it into the viewer. **Studio → Save project** keeps the model, camera keys and settings together in one file.
 
 Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, select an animation clip, orbit, scrub the timeline, select individual parts, change finishes and export PNGs, animated GIFs or seekable WebM movies. Pause to path trace with WebGPU. Change the material, load an HDR environment or adjust the exposure in Studio. Both WebGPU and the CPU raster fallback run offline. [Browser controls, build and embedding](docs/browser.md)
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/portable-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/passes-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 

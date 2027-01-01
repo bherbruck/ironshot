@@ -4,6 +4,7 @@ use crate::{
     gpu::{COLOR, DEPTH, IDS, LINEAR},
 };
 use bytemuck::{Pod, Zeroable};
+use std::sync::OnceLock;
 use wgpu::{
     Buffer, Device, Texture,
     util::{BufferInitDescriptor, DeviceExt},
@@ -86,12 +87,36 @@ impl Globals {
 }
 
 pub(super) struct Pipelines {
+    module: wgpu::ShaderModule,
     integrate: wgpu::ComputePipeline,
+    spectral: OnceLock<wgpu::ComputePipeline>,
     resolve: wgpu::RenderPipeline,
     sobol: wgpu::TextureView,
 }
 
 impl Pipelines {
+    fn compute(
+        device: &Device,
+        module: &wgpu::ShaderModule,
+        dispersive: bool,
+    ) -> wgpu::ComputePipeline {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(if dispersive {
+                "Trace spectral paths"
+            } else {
+                "Trace RGB paths"
+            }),
+            layout: None,
+            module,
+            entry_point: Some("integrate"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("DISPERSION", f64::from(dispersive))],
+                ..Default::default()
+            },
+            cache: None,
+        })
+    }
+
     pub fn new(device: &Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot path tracing"),
@@ -106,6 +131,8 @@ impl Pipelines {
                     include_str!("../sampler.wgsl"),
                     "\n",
                     include_str!("scatter.wgsl"),
+                    "\n",
+                    include_str!("dispersion.wgsl"),
                     "\n",
                     include_str!("bsdf.wgsl"),
                     "\n",
@@ -122,14 +149,7 @@ impl Pipelines {
                 .into(),
             ),
         });
-        let integrate = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Trace paths"),
-            layout: None,
-            module: &module,
-            entry_point: Some("integrate"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let integrate = Self::compute(device, &module, false);
         let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Resolve accumulated radiance"),
             layout: None,
@@ -188,7 +208,9 @@ impl Pipelines {
             )
             .create_view(&Default::default());
         Self {
+            module,
             integrate,
+            spectral: OnceLock::new(),
             resolve,
             sobol,
         }
@@ -207,6 +229,15 @@ impl Pipelines {
             count,
         } = pass;
         let mut globals = Globals::new(scene, settings, world, image);
+        // Specialize away the wavelength loop for ordinary scenes. Do not
+        // compile its variant until a visible glass material needs it.
+        let integrate = if world.dispersive {
+            self.spectral
+                .get_or_init(|| Self::compute(device, &self.module, true))
+        } else {
+            &self.integrate
+        };
+        let paths_per_pixel = if world.dispersive { 3 } else { 1 };
         let [width, height, _, _] = globals.image;
         let end = first + count;
         // Keep a pixel's sample sequence in one invocation for typical final
@@ -216,7 +247,7 @@ impl Pipelines {
         for start in (first..end).step_by(CHUNK as usize) {
             globals.image[2] = start;
             globals.image[3] = (end - start).min(CHUNK);
-            let rows = (8_388_608 / globals.image[3] / width / 8).max(1) * 8;
+            let rows = (8_388_608 / paths_per_pixel / globals.image[3] / width / 8).max(1) * 8;
             for y in (0..height).step_by(rows as usize) {
                 globals.sampling[1] = y;
                 let band = rows.min(height - y);
@@ -227,7 +258,7 @@ impl Pipelines {
                 });
                 let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Trace inputs"),
-                    layout: &self.integrate.get_bind_group_layout(0),
+                    layout: &integrate.get_bind_group_layout(0),
                     entries: &[
                         entry(0, &uniform),
                         entry(1, &world.objects),
@@ -256,7 +287,7 @@ impl Pipelines {
                     label: Some("Integrate"),
                     ..Default::default()
                 });
-                compute.set_pipeline(&self.integrate);
+                compute.set_pipeline(integrate);
                 compute.set_bind_group(0, &bindings, &[]);
                 compute.dispatch_workgroups(width.div_ceil(8), band.div_ceil(8), 1);
                 drop(compute);

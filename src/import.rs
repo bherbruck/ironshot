@@ -1,5 +1,5 @@
 //! CAD interchange. glTF keeps world transforms and shares meshes.
-//! glTF supports PNG/JPEG material maps on TEXCOORD_0, authored tangents,
+//! glTF supports PNG/JPEG material maps on independent UV sets, authored tangents,
 //! transmission, IOR, volume absorption, dispersion, clearcoat and approximate
 //! anisotropy and specular factors. Positive thickness selects volume
 //! attenuation over the actual traced distance. Thickness maps, vertex colors,
@@ -9,6 +9,8 @@
 //! A primitive supports up to 1024 morph targets and eight joint sets.
 //! The cumulative geometry and animation allocation budget is 128 MiB
 //! for WebAssembly and 512 MiB for native builds, separate from images.
+//! Mixed UV sets are reduced to one render channel. Affine relations use
+//! sampler transforms. Other layouts are resampled into padded face atlases.
 
 mod budget;
 mod buffers;
@@ -19,6 +21,7 @@ mod motion;
 mod obj;
 mod scene;
 mod stl;
+mod uv;
 
 use crate::{Instance, Material, Mesh, MeshError, Scene};
 use std::{fs, path::Path};
@@ -42,6 +45,8 @@ pub enum ImportError {
     UnsupportedExtension(String),
     #[error("invalid glTF material property: {0}")]
     Property(&'static str),
+    #[error("glTF texture needs TEXCOORD_{0}")]
+    MissingUv(u32),
     #[error("glTF clip {requested} does not exist ({available} clips available)")]
     Clip { requested: usize, available: usize },
     #[error("glTF texture decode failed: {0}")]

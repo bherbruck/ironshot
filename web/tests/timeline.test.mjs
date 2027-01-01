@@ -6,6 +6,11 @@ import { runInNewContext } from "node:vm";
 const source = readFileSync(new URL("../timeline.js", import.meta.url), "utf8");
 const Timeline = runInNewContext(source + "\nTimeline");
 const CameraTrack = runInNewContext(source + "\nCameraTrack");
+const ViewerProject = runInNewContext(source + "\nViewerProject", {
+  Blob,
+  TextEncoder,
+  TextDecoder,
+});
 const home = {
   yaw: 0,
   pitch: 0,
@@ -17,6 +22,86 @@ const home = {
   aperture: 0,
   ortho: false,
 };
+
+const projectState = {
+  scene: "local",
+  model: "assembly.glb",
+  hdr: "studio.hdr",
+  clip: null,
+  frame: 12,
+  seconds: null,
+  loop: true,
+  speed: "1",
+  camera: home,
+  draft: false,
+  track: new CameraTrack(191),
+  otherTracks: [],
+  studio: {
+    light: "hdri",
+    finish: "steel",
+    part: 1,
+    parts: [[1, "copper"]],
+    floor: true,
+    angle: -45,
+    strength: 0.85,
+    ev: 1.2,
+    bounces: 3,
+  },
+  output: {
+    backend: "cpu",
+    quality: "128",
+    format: "gif",
+    resolution: "0",
+    frameStep: "1",
+    animationSamples: "0",
+    gifSize: "320",
+    movieSize: "640",
+  },
+};
+
+test("project sections round trip as raw bytes and reject damage", async () => {
+  const model = Uint8Array.from([0, 1, 127, 128, 255, 0]);
+  const hdr = Uint8Array.of(250, 230, 9);
+  const file = ViewerProject.pack(projectState, model, hdr);
+  const loaded = await ViewerProject.unpack(file);
+  assert.equal(JSON.stringify(loaded.state), JSON.stringify(projectState));
+  assert.deepEqual([...loaded.model], [...model]);
+  assert.deepEqual([...loaded.hdr], [...hdr]);
+  await assert.rejects(ViewerProject.unpack(file.slice(0, -1)), /truncated/);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  bytes[bytes.length - 1] ^= 128;
+  await assert.rejects(ViewerProject.unpack(new Blob([bytes])), /checksum/);
+  bytes[8] = 42;
+  await assert.rejects(ViewerProject.unpack(new Blob([bytes])), /version/);
+});
+
+test("project reader applies byte budgets before reading asset sections", async () => {
+  const bytes = new Uint8Array(await ViewerProject.pack(projectState).arrayBuffer());
+  for (const [field, pattern] of [
+    [12, /settings exceed/],
+    [16, /Model exceeds/],
+    [20, /HDR exceeds/],
+  ]) {
+    const header = bytes.slice(0, 28);
+    new DataView(header.buffer).setUint32(field, 0xffffffff, true);
+    await assert.rejects(ViewerProject.unpack(new Blob([header])), pattern);
+  }
+  for (const patch of [
+    { model: "../model.glb" },
+    { hdr: null },
+    { frame: -1 },
+    { camera: { ...home, zoom: 0 } },
+    { studio: { ...projectState.studio, angle: -999 } },
+    { output: { ...projectState.output, format: "unknown" } },
+  ]) {
+    const file = ViewerProject.pack(
+      { ...projectState, ...patch },
+      Uint8Array.of(1),
+      Uint8Array.of(2),
+    );
+    await assert.rejects(ViewerProject.unpack(file));
+  }
+});
 
 test("camera keys ease in frame space, retain full spins and switch projection at the key", () => {
   const camera = new CameraTrack(95);

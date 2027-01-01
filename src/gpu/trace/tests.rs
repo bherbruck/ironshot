@@ -2,6 +2,7 @@ use super::*;
 use crate::{Instance, Material, geometry};
 use glam::{Mat4, Vec3};
 
+mod dispersion;
 mod emitters;
 
 #[test]
