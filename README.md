@@ -1,6 +1,6 @@
 # Ironshot
 
-**[Open Ironshot in your browser](https://bherbruck.github.io/ironshot/)** · [Download the offline viewer](https://github.com/bherbruck/ironshot/raw/main/dist/ironshot.html)
+**[Open Ironshot in your browser](https://bherbruck.github.io/ironshot/)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/) · [Download the offline viewer](https://github.com/bherbruck/ironshot/raw/main/dist/ironshot.html)
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
@@ -13,6 +13,10 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 ## Open in a browser
 
 Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline and export PNGs. Pause to path trace with WebGPU. Change the material, load an HDR environment or adjust the exposure in Studio. Both WebGPU and the CPU raster fallback run offline. [Browser controls, build and embedding](docs/browser.md)
+
+## Finish a shot in Cycles
+
+Preview and render directly in Rust, or send the same shot through a locally installed Blender 4.2+ using `--cycles`. Use `--cycles --gpu` for supported compute devices. Export an editable, packed snapshot with `-o assembly.blend` or geometry and PBR textures with `-o assembly.glb`. Blender is optional and runs separately from Ironshot. [Setup, matched renders and limitations](docs/cycles.md)
 
 ## Run with Docker
 
@@ -51,7 +55,7 @@ cargo run --release --locked -- bracket.stl --z-up --ortho -o frames --frames 12
 cargo run --release --locked -- assembly.glb -o picked.png --pick 480 270 --outline 1
 ```
 
-Omit the input to use the bearing. By default the camera orbits an imported model. Set `--clip N` for a zero-based glTF transform animation. Use `--z-up` for Z-up coordinates. PNG and EXR write a single frame. MP4 (H.264 or `--hevc`) and MOV (ProRes) require FFmpeg on PATH. GIF loops and supports 1–50 fps. A directory without a file extension receives numbered PNGs starting at `--at`. Existing files with matching names are overwritten. Use `--help` for all controls.
+Omit the input to use the bearing. By default the camera orbits an imported model. Set `--clip N` for a zero-based glTF animation clip. Use `--z-up` for Z-up coordinates. PNG and EXR write a single frame. MP4 (H.264 or `--hevc`) and MOV (ProRes) require FFmpeg on PATH. GIF loops and supports 1–50 fps. A directory without a file extension receives numbered PNGs starting at `--at`. Existing files with matching names are overwritten. Use `--help` for all controls.
 
 ## Choose a backend
 
@@ -64,6 +68,7 @@ With the optional `gpu` feature, `GpuRenderer::headless()` creates its own devic
 | Desktop preview with texture maps | default | `Rasterizer` |
 | Interactive assembly playback | `--gpu` | `gpu::GpuRenderer` |
 | Adaptive tracing, HDRI sampling and edge bevels | `--trace 128 --adaptive` | `PathTracer` |
+| Blender Cycles, native hosts | `--cycles --trace 128` | `cycles::Cycles` |
 | Progressive compute tracing | `--gpu --trace 128` | `gpu::trace::GpuPathTracer` |
 
 [Studio guide](docs/studio.md) covers lighting, materials, denoising, transparent shadows, video output and backend differences.
@@ -119,9 +124,9 @@ The starting point is Anomaly's MIT-licensed [Bloodshot, revision b3410cf](https
 | scene and camera | [Immutable indexed assets and instances](src/scene.rs), [camera framing, orbit, crane, lens and unprojection](src/camera.rs) |
 | geometry/mesh | [Lathe, extrusion, loft, sweep and primitives](src/geometry.rs). Extrusion accepts simple contours without holes. Loft and sweep caps assume convex profiles. |
 | geometry and procedural modeling | [Loop subdivision and displacement](src/geometry/refine.rs), [strand meshes](src/geometry/strands.rs), [signed distance fields, booleans and meshing](src/geometry/sdf.rs) |
-| geometry/io | [OBJ, STL and glTF 2.0 triangle lists](src/import.rs), [PNG/JPEG PBR maps](src/texture.rs) and [glTF transform clips](src/import/motion.rs). OBJ expects convex faces. |
-| trace and grading | [CPU](src/trace.rs) and [GPU](src/gpu/trace.rs) path tracing, [materials](src/shading/material.rs), [HDR and area lights](src/shading/environment.rs), [denoising](src/denoise.rs), [LUTs and effects](src/post.rs) |
-| rigging and simulation | [Skeletons, joint tracks and weighted skinning](src/animation/rig.rs), [particles, springs, cloth and contact planes](src/simulation.rs) |
+| geometry/io | [OBJ, STL and glTF 2.0 triangle lists](src/import.rs), [PNG/JPEG PBR maps](src/texture.rs) and [glTF clips with skins and morph targets](src/import/motion.rs), [static GLB export](src/export.rs). OBJ expects convex faces. |
+| trace and grading | [CPU](src/trace.rs) and [GPU](src/gpu/trace.rs) path tracing, [materials](src/shading/material.rs), [procedural texture graphs](src/nodes.rs), [HDR and area lights](src/shading/environment.rs), [denoising](src/denoise.rs), [LUTs and effects](src/post.rs) |
+| rigging and simulation | [Skeletons, joint tracks and weighted skinning](src/animation/rig.rs), [particles, springs, cloth and contact planes](src/simulation.rs), [rigid bodies](src/rigid.rs), [liquid pours](src/fluid.rs) |
 | editing and output | [Layer compositing and mattes](src/film.rs), [timeline and stereo PCM mixing](src/edit.rs), [PNG, EXR, GIF and video](src/output.rs) |
 | CAD additions | [Raster preview](src/raster.rs), [coordinate conversion](src/cad.rs), [picking and outlines](src/frame.rs), [product lighting](src/product.rs) |
 
@@ -134,7 +139,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --release --locked
 cargo test --release --locked --no-default-features
-# With a native GPU, include the hardware tests
+# Include hardware and Blender tests with a native GPU and Blender on PATH
 cargo test --release --locked --all-features -- --include-ignored
 cargo run --release --locked --features gpu -- --gpu --bench --frames 96 --width 1920 --height 1080
 cargo run --release --locked -- --bench --frames 96 --width 1920 --height 1080

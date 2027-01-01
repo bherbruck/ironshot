@@ -1,6 +1,9 @@
 use super::{
     ImportError::{self, Invalid},
-    Instance, Material, Mesh, Motion, Scene, buffers,
+    Instance, Material, Mesh, Motion, Scene,
+    budget::Budget,
+    buffers,
+    deform::Deformation,
 };
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use gltf::{
@@ -20,7 +23,7 @@ pub(super) fn import(
 ) -> Result<Scene, ImportError> {
     let Gltf { document, blob } = gltf;
     let buffers = buffers::resolve(&document, blob, external)?;
-    assemble(&document, &buffers, root, None)
+    assemble(&document, &buffers, root, None, &mut Budget::default())
 }
 
 /// Breadth-first order keeps IDs stable and avoids recursion on deep assemblies.
@@ -29,22 +32,28 @@ pub(super) fn assemble(
     buffers: &[Vec<u8>],
     root: Option<&std::path::Path>,
     mut motion: Option<&mut Motion>,
+    budget: &mut Budget,
 ) -> Result<Scene, ImportError> {
     let scene = document
         .default_scene()
         .or_else(|| document.scenes().next())
         .ok_or(Invalid("glTF has no scene"))?;
     let mut maps = super::images::Maps::new(buffers, root);
+    if scene.nodes().len() > document.nodes().len() {
+        return Err(Invalid("repeated glTF scene root"));
+    }
+    budget.bytes(document.nodes().len(), 256)?;
     let mut queue: VecDeque<_> = scene.nodes().map(|n| (n, Mat4::IDENTITY, None)).collect();
-    let mut visited = vec![false; document.nodes().len()];
+    let mut worlds = vec![Mat4::ZERO; document.nodes().len()];
+    let mut deformers = Vec::new();
     let mut out = Scene::default();
     let mut meshes = HashMap::new();
     while let Some((node, parent, parent_id)) = queue.pop_front() {
-        if std::mem::replace(&mut visited[node.index()], true) {
+        if worlds[node.index()] != Mat4::ZERO {
             return Err(Invalid("repeated glTF node or cycle"));
         }
-        if node.skin().is_some() {
-            return Err(Invalid("skinned meshes require a joint palette"));
+        if node.skin().is_some() && node.mesh().is_none() {
+            return Err(Invalid("glTF skin requires a mesh"));
         }
         let raw = &document.as_json().nodes[node.index()];
         if raw.matrix.is_some()
@@ -67,12 +76,29 @@ pub(super) fn assemble(
         if let Some(clip) = motion.as_deref_mut() {
             clip.bind_node(node.index(), parent_id, node.transform());
         }
+        worlds[node.index()] = world;
+        if queue.len() + node.children().len() > worlds.len() {
+            return Err(Invalid("repeated glTF node or cycle"));
+        }
         queue.extend(
             node.children()
                 .map(|child| (child, world, Some(node.index()))),
         );
         let Some(mesh) = node.mesh() else { continue };
+        let target_count = mesh
+            .primitives()
+            .next()
+            .map_or(0, |p| p.morph_targets().len());
+        let rest = node.weights().or_else(|| mesh.weights());
+        if rest.is_some_and(|w| w.len() != target_count || w.iter().any(|x| !x.is_finite())) {
+            return Err(Invalid("invalid default morph weights"));
+        }
         for primitive in mesh.primitives() {
+            if primitive.morph_targets().len() != target_count {
+                return Err(Invalid(
+                    "glTF mesh primitives disagree on morph target count",
+                ));
+            }
             if primitive.mode() != Mode::Triangles {
                 return Err(Invalid("glTF requires triangle lists"));
             }
@@ -80,6 +106,9 @@ pub(super) fn assemble(
                 .get(&Semantic::Positions)
                 .ok_or(Invalid("missing glTF positions"))?;
             let normals = primitive.get(&Semantic::Normals);
+            let vertices = positions.count();
+            let indices = primitive.indices().map_or(vertices, |a| a.count());
+            budget.instance(vertices, indices)?;
             // Blender can emit separate meshes that differ only by material.
             let key = (
                 positions.index(),
@@ -90,9 +119,13 @@ pub(super) fn assemble(
             );
             let geometry = match meshes.entry(key) {
                 Entry::Occupied(slot) => Arc::clone(slot.get()),
-                Entry::Vacant(slot) => Arc::clone(
-                    slot.insert(Arc::new(decode(&primitive, positions, normals, buffers)?)),
-                ),
+                Entry::Vacant(slot) => {
+                    budget.bytes(vertices, 48)?;
+                    budget.bytes(indices, 4)?;
+                    Arc::clone(
+                        slot.insert(Arc::new(decode(&primitive, positions, normals, buffers)?)),
+                    )
+                }
             };
             let mat = primitive.material();
             let pbr = mat.pbr_metallic_roughness();
@@ -116,6 +149,17 @@ pub(super) fn assemble(
             if instance.textures.is_some() && instance.mesh.uvs().is_none() {
                 return Err(Invalid("glTF texture needs TEXCOORD_0"));
             }
+            if target_count > 0 || node.skin().is_some() {
+                let deformation = Deformation::read(
+                    &primitive,
+                    node.skin(),
+                    rest,
+                    &instance.mesh,
+                    buffers,
+                    budget,
+                )?;
+                deformers.push((out.instances.len(), deformation));
+            }
             let id = out.push(instance);
             if let Some(clip) = motion.as_deref_mut() {
                 clip.bind_instance(id, node.index());
@@ -124,6 +168,14 @@ pub(super) fn assemble(
     }
     if out.instances.is_empty() {
         return Err(Invalid("glTF scene contains no triangles"));
+    }
+    // Joint nodes can appear after the skinned mesh in traversal order.
+    for (index, deformation) in deformers {
+        let part = &mut out.instances[index];
+        deformation.apply(part, &worlds, None)?;
+        if let Some(clip) = motion.as_deref_mut() {
+            clip.bind_deformation(part.id, deformation);
+        }
     }
     Ok(out)
 }
@@ -158,7 +210,7 @@ fn absorption(material: &gltf::Material<'_>) -> Result<Vec3, ImportError> {
 
 // gltf's typed readers rely on the caller to check component types, counts,
 // strides and bounds before computing offsets.
-fn stream(a: &Accessor<'_>, dimensions: Dimensions) -> Result<(), ImportError> {
+pub(super) fn stream(a: &Accessor<'_>, dimensions: Dimensions) -> Result<(), ImportError> {
     let view = a.view().ok_or(Invalid("missing glTF buffer view"))?;
     let valid = match dimensions {
         Dimensions::Scalar => {
@@ -176,13 +228,17 @@ fn stream(a: &Accessor<'_>, dimensions: Dimensions) -> Result<(), ImportError> {
 }
 
 pub(super) fn check_layout(a: &Accessor<'_>, dimensions: Dimensions) -> Result<(), ImportError> {
-    let view = a.view().ok_or(Invalid("missing glTF buffer view"))?;
     if a.dimensions() != dimensions
         || a.sparse().is_some()
         || !(1..=16_777_216).contains(&a.count())
     {
         return Err(Invalid("invalid or sparse glTF accessor"));
     }
+    check_extent(a)
+}
+
+pub(super) fn check_extent(a: &Accessor<'_>) -> Result<(), ImportError> {
+    let view = a.view().ok_or(Invalid("missing glTF buffer view"))?;
     let width = a.size();
     let stride = view.stride().unwrap_or(width);
     let unit = a.data_type().size();

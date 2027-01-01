@@ -82,6 +82,14 @@ impl Media {
         self.current.is_some()
     }
 
+    /// Explicit light connections have no sampled free flight. Include
+    /// both absorption and the probability of reaching the light unscattered.
+    pub fn unscattered(&self, distance: f32) -> Vec3 {
+        self.current.map_or(Vec3::ONE, |m| {
+            (-(m.absorption + Vec3::splat(m.scattering)) * distance).exp()
+        })
+    }
+
     pub fn eta(&self, mat: &Material, entering: bool) -> f32 {
         let outer = self.current.map_or(1.0, |m| m.ior);
         if entering {

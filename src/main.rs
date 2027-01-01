@@ -5,6 +5,7 @@ use clap::{Parser, ValueEnum};
 use ironshot::{
     Camera, Exposure, Frame, Material, PathTracer, Rasterizer, Renderer, Scene,
     animation::{FrameRate, Shutter, ShutterKernel},
+    cycles::{Cycles, Settings},
     demo,
     denoise::Denoiser,
     glam::Vec3,
@@ -59,7 +60,7 @@ impl Finish {
 struct Args {
     /// A GLB, glTF, OBJ or STL file. Omit for the bearing.
     input: Option<PathBuf>,
-    /// Still (PNG, EXR), animation (GIF, MP4, MOV), or PNG sequence (directory).
+    /// Scene (GLB, BLEND), still (PNG, EXR), animation (GIF, MP4, MOV), or PNG sequence (directory).
     #[arg(short, long, default_value = "bearing.png")]
     output: PathBuf,
     #[arg(long, default_value_t = 960)]
@@ -83,22 +84,31 @@ struct Args {
     /// Use a glTF animation clip (zero-based) instead of a turntable.
     #[arg(long, requires = "input", conflicts_with = "z_up")]
     clip: Option<usize>,
+    /// Optical zoom relative to automatic framing.
+    #[arg(long, default_value_t = 1.)]
+    zoom: f32,
+    /// Change the camera elevation by this many degrees.
+    #[arg(long, default_value_t = 0., allow_hyphen_values = true)]
+    pitch: f32,
     /// Use a parallel projection.
     #[arg(long)]
     ortho: bool,
     /// Use GPU rasterization or, with --trace, compute path tracing.
     #[arg(long)]
     gpu: bool,
+    /// Use local Blender Cycles (set IRONSHOT_BLENDER if blender is not on PATH).
+    #[arg(long, conflicts_with = "bevel")]
+    cycles: bool,
     /// Trace this many paths per pixel. Zero selects rasterization.
     #[arg(long, default_value_t = 0)]
     trace: u32,
-    /// Indirect scattering events per path.
-    #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u32).range(0..=32))]
-    bounces: u32,
-    /// Stop converged pixels early (CPU path tracing).
-    #[arg(long, conflicts_with = "gpu")]
+    /// Indirect scattering events per path (default 2 in Ironshot, 8 in Cycles).
+    #[arg(long,value_parser=clap::value_parser!(u32).range(0..=32))]
+    bounces: Option<u32>,
+    /// Stop converged pixels early (CPU path tracing or Cycles).
+    #[arg(long)]
     adaptive: bool,
-    /// Apply guided spatial filtering to each frame.
+    /// Filter still frames using guided denoising or Cycles Open Image Denoise.
     #[arg(long, conflicts_with = "temporal")]
     denoise: bool,
     /// Accumulate adjacent animation frames with reprojection, then filter.
@@ -169,7 +179,20 @@ struct Args {
     bench: bool,
 }
 
+fn cycles_renderer(args: &Args) -> Cycles {
+    Cycles::new(Settings {
+        gpu: args.gpu,
+        samples: args.trace,
+        bounces: args.bounces.unwrap_or(8),
+        denoise: args.denoise,
+        adaptive: args.adaptive,
+        transparent: args.transparent,
+        ..Settings::default()
+    })
+}
+
 enum Backend {
+    Cycles(Box<Cycles>),
     Preview(Box<dyn Renderer>),
     Cpu {
         bvh: Box<Bvh>,
@@ -182,6 +205,13 @@ enum Backend {
 
 impl Backend {
     fn new(args: &Args) -> Result<Self> {
+        if args.cycles {
+            return Ok(Self::Cycles(Box::new(cycles_renderer(args))));
+        }
+        ensure!(
+            !(args.adaptive && args.gpu),
+            "GPU adaptive sampling needs --cycles"
+        );
         if args.gpu {
             #[cfg(feature = "gpu")]
             {
@@ -191,7 +221,7 @@ impl Backend {
                     "GPU tracing allows up to 4096 paths per pixel"
                 );
                 if args.trace > 0 {
-                    let gpu = GpuPathTracer::headless(args.trace, args.bounces)?;
+                    let gpu = GpuPathTracer::headless(args.trace, args.bounces.unwrap_or(2))?;
                     eprintln!("GPU tracer: {}", gpu.adapter_name().unwrap_or("unknown"));
                     return Ok(Self::Compute(Box::new(gpu)));
                 }
@@ -216,7 +246,7 @@ impl Backend {
                 adaptive: args.adaptive,
                 tracer: PathTracer {
                     samples: args.trace,
-                    bounces: args.bounces,
+                    bounces: args.bounces.unwrap_or(2),
                     seed: 0,
                 },
             });
@@ -226,6 +256,10 @@ impl Backend {
 
     fn draw(&mut self, scene: &Scene, cam: &Camera, target: &mut Frame, seed: u32) -> Result<()> {
         match self {
+            Self::Cycles(renderer) => {
+                renderer.settings.seed = seed;
+                renderer.render_frame(scene, cam, target)?;
+            }
             Self::Preview(renderer) => renderer.render_frame(scene, cam, target)?,
             #[cfg(feature = "gpu")]
             Self::Compute(renderer) => {
@@ -321,7 +355,7 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
     let (lo, hi) = match &motion {
         Some(clip) => {
             let bounds = clip.sampled_bounds(&scene);
-            clip.pose(&mut scene, 0.);
+            clip.try_pose(&mut scene, 0.)?;
             bounds
         }
         None => scene.bounds(),
@@ -334,6 +368,19 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
     };
     if args.ortho {
         camera = camera.orthographic();
+    }
+    ensure!(
+        args.zoom.is_finite() && args.zoom > 0. && args.pitch.is_finite(),
+        "zoom must be positive and camera angles must be finite"
+    );
+    camera = camera.orbit(0., args.pitch.to_radians());
+    if args.zoom != 1. {
+        match &mut camera.projection {
+            ironshot::Projection::Perspective { fov_y } => {
+                *fov_y = 2. * ((0.5 * *fov_y).tan() / args.zoom).atan()
+            }
+            ironshot::Projection::Orthographic { height } => *height /= args.zoom,
+        }
     }
     if let Some(r) = args.aperture {
         camera.lens_radius = r;
@@ -388,7 +435,20 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    let ext = args
+        .output
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default();
+    let save_blend = ext.eq_ignore_ascii_case("blend");
+    let save_glb = ext.eq_ignore_ascii_case("glb");
+    if save_blend {
+        args.cycles = true;
+    }
+    if args.cycles && args.trace == 0 {
+        args.trace = 64;
+    }
     let mut frame = Frame::new(args.width, args.height)?;
     if let Some(p) = &args.pick {
         ensure!(
@@ -405,6 +465,36 @@ fn main() -> Result<()> {
         receiver,
         motion,
     } = setup(&args, frame.aspect())?;
+    let pose = |scene: &mut Scene, time: Duration| -> Result<Camera> {
+        let phase = (time.as_secs_f64() / period).fract() as f32;
+        if let Some(clip) = &motion {
+            clip.try_pose(scene, phase * clip.duration())?;
+            Ok(base)
+        } else if args.input.is_some() {
+            Ok(base.orbit(TAU * phase, 0.))
+        } else {
+            demo::animate(scene, phase);
+            Ok(base)
+        }
+    };
+    if save_blend || save_glb {
+        ensure!(
+            !args.bench && !args.hevc && !args.shadow_catcher,
+            "scene export writes one pose and does not support --bench, --hevc or --shadow-catcher"
+        );
+        let camera = pose(&mut scene, rate.time(u64::from(args.at)))?;
+        if save_blend {
+            cycles_renderer(&args).save_blend(
+                &scene,
+                &camera,
+                [args.width, args.height],
+                &args.output,
+            )?;
+        } else {
+            std::fs::write(&args.output, ironshot::export::glb(&scene)?)?;
+        }
+        return Ok(());
+    }
     let lighting = scene.lighting.clone();
     let mut renderer = Backend::new(&args)?;
     let mut exposure = (args.shutter > 1 || args.scale > 1)
@@ -457,18 +547,6 @@ fn main() -> Result<()> {
         None
     };
     let mut denoiser = Denoiser::default();
-    let pose = |scene: &mut Scene, time: Duration| {
-        let phase = (time.as_secs_f64() / period).fract() as f32;
-        if let Some(clip) = &motion {
-            clip.pose(scene, phase * clip.duration());
-            base
-        } else if args.input.is_some() {
-            base.orbit(TAU * phase, 0.)
-        } else {
-            demo::animate(scene, phase);
-            base
-        }
-    };
 
     let mut elapsed = Duration::ZERO;
     for i in 0..count {
@@ -476,7 +554,7 @@ fn main() -> Result<()> {
         let start = Instant::now();
         let seed = if args.temporal { index as u32 } else { 0 };
         let mut draw = |time: Duration, target: &mut Frame| -> Result<()> {
-            let cam = pose(&mut scene, time);
+            let cam = pose(&mut scene, time)?;
             if motion.is_some() {
                 scene.validate()?;
             }
@@ -484,7 +562,7 @@ fn main() -> Result<()> {
             if let Some((stage, plate, id)) = &mut clean {
                 renderer.draw(stage, &cam, plate, seed)?;
                 target.shadow_matte(*id, plate)?;
-            } else if args.transparent {
+            } else if args.transparent && !args.cycles {
                 target.holdout(|id| id == 0);
             }
             Ok(())
@@ -500,13 +578,13 @@ fn main() -> Result<()> {
             draw(rate.time(index), &mut frame)
         }
         .with_context(|| format!("rendering frame {index}"))?;
-        if args.temporal || args.denoise {
+        if args.temporal || (args.denoise && !args.cycles) {
             let center = shutter
                 .samples(rate, index)
                 .nth(usize::from(args.shutter) / 2)
                 .unwrap()
                 .0;
-            let cam = pose(&mut scene, center);
+            let cam = pose(&mut scene, center)?;
             if args.temporal {
                 denoiser.temporal(&mut frame, &scene, &cam)?;
             } else {

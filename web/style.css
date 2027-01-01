@@ -751,7 +751,7 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
   padding: 6px 9px;
 }
 @media (max-height: 480px) {
-  #progress {
+  body:not([data-exporting]) #progress {
     display: none;
   }
 }
@@ -764,4 +764,50 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
   .rack button {
     width: 30px;
   }
+}
+
+.panel .resolution {
+  margin-top: 10px;
+}
+#imageSize {
+  font: 11px var(--mono);
+  margin-bottom: 6px;
+}
+#tune {
+  justify-content: space-between;
+  background: #222f40;
+  padding: 0 10px;
+  margin-bottom: 12px;
+}
+#tune svg {
+  width: 14px;
+  height: 14px;
+}
+#tune[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+#optics {
+  border: none;
+  padding-top: 2px;
+}
+#optics p {
+  margin-top: 0;
+}
+.panel :disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+#viewport.picking {
+  cursor: crosshair;
+}
+#export.busy {
+  background: #394659;
+  color: white;
+}
+#export.busy svg {
+  display: none;
+}
+#export.busy::before {
+  content: "×";
+  font-size: 21px;
 }

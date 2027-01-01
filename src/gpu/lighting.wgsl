@@ -45,7 +45,7 @@ fn brdf(m: Material, n: vec3f, v: vec3f, l: vec3f, f0: vec3f) -> vec3f {
     let nh = saturate(dot(n, h));
     let edge = schlick_edge(dot(v, h));
     let f = mix(f0, vec3f(1.0), edge);
-    let diffuse = (vec3f(1.0) - f) * m.albedo.rgb * ((1.0 - m.albedo.w) * INV_PI);
+    let diffuse = (1.0 - dielectric(m.surface.x)) * (1.0 - edge) * m.albedo.rgb * ((1.0 - m.albedo.w) * INV_PI);
     let base = diffuse + f * gloss(nh, nv, nl, slope(m.emission.w));
     if m.surface.y <= 0.0 {
         return base;
@@ -112,7 +112,7 @@ fn studio_reflection(m: Material, n: vec3f, v: vec3f, f0: vec3f) -> vec3f {
     let el = asin(clamp(d.y, -1.0, 1.0));
     let edge = schlick_edge(dot(n, v));
     let f = mix(f0, vec3f(1.0), edge * (1.0 - m.emission.w));
-    let diffuse = m.albedo.rgb * (vec3f(1.0) - f) * (1.0 - m.albedo.w) * 0.48;
+    let diffuse = m.albedo.rgb * (1.0 - dielectric(m.surface.x)) * (1.0 - edge * (1.0 - m.emission.w)) * (1.0 - m.albedo.w) * 0.48;
     var color = diffuse + f * studio_room(az, el, slope(m.emission.w));
     if m.surface.y > 0.0 {
         let coat = studio_room(az, el, slope(m.surface.z));

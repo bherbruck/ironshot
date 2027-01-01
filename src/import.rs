@@ -2,11 +2,16 @@
 //! glTF supports PNG/JPEG material maps on TEXCOORD_0, authored tangents,
 //! transmission, IOR and volume absorption. Positive thickness selects volume
 //! attenuation over the actual traced distance. Thickness maps, vertex colors,
-//! alpha and morph targets are ignored by the static loader. Use
-//! [load_animated] for glTF node transform tracks. Skins and sparse
-//! accessors are unsupported.
+//! and alpha are ignored. Both loaders evaluate rest weights and skins.
+//! Use [load_animated] for node transforms, joint motion and morph weights.
+//! Morph deltas can be dense or sparse. Other accessors must be dense.
+//! A primitive supports up to 1024 morph targets and eight joint sets.
+//! The cumulative geometry and animation allocation budget is 128 MiB
+//! for WebAssembly and 512 MiB for native builds, separate from images.
 
+mod budget;
 mod buffers;
+mod deform;
 mod images;
 mod motion;
 mod obj;
@@ -63,12 +68,24 @@ pub fn load(path: impl AsRef<Path>) -> Result<Scene, ImportError> {
             Ok(scene)
         }
         "glb" | "gltf" => {
-            let doc = parse(&fs::read(path)?)?;
+            let doc = parse(&read_gltf(path)?)?;
             let root = directory(path);
             scene::import(doc, |uri, len| buffers::read(root, uri, len), Some(root))
         }
         _ => Err(ImportError::Format),
     }
+}
+
+fn read_gltf(path: &Path) -> Result<Vec<u8>, ImportError> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > budget::SOURCE_LIMIT as u64 {
+        return Err(ImportError::Invalid("glTF file is too large"));
+    }
+    let mut bytes = Vec::new();
+    file.take(budget::SOURCE_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn directory(path: &Path) -> &Path {
@@ -98,6 +115,9 @@ pub fn gltf_scene_with_buffers(
 }
 
 fn parse(bytes: &[u8]) -> Result<gltf::Gltf, ImportError> {
+    if bytes.len() > budget::SOURCE_LIMIT {
+        return Err(ImportError::Invalid("glTF file is too large"));
+    }
     // gltf 1.4 assumes the declared GLB length includes the 12-byte header
     // and the POSITION accessor exists when validating its min/max.
     if bytes.starts_with(b"glTF") {
@@ -110,6 +130,37 @@ fn parse(bytes: &[u8]) -> Result<gltf::Gltf, ImportError> {
     }
     let gltf::Gltf { document, blob } = gltf::Gltf::from_slice_without_validation(bytes)?;
     let raw = document.into_json();
+    if raw.nodes.len()
+        > if cfg!(target_arch = "wasm32") {
+            32_768
+        } else {
+            262_144
+        }
+        || raw.accessors.iter().any(|a| {
+            a.count.0 > 16_777_216
+                || a.sparse.as_ref().is_some_and(|s| {
+                    s.count.0 == 0
+                        || s.count.0 > a.count.0
+                        || s.indices.byte_offset.0 > budget::SOURCE_LIMIT as u64
+                        || s.values.byte_offset.0 > budget::SOURCE_LIMIT as u64
+                })
+                || a.byte_offset
+                    .is_some_and(|o| o.0 > budget::SOURCE_LIMIT as u64)
+        })
+        || raw
+            .buffers
+            .iter()
+            .any(|b| b.byte_length.0 > budget::SOURCE_LIMIT as u64)
+        || raw.buffer_views.iter().any(|v| {
+            v.byte_length.0 > budget::SOURCE_LIMIT as u64
+                || v.byte_offset
+                    .is_some_and(|o| o.0 > budget::SOURCE_LIMIT as u64)
+        })
+    {
+        return Err(ImportError::Invalid(
+            "glTF document exceeds geometry limits",
+        ));
+    }
     // Reject incompatible documents before any external resource resolution.
     if raw.asset.version != "2.0" {
         return Err(ImportError::Invalid("expected glTF 2.0"));

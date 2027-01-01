@@ -258,7 +258,10 @@ impl Material {
             lobe.distribution(half, nh) * lobe.visibility(view, nv) * lobe.visibility(light, nl)
         };
         let fresnel = self.f0().lerp(Vec3::ONE, edge);
-        let mut diffuse = (Vec3::ONE - fresnel) * self.albedo * ((1.0 - self.metallic) * FRAC_1_PI);
+        // Metallic blends conductor and dielectric BRDFs. Only the dielectric
+        // Fresnel term attenuates diffuse light in the nonconducting fraction.
+        let kd = (1.0 - dielectric(self.base_ior)) * (1.0 - edge);
+        let mut diffuse = self.albedo * (kd * (1.0 - self.metallic) * FRAC_1_PI);
         diffuse *= 1.0 - self.transmission;
         if self.subsurface > 0.0 {
             // Burley's local approximation to Hanrahan–Krueger scattering.
@@ -380,6 +383,24 @@ mod tests {
         ] {
             assert!(!mat.is_valid());
         }
+    }
+
+    #[test]
+    fn metallic_blends_the_two_endpoint_brdfs() {
+        let mut m = Material {
+            albedo: Vec3::new(0.93, 0.22, 0.03),
+            roughness: 0.4,
+            ..Default::default()
+        };
+        let l = Vec3::new(1., 0., 1.).normalize();
+        let dielectric = m.brdf(Vec3::Z, Vec3::Z, l);
+        m.metallic = 1.;
+        let metal = m.brdf(Vec3::Z, Vec3::Z, l);
+        m.metallic = 0.35;
+        assert!(
+            m.brdf(Vec3::Z, Vec3::Z, l)
+                .abs_diff_eq(dielectric.lerp(metal, 0.35), 1e-6)
+        );
     }
 
     #[test]

@@ -28,7 +28,11 @@ impl Shot {
         exposure: f32,
         angle: f32,
         floor: bool,
+        strength: f32,
     ) -> Result<(), String> {
+        if !(0.0..=8.0).contains(&strength) {
+            return Err("Invalid environment strength".into());
+        }
         if !(-4.0..=4.0).contains(&exposure) || !(-180.0..=180.0).contains(&angle) {
             return Err("Invalid exposure or rotation".into());
         }
@@ -56,7 +60,13 @@ impl Shot {
             "original" => {}
             "hdri" => {
                 let image = self.environment.clone().ok_or("Open an HDR file first.")?;
-                light.hdri = Some(image.with_rotation(yaw).map_err(|e| e.to_string())?.into());
+                light.hdri = Some(
+                    image
+                        .with_rotation(yaw)
+                        .and_then(|i| i.with_strength(strength))
+                        .map_err(|e| e.to_string())?
+                        .into(),
+                );
                 light.studio = None;
                 light.areas.clear();
                 light.ambient = Vec3::splat(0.02);
@@ -104,7 +114,9 @@ impl Shot {
         }
         if let Some(studio) = &mut light.studio {
             studio.rotation += yaw;
+            studio.intensity *= strength;
         }
+        light.ambient *= strength;
         for lamp in &mut light.lights {
             lamp.direction = rotate * lamp.direction;
         }
@@ -175,17 +187,18 @@ mod tests {
         shot.load_environment(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x40\x20\x81")
             .unwrap();
         assert!(shot.load_environment(b"invalid").is_err());
-        shot.look("original", "hdri", 0., 60., false).unwrap();
+        shot.look("original", "hdri", 0., 60., false, 2.25).unwrap();
         let image = shot.scene.lighting.hdri.as_ref().unwrap();
         assert_eq!(image.dimensions(), (1, 1));
         assert_eq!(image.rotation(), 60_f32.to_radians());
+        assert_eq!(image.strength(), 2.25);
     }
 
     #[test]
     fn floor_is_excluded_from_fit_and_hidden_below_the_model() {
         let mut shot = Shot::open("panel.obj", b"v 0 0 0\nv 1 0 0\nv 0 0 2\nf 1 2 3").unwrap();
         let camera = shot.sample(0., VIEW);
-        shot.look("steel", "softbox", 0., 30., true).unwrap();
+        shot.look("steel", "softbox", 0., 30., true, 1.).unwrap();
         let on_floor = shot.sample(0., VIEW);
         assert_eq!(on_floor.eye, camera.eye);
         assert_eq!(on_floor.target, camera.target);
@@ -210,7 +223,7 @@ mod tests {
         for preset in [
             "aluminum", "steel", "copper", "anodized", "plastic", "rubber", "glass",
         ] {
-            shot.look(preset, "warm", -0.2, 75., true).unwrap();
+            shot.look(preset, "warm", -0.2, 75., true, 1.).unwrap();
             shot.scene.validate().unwrap();
             assert_eq!(
                 shot.scene.instances.len(),
@@ -218,7 +231,8 @@ mod tests {
             );
         }
         assert_eq!(shot.scene.instances[0].material, Material::glass());
-        shot.look("original", "original", 0., 0., false).unwrap();
+        shot.look("original", "original", 0., 0., false, 1.)
+            .unwrap();
         assert_eq!(shot.scene.instances.len(), shot.original.instances.len());
         assert_eq!(shot.scene.instances[0].transform, pose);
         assert_eq!(shot.scene.lighting, shot.original.lighting);

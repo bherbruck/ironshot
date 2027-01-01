@@ -7,6 +7,8 @@ pub(super) struct Guide {
     pub depth: f32,
     pub slope: Vec2,
     pub tolerance: f32,
+    transmission: f32,
+    relief: bool,
 }
 
 impl Guide {
@@ -24,7 +26,19 @@ impl Guide {
     }
 }
 
-pub(super) fn guides(frame: &Frame, camera: &Camera, output: &mut [Guide]) {
+pub(super) fn guides(frame: &Frame, camera: &Camera, scene: &crate::Scene, output: &mut [Guide]) {
+    let surfaces: std::collections::HashMap<_, _> = scene
+        .instances
+        .iter()
+        .filter_map(|part| {
+            let t = part.material.transmission;
+            let relief = part
+                .textures
+                .as_ref()
+                .is_some_and(|maps| maps.normal.is_some());
+            (t > 0. || relief).then_some((part.id, (t, relief)))
+        })
+        .collect();
     let w = frame.width;
     let h = frame.height;
     let near = camera.near;
@@ -69,8 +83,11 @@ pub(super) fn guides(frame: &Frame, camera: &Camera, output: &mut [Guide]) {
                 _ => 0.,
             }
         };
+        let (transmission, relief) = surfaces.get(&id).copied().unwrap_or_default();
         *guide = Guide {
             depth: z,
+            transmission,
+            relief,
             slope: Vec2::new(slope(i % w, w, 1), slope(i / w, h, w)),
             tolerance: (pitch * 0.35)
                 .min(z * 0.01)
@@ -91,12 +108,18 @@ pub(super) fn filter(frame: &mut Frame, guides: &[Guide], scratch: &mut Vec<Vec3
     scratch.par_iter_mut().enumerate().for_each(|(i, out)| {
         let id = frame.ids[i];
         let center = frame.linear[i];
-        if id == 0 {
+        // Wider kernels erase intentional fine relief on normal-mapped
+        // surfaces. Keep the first 3x3 pass and skip the dilated passes.
+        if id == 0 || (pass > 0 && guides[i].relief && guides[i].transmission == 0.) {
             *out = center;
             return;
         }
         let x = i % w;
         let y = i / w;
+        // Refracted paths frequently contain a few bright samples and many
+        // dark ones. A narrow bilateral range would preserve both as edges.
+        // Widen it on the first passes only, retaining the geometric tests.
+        let sigma = sigma * (1. + guides[i].transmission * (3.0 / (1. + 2. * pass as f32)));
         let mut sum = center;
         let mut total = 1.0;
         for dy in -1isize..=1 {

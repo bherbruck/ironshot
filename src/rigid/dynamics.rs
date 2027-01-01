@@ -1,0 +1,276 @@
+//! Sequential impulses with accumulated Coulomb friction and separate
+//! positional correction, following Bloodshot's sim/rigid/solver.
+use super::{
+    Body, Mat3, Quat, RigidError, Vec3, World,
+    collision::{self, Bounds, Contact},
+};
+
+#[derive(Clone, Copy)]
+struct Mobility {
+    mass_inv: f32,
+    inertia_inv: Mat3,
+}
+
+impl Mobility {
+    const FIXED: Self = Self {
+        mass_inv: 0.,
+        inertia_inv: Mat3::ZERO,
+    };
+
+    fn new(body: Body) -> Self {
+        let basis = Mat3::from_quat(body.rotation);
+        Self {
+            mass_inv: body.mass.recip(),
+            inertia_inv: basis * Mat3::from_diagonal(body.inertia().recip()) * basis.transpose(),
+        }
+    }
+}
+
+pub(super) fn events(world: &World, state: &mut [Body], tick: u64) {
+    for (body, initial) in state.iter_mut().zip(&world.bodies) {
+        if tick == 0 {
+            body.velocity = Vec3::ZERO;
+            body.angular_velocity = Vec3::ZERO;
+        }
+        if body.mass > 0. && world.tick(body.release) == u128::from(tick) {
+            body.velocity = initial.velocity;
+            body.angular_velocity = initial.angular_velocity;
+        }
+    }
+    for kick in &world.impulses {
+        if world.tick(kick.time) != u128::from(tick) {
+            continue;
+        }
+        let b = &mut state[kick.body];
+        let r = b.rotation * kick.offset;
+        b.velocity += kick.impulse / b.mass;
+        b.angular_velocity += Mobility::new(*b).inertia_inv * r.cross(kick.impulse);
+    }
+}
+
+fn advance(body: &mut Body, gravity: Vec3, dt: f32) {
+    body.position += (body.velocity + gravity * (0.5 * dt)) * dt;
+    body.velocity += gravity * dt;
+    // In free flight angular momentum, rather than angular velocity,
+    // is fixed in world space for an asymmetric solid.
+    let q = body.rotation;
+    let inertia = body.inertia();
+    let momentum = q * (inertia * (q.conjugate() * body.angular_velocity));
+    let spin = |r: Quat| r * ((r.conjugate() * momentum) / inertia);
+    let mid = Quat::from_scaled_axis(body.angular_velocity * (0.5 * dt)) * q;
+    body.rotation = (Quat::from_scaled_axis(spin(mid) * dt) * q).normalize();
+    body.angular_velocity = spin(body.rotation);
+}
+
+#[derive(Default, Clone, Copy)]
+struct Velocity {
+    linear: Vec3,
+    angular: Vec3,
+}
+
+impl Velocity {
+    fn at(self, r: Vec3) -> Vec3 {
+        self.linear + self.angular.cross(r)
+    }
+    fn apply(&mut self, m: Mobility, r: Vec3, j: Vec3) {
+        self.linear += j * m.mass_inv;
+        self.angular += m.inertia_inv * r.cross(j);
+    }
+}
+
+struct Constraint {
+    a: usize,
+    b: usize,
+    ra: Vec3,
+    rb: Vec3,
+    normal: Vec3,
+    normal_mass: f32,
+    bounce: f32,
+    friction: f32,
+    correction: f32,
+    accumulated: f32,
+    tangent: Vec3,
+    split: f32,
+}
+
+impl Constraint {
+    fn new(hit: Contact, body: &[Body], m: &[Mobility], v: &[Velocity], dt: f32) -> Self {
+        let Contact {
+            a,
+            b,
+            normal,
+            point,
+            depth,
+        } = hit;
+        let ra = point - body[a].position;
+        let rb = point - body[b].position;
+        let closing = (v[b].at(rb) - v[a].at(ra)).dot(normal);
+        let bounce = if closing > 0.5 {
+            closing * body[a].restitution.max(body[b].restitution)
+        } else {
+            0.
+        };
+        let mut c = Self {
+            a,
+            b,
+            ra,
+            rb,
+            normal,
+            bounce,
+            normal_mass: 0.,
+            friction: (body[a].friction * body[b].friction).sqrt(),
+            correction: 0.65 * (depth - 1e-5).max(0.) / dt,
+            accumulated: 0.,
+            tangent: Vec3::ZERO,
+            split: 0.,
+        };
+        c.normal_mass = c.effective_mass(m, normal);
+        c
+    }
+
+    fn effective_mass(&self, m: &[Mobility], axis: Vec3) -> f32 {
+        let term = |i: usize, r: Vec3| {
+            let arm = r.cross(axis);
+            m[i].mass_inv + arm.dot(m[i].inertia_inv * arm)
+        };
+        (term(self.a, self.ra) + term(self.b, self.rb)).recip()
+    }
+
+    fn relative(&self, v: &[Velocity]) -> Vec3 {
+        v[self.a].at(self.ra) - v[self.b].at(self.rb)
+    }
+
+    fn impulse(&self, v: &mut [Velocity], m: &[Mobility], j: Vec3) {
+        v[self.a].apply(m[self.a], self.ra, j);
+        v[self.b].apply(m[self.b], self.rb, -j);
+    }
+
+    fn solve(&mut self, v: &mut [Velocity], pseudo: &mut [Velocity], m: &[Mobility]) {
+        let n = self.normal;
+        let change = (self.bounce - self.relative(v).dot(n)) * self.normal_mass;
+        let total = (self.accumulated + change).max(0.);
+        self.impulse(v, m, n * (total - self.accumulated));
+        self.accumulated = total;
+
+        // Project the total tangential impulse onto a disk, so friction
+        // capacity is independent of the chosen tangent basis.
+        let speed = self.relative(v);
+        let slide = speed - n * speed.dot(n);
+        if let Some(t) = slide.try_normalize() {
+            let desired = self.tangent - slide * self.effective_mass(m, t);
+            let limited = desired.clamp_length_max(self.friction * total);
+            self.impulse(v, m, limited - self.tangent);
+            self.tangent = limited;
+        }
+
+        // Resolve overlap without injecting translational or rotational
+        // kinetic energy. Pseudo velocities are discarded at tick end.
+        let change = (self.correction - self.relative(pseudo).dot(n)) * self.normal_mass;
+        let total = (self.split + change).max(0.);
+        self.impulse(pseudo, m, n * (total - self.split));
+        self.split = total;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Scratch {
+    mobility: Vec<Mobility>,
+    velocity: Vec<Velocity>,
+    pseudo: Vec<Velocity>,
+    bounds: Vec<Bounds>,
+    contacts: Vec<Contact>,
+    constraints: Vec<Constraint>,
+}
+
+impl Scratch {
+    pub fn step(
+        &mut self,
+        world: &World,
+        bodies: &mut [Body],
+        tick: u64,
+    ) -> Result<(), RigidError> {
+        let dt = 1. / f32::from(world.ticks_per_second);
+        self.mobility.clear();
+        self.velocity.clear();
+        self.pseudo.clear();
+        for body in bodies.iter_mut() {
+            let free = body.mass > 0. && u128::from(tick) >= world.tick(body.release);
+            if free {
+                advance(body, world.gravity, dt);
+            }
+            if !body.finite() {
+                return Err(RigidError::Diverged);
+            }
+            self.mobility.push(if free {
+                Mobility::new(*body)
+            } else {
+                Mobility::FIXED
+            });
+            self.velocity.push(Velocity {
+                linear: body.velocity,
+                angular: body.angular_velocity,
+            });
+            self.pseudo.push(Velocity::default());
+        }
+        self.detect(world, bodies);
+        self.constraints.clear();
+        self.constraints.extend(
+            self.contacts
+                .iter()
+                .map(|&c| Constraint::new(c, bodies, &self.mobility, &self.velocity, dt)),
+        );
+        for _ in 0..world.iterations {
+            for c in &mut self.constraints {
+                c.solve(&mut self.velocity, &mut self.pseudo, &self.mobility);
+            }
+        }
+        for (i, body) in bodies.iter_mut().enumerate() {
+            if self.mobility[i].mass_inv == 0. {
+                continue;
+            }
+            body.velocity = self.velocity[i].linear;
+            body.angular_velocity = self.velocity[i].angular;
+            body.position += self.pseudo[i].linear * dt;
+            body.rotation =
+                (Quat::from_scaled_axis(self.pseudo[i].angular * dt) * body.rotation).normalize();
+        }
+        events(world, bodies, tick + 1);
+        if bodies.iter().any(|b| !b.finite()) {
+            return Err(RigidError::Diverged);
+        }
+        Ok(())
+    }
+
+    fn detect(&mut self, world: &World, bodies: &[Body]) {
+        let count = world.bodies.len();
+        self.bounds.clear();
+        self.contacts.clear();
+        for (i, &body) in bodies[..count].iter().enumerate() {
+            let bounds = Bounds::new(i, body);
+            if let Some(floor) = world.floor
+                && self.mobility[i].mass_inv > 0.
+                && bounds.min.y <= floor.height
+            {
+                collision::floor(i, count, body, floor.height, &mut self.contacts);
+            }
+            self.bounds.push(bounds);
+        }
+        // Sweep along X, with insertion index as a deterministic tie-breaker.
+        self.bounds
+            .sort_unstable_by(|a, b| a.min.x.total_cmp(&b.min.x).then(a.index.cmp(&b.index)));
+        for (i, a) in self.bounds.iter().enumerate() {
+            for b in &self.bounds[i + 1..] {
+                if b.min.x > a.max.x {
+                    break;
+                }
+                if a.max.y < b.min.y || a.max.z < b.min.z || b.max.y < a.min.y || b.max.z < a.min.z
+                {
+                    continue;
+                }
+                if self.mobility[a.index].mass_inv + self.mobility[b.index].mass_inv > 0. {
+                    collision::pair(a.index, b.index, bodies, &mut self.contacts);
+                }
+            }
+        }
+    }
+}

@@ -5,7 +5,7 @@ struct Globals {
     ambient: vec4f, studio: vec4f, background: vec4f,
     counts: vec4u, // lights, nodes, bounces, seed
     image: vec4u,  // width, height, first path, paths this dispatch
-    panorama: vec4f, mean:vec4f,
+    panorama: vec4f, sampling:vec4u,
 }
 struct Material { albedo: vec4f, emission: vec4f, surface: vec4f, axis: vec4f, medium: vec4f }
 struct Object { material: Material, glass: vec4f, keys: vec4u, maps:vec4u }

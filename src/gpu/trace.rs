@@ -8,10 +8,12 @@
 //! The CPU builds a world-space BVH on scene changes. Camera-only changes
 //! reuse it. Glass supports nested closed solids with consistently oriented
 //! normals, GGX transmission, absorption and homogeneous volume scattering.
-//! Rectangular lights use multiple importance sampling. HDR environments
-//! use RGBE storage and are sampled along the scattered path.
+//! Rectangular lights and RGBE panoramas combine direct light samples with
+//! scattered directions via the power heuristic. The dome distribution
+//! accounts for the solid angle of each texel, including at the poles.
 
 mod atlas;
+mod importance;
 mod pipeline;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -221,7 +223,12 @@ impl GpuPathTracer {
             self.reset();
         }
         if self.world.as_ref().is_none_or(|w| !w.matches(scene)) {
-            self.world = Some(World::new(&self.device, scene)?);
+            self.world = Some(World::new(
+                &self.device,
+                &self.queue,
+                scene,
+                self.world.as_ref(),
+            )?);
             self.reset();
         }
         if self

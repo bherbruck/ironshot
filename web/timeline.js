@@ -93,7 +93,7 @@ class IdleTrace {
     this.samples = 0;
   }
 
-  start(limit, refine, report, failed) {
+  start(limit, refine, report, failed, delay = 280) {
     this.cancel();
     if (!limit) return;
     const tick = () => {
@@ -111,6 +111,14 @@ class IdleTrace {
     };
     this.#timer = setTimeout(() => {
       this.#raf = requestAnimationFrame(tick);
-    }, 280);
+    }, delay);
   }
+}
+
+// Match viewport framing and respect the WebGPU accumulation buffer budget.
+function outputSize(width, height, edge) {
+  const scale = Math.min(edge / Math.max(width, height), Math.sqrt(8388608 / (width * height)));
+  const w = Math.max(1, Math.round(width * scale));
+  const h = Math.max(1, Math.round(height * scale));
+  return [w, Math.min(h, Math.floor(8388608 / w))];
 }

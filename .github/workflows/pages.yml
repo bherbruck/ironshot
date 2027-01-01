@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - dist/ironshot.html
+      - docs/compare/**
       - .github/workflows/pages.yml
   workflow_dispatch:
 
@@ -31,7 +32,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Stage the self-contained viewer
-        run: install -D -m 644 dist/ironshot.html site/index.html
+        run: |
+          install -D -m 644 dist/ironshot.html site/index.html
+          cp -R docs/compare site/compare
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
           path: site

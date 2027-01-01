@@ -162,7 +162,8 @@ impl Lighting {
             .f0()
             .lerp(Vec3::ONE, edge * (1.0 - material.roughness));
         let diffuse = material.albedo
-            * (Vec3::ONE - f)
+            * (1. - dielectric(material.base_ior))
+            * (1. - edge * (1. - material.roughness))
             * (1.0 - material.metallic)
             * (1.0 - material.transmission);
         let mirror = hdri.radiance(dir);

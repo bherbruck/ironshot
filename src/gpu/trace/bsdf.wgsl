@@ -48,7 +48,7 @@ fn evaluate(m:Material,b:Lobe,l:vec3f)->Evaluation {
     }
     let edge=schlick_edge(vh);
     let fresnel=mix(b.f0,vec3f(1.),edge);
-    var diffuse=(vec3f(1.)-fresnel)*m.albedo.rgb*((1.-m.albedo.w)*INV_PI);
+    var diffuse=(1.-dielectric(m.surface.x))*(1.-edge)*m.albedo.rgb*((1.-m.albedo.w)*INV_PI);
     if m.medium.x>0. {
         let grazing=m.emission.w*vh*vh;
         let back=(1.+(grazing-1.)*schlick_edge(v.z))*(1.+(grazing-1.)*schlick_edge(l.z));

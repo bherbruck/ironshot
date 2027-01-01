@@ -1,6 +1,6 @@
 //! World-space BVH serialized in depth-first order. Internal nodes carry
 //! an escape index, so traversal requires no fixed-size stack in WGSL.
-use super::{GpuError, atlas::Atlas};
+use super::{GpuError, atlas::Atlas, importance::Distribution};
 use crate::Scene;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
@@ -92,6 +92,7 @@ pub(super) struct World {
     pub lights: Buffer,
     pub atlas: Buffer,
     pub dome: Buffer,
+    pub distribution: Distribution,
     pub node_count: u32,
 }
 
@@ -164,7 +165,12 @@ impl World {
                 })
     }
 
-    pub fn new(device: &Device, scene: &Scene) -> Result<Self, GpuError> {
+    pub fn new(
+        device: &Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        previous: Option<&Self>,
+    ) -> Result<Self, GpuError> {
         let mut triangles = Vec::new();
         let mut objects = Vec::new();
         let limit = device.limits().max_storage_buffer_binding_size as usize;
@@ -238,16 +244,28 @@ impl World {
             u: l.u.extend(0.).into(),
             v: l.v.extend(0.).into(),
         }));
-        let mut dome = Vec::new();
-        if let Some(hdri) = &scene.lighting.hdri {
-            if hdri.pixels().len() > limit / 4 {
-                return Err(GpuError::Limit("HDR panorama"));
-            }
-            dome.extend(hdri.pixels().iter().copied().map(rgbe));
-        }
+        // Rebuilding an animated assembly's BVH must not re-upload a
+        // potentially much larger static panorama or rebuild its CDFs.
+        let sky = &scene.lighting.hdri;
+        let (dome, distribution) =
+            if let Some(old) = previous.filter(|w| same(&w.scene.lighting.hdri, sky)) {
+                (old.dome.clone(), old.distribution.clone())
+            } else {
+                let mut pixels = Vec::new();
+                if let Some(hdri) = sky {
+                    if hdri.pixels().len() > limit / 4 {
+                        return Err(GpuError::Limit("HDR panorama"));
+                    }
+                    pixels.extend(hdri.pixels().iter().copied().map(rgbe));
+                }
+                let buffer = upload(device, "trace HDR dome", &pixels)?;
+                drop(pixels);
+                (buffer, Distribution::new(device, queue, sky.as_deref())?)
+            };
         Ok(Self {
+            distribution,
             atlas: upload(device, "trace texture atlas", &atlas.data)?,
-            dome: upload(device, "trace HDR dome", &dome)?,
+            dome,
             scene: scene.clone(),
             nodes: upload(device, "trace BVH", &nodes)?,
             node_count: nodes.len() as u32,

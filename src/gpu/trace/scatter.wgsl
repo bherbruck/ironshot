@@ -20,7 +20,7 @@ fn sample_disk() -> vec2f {
 fn peak(v: vec3f) -> f32 { return max(v.x,max(v.y,v.z)); }
 
 fn environment(d: vec3f) -> vec3f {
-    var sky = globals.ambient.rgb + panorama(d);
+    var sky = globals.ambient.rgb;
     if globals.studio.x > 0. {
         var angle = 0.;
         if d.x != 0. || d.z != 0. { angle = atan2(d.x,d.z); }

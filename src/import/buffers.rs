@@ -3,7 +3,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gltf::{Document, buffer::Source};
 use std::{fs, io::Read, path::Path};
 
-const BUFFER_LIMIT: usize = 512 * 1024 * 1024;
+const BUFFER_LIMIT: usize = super::budget::SOURCE_LIMIT;
 
 pub(super) fn resolve(
     doc: &Document,
@@ -16,7 +16,7 @@ pub(super) fn resolve(
         let len = buffer.length();
         remaining = remaining
             .checked_sub(len)
-            .ok_or(Invalid("glTF buffers exceed 512 MiB"))?;
+            .ok_or(Invalid("glTF buffers exceed the size limit"))?;
         let mut bytes = match buffer.source() {
             Source::Bin => blob.take().ok_or(Invalid("missing GLB binary chunk"))?,
             Source::Uri(uri)

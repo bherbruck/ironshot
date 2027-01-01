@@ -23,7 +23,7 @@ struct Globals {
     counts: [u32; 4],
     image: [u32; 4],
     panorama: [f32; 4],
-    mean: [f32; 4],
+    sampling: [u32; 4],
 }
 
 impl Globals {
@@ -74,10 +74,7 @@ impl Globals {
                 let (w, h) = d.dimensions();
                 [w as f32, h as f32, d.rotation(), d.strength()]
             }),
-            mean: light
-                .hdri
-                .as_ref()
-                .map_or([0.; 4], |d| d.mean().extend(0.).into()),
+            sampling: [u32::from(world.distribution.enabled), 0, 0, 0],
         }
     }
 }
@@ -106,6 +103,8 @@ impl Pipelines {
                     include_str!("glass.wgsl"),
                     "\n",
                     include_str!("cards.wgsl"),
+                    "\n",
+                    include_str!("importance.wgsl"),
                     "\n",
                     include_str!("integrate.wgsl")
                 )
@@ -194,6 +193,10 @@ impl Pipelines {
                     entry(6, &image.picks),
                     entry(9, &world.atlas),
                     entry(10, &world.dome),
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(&world.distribution.view),
+                    },
                 ],
             });
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

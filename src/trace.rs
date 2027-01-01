@@ -5,8 +5,10 @@
 //! All sample accumulation takes place before exposure and tone mapping.
 //!
 //! The path tracer combines anisotropic GGX sampling with direct samples
-//! of rectangular lights and HDR environments. Light cards are visible in
-//! reflections and do not block other sources. Camera misses use the backdrop.
+//! of rectangular lights, HDR environments and two-sided emissive meshes.
+//! Emissive triangles block other lights and cast shadows. Analytic cards
+//! are visible in reflections and do not block other sources. Camera misses
+//! use the backdrop. Even zero-bounce renders sample direct mesh lighting.
 //!
 //! For glass and participating media use closed, consistently wound shells.
 //! Set [Material::transmission](crate::Material::transmission) to one,
@@ -17,12 +19,14 @@
 
 mod bvh;
 mod dielectric;
+mod emitters;
 mod sampling;
 mod transport;
 
 use crate::{Camera, Frame, Scene};
 use bvh::Ray;
 pub use bvh::{Bvh, BvhStats};
+use emitters::Emitters;
 use glam::{Vec2, Vec3};
 use rayon::{iter::Either, prelude::*};
 use sampling::Sample;
@@ -100,6 +104,7 @@ impl PathTracer {
         PreparedScene {
             scene,
             bvh: Cow::Owned(Bvh::new(scene)),
+            emitters: Emitters::new(scene),
             settings: *self,
         }
     }
@@ -110,6 +115,7 @@ impl PathTracer {
         PreparedScene {
             scene,
             bvh: Cow::Borrowed(bvh),
+            emitters: Emitters::new(scene),
             settings: *self,
         }
     }
@@ -135,6 +141,7 @@ impl PathTracer {
 pub struct PreparedScene<'s> {
     scene: &'s Scene,
     bvh: Cow<'s, Bvh>,
+    emitters: Emitters,
     settings: PathTracer,
 }
 
@@ -220,6 +227,7 @@ impl<'s> PreparedScene<'s> {
         previous: Option<&mut [Vec3]>,
     ) -> u64 {
         let width = frame.width;
+        let height = frame.height;
         let aspect = frame.aspect();
         let vp = camera.view_projection(aspect);
         let rays = camera.rays(aspect);
@@ -279,7 +287,16 @@ impl<'s> PreparedScene<'s> {
                         let jitter = if self.settings.samples <= 1 {
                             Vec2::splat(0.5)
                         } else {
-                            sample.pair(0)
+                            // Separable tent filter matching the GPU film footprint.
+                            // Truncate and renormalize the CDF where the tent crosses the film.
+                            let crop = |edge: bool| if edge { 0.125 } else { 0. };
+                            let x = pixel % width;
+                            let y = pixel / width;
+                            let lo = Vec2::new(crop(x == 0), crop(y == 0));
+                            let hi =
+                                Vec2::ONE - Vec2::new(crop(x + 1 == width), crop(y + 1 == height));
+                            let d = (lo + sample.pair(0) * (hi - lo)) * 2. - Vec2::ONE;
+                            Vec2::splat(0.5) + d.signum() * d.abs().map(|v| 1. - (1. - v).sqrt())
                         };
                         let disk = if camera.lens_radius > 0.0 {
                             sample.disk(2)

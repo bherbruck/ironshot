@@ -13,6 +13,7 @@
   const quality = $("quality");
   let preferredSamples = quality.value;
   const progress = $("progress");
+  let renderingStill = false;
   let engine,
     device,
     timeline,
@@ -31,6 +32,7 @@
   }
   function queueDraw() {
     trace.cancel();
+    if (renderingStill) exportState(false);
     progress.hidden = true;
     if (!raf) raf = requestAnimationFrame(render);
   }
@@ -73,12 +75,21 @@
           : "Path tracing requires a WebGPU device."
         : quality.disabled
           ? "Path tracing is unavailable on this device."
-          : "Pause to refine. Export PNG saves the current sample count.";
+          : "Pause to refine. Larger PNGs render to the selected sample count.";
     if (kind === "gpu" && quality.disabled) console.warn("Path tracing", device.trace_error());
-    showGlassOption();
+    syncTracingControls();
   }
-  function showGlassOption() {
+  function syncTracingControls() {
     const enabled = !quality.disabled && Number(quality.value) > 0;
+    $("bounces").disabled = !enabled;
+    const lensEnabled = enabled && $("projection").selectedIndex === 0;
+    for (const id of ["aperture", "focus", "pickFocus"]) $(id).disabled = !lensEnabled;
+    $("lensHelp").textContent = !enabled
+      ? "Enable WebGPU path tracing for lens and bounce controls."
+      : !lensEnabled
+        ? "Choose Perspective for depth of field."
+        : "Aperture diameter and focus distance are relative to the camera’s distance from the model center.";
+    viewport.classList.remove("picking");
     const finish = $("finish");
     finish.querySelector('[value="glass"]').disabled = !enabled;
     if (!enabled && finish.value === "glass") {
@@ -88,6 +99,7 @@
   }
   function applyLook() {
     $("degrees").value = $("angle").value + "°";
+    $("gain").value = Number($("strength").value).toFixed(2) + "×";
     $("stops").value = Number($("ev").value).toFixed(1) + " EV";
     try {
       engine.look(
@@ -96,6 +108,7 @@
         Number($("ev").value),
         Number($("angle").value),
         $("floor").checked,
+        Number($("strength").value),
       );
       document.body.toggleAttribute(
         "data-bright",
@@ -106,6 +119,32 @@
       notify(error);
     }
   }
+  function optics() {
+    $("diameter").value = Number($("aperture").value) ? $("aperture").value + "%" : "Off";
+    $("distance").value = $("focus").value + "%";
+    $("depth").value = $("bounces").value;
+  }
+  function pickFocus(event) {
+    if (!viewport.classList.contains("picking") || event.button !== 0) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    viewport.classList.remove("picking");
+    const rect = viewport.getBoundingClientRect();
+    const distance = engine.focus_at(
+      rect.width / rect.height,
+      (event.clientX - rect.left) / rect.width,
+      (event.clientY - rect.top) / rect.height,
+    );
+    if (distance === undefined) {
+      notify("No model surface at that point.");
+      return;
+    }
+    $("focus").value = distance * 100;
+    if (Number($("aperture").value) === 0) $("aperture").value = "2";
+    optics();
+    notify("Focus set to " + $("distance").value + " of the model distance.");
+    queueDraw();
+  }
   function reportSamples(samples, limit) {
     progress.hidden = false;
     progress.value =
@@ -115,13 +154,32 @@
   function traceFailed(error) {
     console.warn("Path tracing stopped", error);
     quality.value = preferredSamples = "0";
-    showGlassOption();
+    syncTracingControls();
     notify("Switched to preview. " + error);
     queueDraw();
   }
   function disableGpu() {
     backend.options[0].disabled = true;
     useBackend("cpu");
+  }
+  function pose(aspect) {
+    engine.pose(
+      timeline.frame / timeline.length,
+      aspect,
+      orbit.yaw,
+      orbit.pitch,
+      orbit.zoom,
+      $("projection").selectedIndex === 1,
+    );
+    if (!$("aperture").disabled) {
+      engine.lens(Number($("aperture").value) / 100, Number($("focus").value) / 100);
+    }
+    if (!$("bounces").disabled) device.bounces(Number($("bounces").value));
+  }
+  function paintCpu(width, height) {
+    if (cpu.width !== width) cpu.width = width;
+    if (cpu.height !== height) cpu.height = height;
+    cpu.getContext("2d", { alpha: false }).putImageData(engine.pixels(width, height), 0, 0);
   }
   function draw(exporting = false) {
     const w = Math.max(1, viewport.clientWidth),
@@ -137,14 +195,7 @@
     );
     const width = Math.max(1, Math.round(w * density)),
       height = Math.max(1, Math.round(h * density));
-    engine.pose(
-      timeline.frame / timeline.length,
-      w / h,
-      orbit.yaw,
-      orbit.pitch,
-      orbit.zoom,
-      $("projection").selectedIndex === 1,
-    );
+    pose(w / h);
     if (active === "gpu") {
       try {
         device.draw(engine, width, height);
@@ -163,9 +214,7 @@
         return draw(exporting);
       }
     } else {
-      if (cpu.width !== width) cpu.width = width;
-      if (cpu.height !== height) cpu.height = height;
-      cpu.getContext("2d", { alpha: false }).putImageData(engine.pixels(width, height), 0, 0);
+      paintCpu(width, height);
     }
     seek.value = timeline.frame;
     seek.parentElement.style.setProperty(
@@ -193,6 +242,10 @@
     current = name;
     scene.value = name;
     $("appearance").reset();
+    $("optics").reset();
+    optics();
+    $("gain").value = "1.00×";
+    viewport.classList.remove("picking");
     $("environment").disabled = true;
     $("environment").textContent = "HDR panorama";
     document.body.removeAttribute("data-bright");
@@ -238,8 +291,70 @@
       $("file").value = "";
     }
   }
+  function stillSize() {
+    const edge = Number($("resolution").value);
+    const size = outputSize(
+      Math.max(1, viewport.clientWidth),
+      Math.max(1, viewport.clientHeight),
+      edge,
+    );
+    $("imageSize").hidden = !edge;
+    $("imageSize").textContent = size.join(" × ") + " px";
+    return size;
+  }
+  function exportState(busy) {
+    renderingStill = busy;
+    document.body.toggleAttribute("data-exporting", busy);
+    const button = $("export");
+    button.classList.toggle("busy", busy);
+    const label = busy ? "Cancel render" : "Export PNG";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.querySelector("span").textContent = label;
+  }
+  function renderStill() {
+    $("notice").hidden = true;
+    toggle(false);
+    cancelAnimationFrame(raf);
+    raf = 0;
+    const [width, height] = stillSize();
+    pose(width / height);
+    if (active === "gpu" && Number(quality.value)) {
+      // Reuse the viewport surface at output resolution. A control change
+      // cancels the job before any partial file can be downloaded.
+      exportState(true);
+      const report = (count, limit) => {
+        progress.hidden = false;
+        progress.value = `PNG · ${width} × ${height} · ${count} / ${limit} spp`;
+        progress.style.setProperty("--ratio", count / limit);
+        if (count === limit) {
+          download();
+          queueDraw();
+        }
+      };
+      const limit = Number(quality.value);
+      report(0, limit);
+      trace.start(
+        limit,
+        () => device.refine(engine, width, height),
+        report,
+        (error) => {
+          notify("Could not render this PNG. " + error);
+          queueDraw();
+        },
+        0,
+      );
+      return;
+    }
+    if (active === "gpu") device.draw(engine, width, height);
+    else paintCpu(width, height);
+    download();
+    queueDraw();
+  }
   function save() {
     try {
+      if (renderingStill) return queueDraw();
+      if (Number($("resolution").value)) return renderStill();
       if (active === "gpu" && trace.samples > 0) {
         // Present the existing accumulation again in the same task as toBlob.
         device.snapshot(engine, gpu.width, gpu.height);
@@ -247,27 +362,31 @@
         toggle(false);
         draw(true);
       }
-      const canvas = active === "gpu" ? gpu : cpu;
-      const filename =
-        (current === "local" ? localModel.name.split(".").slice(0, -1).join(".") : current) +
-        "-" +
-        pad(timeline.frame) +
-        ".png";
-      // Request the snapshot before WebGPU presents and releases the texture.
-      canvas.toBlob((blob) => {
-        if (!blob) {
-          notify("This browser could not export the canvas.");
-          return;
-        }
-        const a = document.createElement("a");
-        a.download = filename;
-        a.href = URL.createObjectURL(blob);
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-      }, "image/png");
+      download();
     } catch (e) {
-      failure(e);
+      notify("Could not export this frame. " + e);
+      queueDraw();
     }
+  }
+  function download() {
+    const canvas = active === "gpu" ? gpu : cpu;
+    const filename =
+      (current === "local" ? localModel.name.split(".").slice(0, -1).join(".") : current) +
+      "-" +
+      pad(timeline.frame) +
+      ".png";
+    // Request the snapshot before WebGPU presents and releases the texture.
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        notify("This browser could not export the canvas.");
+        return;
+      }
+      const a = document.createElement("a");
+      a.download = filename;
+      a.href = URL.createObjectURL(blob);
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+    }, "image/png");
   }
   try {
     await wasm_bindgen({
@@ -287,10 +406,32 @@
     $("fitView").onclick = () => orbit.reset();
     $("in").onclick = () => orbit.zoomBy(1.25);
     $("out").onclick = () => orbit.zoomBy(0.8);
-    $("projection").onchange = queueDraw;
+    $("projection").onchange = () => {
+      syncTracingControls();
+      queueDraw();
+    };
+    $("resolution").onchange = () => {
+      if (renderingStill) queueDraw();
+      stillSize();
+    };
+    $("tune").onclick = () => {
+      $("optics").hidden = !$("optics").hidden;
+      $("tune").setAttribute("aria-expanded", String(!$("optics").hidden));
+    };
+    $("optics").oninput = () => {
+      optics();
+      queueDraw();
+    };
+    $("pickFocus").onclick = () => {
+      toggle(false);
+      $("studio").open = false;
+      viewport.classList.add("picking");
+      notify("Click a model surface to focus. Escape cancels.");
+    };
+    viewport.addEventListener("pointerdown", pickFocus, { capture: true });
     quality.onchange = () => {
       preferredSamples = quality.value;
-      showGlassOption();
+      syncTracingControls();
       queueDraw();
     };
     $("appearance").oninput = applyLook;
@@ -315,10 +456,13 @@
     };
     $("restore").onclick = () => {
       $("appearance").reset();
+      $("optics").reset();
+      optics();
       applyLook();
     };
     document.addEventListener("pointerdown", (event) => {
       if (!$("studio").contains(event.target)) $("studio").open = false;
+      if (!viewport.contains(event.target)) viewport.classList.remove("picking");
     });
     backend.onchange = () => {
       useBackend(backend.value);
@@ -349,6 +493,12 @@
       }
     };
     window.addEventListener("keydown", (e) => {
+      if (e.code === "Escape" && (renderingStill || viewport.classList.contains("picking"))) {
+        viewport.classList.remove("picking");
+        $("notice").hidden = true;
+        queueDraw();
+        return;
+      }
       if (e.code === "Escape" && $("studio").open) {
         $("studio").open = false;
         $("studio").querySelector("summary").focus();
@@ -386,7 +536,10 @@
       $("drop").hidden = true;
       openModel(e.dataTransfer.files[0]);
     });
-    new ResizeObserver(queueDraw).observe(viewport);
+    new ResizeObserver(() => {
+      stillSize();
+      queueDraw();
+    }).observe(viewport);
     if (navigator.gpu) {
       try {
         const timeout = new Promise((_, reject) =>

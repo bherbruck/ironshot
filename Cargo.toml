@@ -17,8 +17,9 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:anyhow", "dep:gif", "dep:png", "dep:exr", "import"]
-import = ["dep:gltf", "dep:base64", "dep:image"]
+cli = ["dep:clap", "dep:gif", "dep:png", "cycles"]
+cycles = ["import", "dep:anyhow", "dep:exr", "dep:tempfile"]
+import = ["dep:gltf", "dep:base64", "dep:image", "dep:serde_json"]
 
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
 
@@ -30,6 +31,8 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", features = ["HtmlCanvasElement","CanvasRenderingContext2d","ImageData"], optional = true }
 
 [dependencies]
+tempfile = { version = "3", optional = true }
+serde_json = { version = "1", optional = true }
 wgpu = { version = "30", default-features = false, features = ["std","dx12","metal","vulkan","wgsl"], optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 pollster = { version = "0.4", optional = true }

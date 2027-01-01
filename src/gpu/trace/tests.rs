@@ -159,7 +159,7 @@ fn hdr_environment_and_texture_maps_are_linear() {
         roughness: 0.01,
         ..Material::default()
     };
-    // Test the analytic terminal estimate without Monte Carlo variance.
+    // A terminal BSDF visibility sample should still resolve the mirror.
     tracer.bounces = 0;
     tracer
         .render_progressive(&scene, &camera, &mut frame)
@@ -200,8 +200,18 @@ fn mirror_reflects_a_skew_card_without_double_counting_it() {
     let mut frame = Frame::new(35, 35).unwrap();
     frame.enable_linear();
     tracer.render_frame(&scene, &camera, &mut frame).unwrap();
-    let mirror = frame.linear().unwrap()[35 * 17 + 17];
+    // All of these rays see the same uniform light. Average the constant
+    // footprint so a single rare near-specular card sample cannot dominate.
+    let mirror = (14..=20)
+        .flat_map(|y| (14..=20).map(move |x| 35 * y + x))
+        .map(|i| frame.linear().unwrap()[i])
+        .sum::<Vec3>()
+        / 49.;
     assert!(mirror.abs_diff_eq(white, 0.02), "{mirror}");
+    // Also verify convergence of the single center pixel.
+    tracer.samples = 512;
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    assert!(frame.linear().unwrap()[35 * 17 + 17].abs_diff_eq(white, 0.02));
     scene.lighting.areas[0].v *= -1.;
     tracer
         .render_progressive(&scene, &camera, &mut frame)
@@ -256,4 +266,84 @@ fn nested_glass_tracks_each_distance_and_samples_volume_scattering() {
     assert_eq!(tracer.accumulated_samples(), 16);
     let avg = frame.linear().unwrap().iter().copied().sum::<Vec3>() / 63.;
     assert!(avg.max_element() < 0.01, "{avg}");
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn concentrated_panorama_converges_faster_than_bsdf_only() {
+    use std::f32::consts::PI;
+    let (mut scene, mut camera) = panel_scene();
+    camera.projection = crate::Projection::Orthographic { height: 1. };
+    scene.instances[0].material = Material {
+        albedo: Vec3::ONE,
+        base_ior: 1.,
+        ..Material::default()
+    };
+    // One bright pixel near +Z, rotated into place from a quarter-turn
+    // away. Every point on this flat white panel has the same irradiance.
+    const WIDTH: usize = 256;
+    const HEIGHT: usize = 128;
+    const SUN: f32 = 4096.;
+    let mut sky = vec![Vec3::ZERO; WIDTH * HEIGHT];
+    sky[(HEIGHT / 2 - 1) * WIDTH + WIDTH / 4 - 1] = Vec3::splat(SUN);
+    let dome = crate::shading::Hdri::new(WIDTH as u32, HEIGHT as u32, sky)
+        .unwrap()
+        .with_rotation(-PI / 2.)
+        .unwrap();
+    scene.lighting.hdri = Some(dome.into());
+    let mut frame = Frame::new(32, 32).unwrap();
+    frame.enable_linear();
+    let mut tracer = GpuPathTracer::headless(8, 1).unwrap();
+    // Integrate L*cos(theta_surface)/pi over the spherical patch.
+    // The Schlick grazing term here is below single-precision resolution.
+    let d = PI / HEIGHT as f32;
+    let expected = SUN / PI * d.sin() * (d * 0.5 + (2. * d).sin() * 0.25);
+    let mae = |frame: &Frame| {
+        let pixels = frame.linear().unwrap();
+        pixels.iter().map(|v| (v.x - expected).abs()).sum::<f32>() / pixels.len() as f32
+    };
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    let combined = mae(&frame);
+    // Disable only the direct proposal, preserving the packed panorama,
+    // camera, path count and seed. Escaping BSDF samples now use weight one.
+    tracer.world.as_mut().unwrap().distribution.enabled = false;
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    let baseline = mae(&frame);
+    eprintln!(
+        "Concentrated HDRI at 8 spp: reference {expected:.6}, MAE with MIS {combined:.6}, BSDF only {baseline:.6}"
+    );
+    assert!(combined < expected * 0.01 && combined < baseline * 0.05);
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn glass_mis_weights_only_the_competing_reflection() {
+    let (mut scene, mut camera) = panel_scene();
+    camera.projection = crate::Projection::Orthographic { height: 1. };
+    // A single interface, with a green reflection hemisphere and a red
+    // transmission hemisphere. The secondary ray sees the full panorama on
+    // transmission because direct lighting only samples the reflective side.
+    scene.lighting.hdri = Some(
+        crate::shading::Hdri::new(4, 1, vec![Vec3::X, Vec3::Y, Vec3::Y, Vec3::X])
+            .unwrap()
+            .into(),
+    );
+    let mut tracer = GpuPathTracer::headless(64, 1).unwrap();
+    let mut frame = Frame::new(24, 24).unwrap();
+    frame.enable_linear();
+    for roughness in [0., 0.15] {
+        scene.instances[0].material = Material {
+            roughness,
+            base_ior: 1.5,
+            ..Material::glass()
+        };
+        tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+        let values = frame.linear().unwrap();
+        let avg = values.iter().copied().sum::<Vec3>() / values.len() as f32;
+        let expected = Vec3::new(0.96 / (1.5 * 1.5), 0.04, 0.);
+        assert!(
+            avg.abs_diff_eq(expected, 0.005),
+            "roughness={roughness}, average={avg}"
+        );
+    }
 }

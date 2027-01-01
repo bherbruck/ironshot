@@ -135,7 +135,7 @@ impl Denoiser {
 
         self.guides.resize(frame.ids.len(), Guide::default());
         self.scratch.resize(frame.ids.len(), Vec3::ZERO);
-        spatial::guides(frame, camera, &mut self.guides);
+        spatial::guides(frame, camera, scene, &mut self.guides);
         if temporal {
             let history = self.history.get_or_insert_with(History::default);
             history.accumulate(frame, scene, camera, &self.guides, &mut self.scratch);

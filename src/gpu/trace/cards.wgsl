@@ -40,7 +40,7 @@ fn cards(ray:Ray,far:f32,pdf:f32,absorption:vec3f)->vec3f {
 // Sample each rectangle uniformly in area, converting the pdf to inverse
 // steradians. Only compare techniques when a BSDF sample will also be drawn.
 fn direct(origin:vec3f,geo:vec3f,m:Material,b:Lobe,secondary:bool)->vec3f {
-    var result=vec3f(0.);
+    var result=dome_direct(origin,geo,m,b);
     for (var i=0u;i<globals.counts.x;i++) {
         let light=lights[i];
         var l=light.direction.xyz;

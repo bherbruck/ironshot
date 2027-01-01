@@ -61,9 +61,34 @@ impl Player {
         exposure: f32,
         angle: f32,
         floor: bool,
+        strength: Option<f32>,
     ) -> Result<(), JsValue> {
-        self.shot.look(finish, studio, exposure, angle, floor)?;
+        self.shot.look(
+            finish,
+            studio,
+            exposure,
+            angle,
+            floor,
+            strength.unwrap_or(1.),
+        )?;
         Ok(())
+    }
+
+    /// Set aperture diameter and axial focus as fractions of target distance.
+    pub fn lens(&mut self, aperture: f32, focus: f32) -> Result<(), JsValue> {
+        super::lens::configure(&mut self.camera, aperture, focus)?;
+        Ok(())
+    }
+
+    /// Return normalized focus distance for a top-left-origin viewport pick.
+    pub fn focus_at(&self, aspect: f32, x: f32, y: f32) -> Option<f32> {
+        let shot = &self.shot;
+        super::lens::pick(
+            &shot.scene.instances[..shot.original.instances.len()],
+            &self.camera,
+            aspect,
+            glam::vec2(x, y),
+        )
     }
 
     pub fn pose(
@@ -136,6 +161,10 @@ impl WebGpu {
     }
     pub fn trace_error(&self) -> Option<String> {
         self.0.trace_error()
+    }
+    pub fn bounces(&mut self, depth: u32) -> Result<(), JsValue> {
+        self.0.bounces(depth)?;
+        Ok(())
     }
     pub fn refine(&mut self, player: &Player, width: u32, height: u32) -> Result<u32, JsValue> {
         Ok(self.0.draw(

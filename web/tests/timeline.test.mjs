@@ -151,3 +151,21 @@ test("movement cancels both pending and active refinement, and device errors sto
   assert.equal(message, "device lost");
   assert.equal(tasks.size, 0);
 });
+
+test("still dimensions preserve the viewport aspect within the eight megapixel budget", () => {
+  const size = runInNewContext(source + "\noutputSize");
+  for (const [w, h] of [
+    [1600, 900],
+    [1920, 1080],
+    [540, 1080],
+    [1900, 1900],
+    [1215, 945],
+  ]) {
+    const [width, height] = size(w, h, 3840);
+    assert.ok(width * height <= 8388608);
+    assert.ok(Math.max(width, height) <= 3840);
+    assert.ok(Math.abs((width * h) / w - height) < 2);
+  }
+  assert.deepEqual([...size(1600, 900, 3840)], [3840, 2160]);
+  assert.deepEqual([...size(600, 800, 1920)], [1440, 1920]);
+});

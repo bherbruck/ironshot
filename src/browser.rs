@@ -1,6 +1,7 @@
 //! Shared scene evaluation for the browser GPU surface and Canvas2D fallback.
 #[cfg(target_arch = "wasm32")]
 mod bindings;
+mod lens;
 mod look;
 mod model;
 mod planetary;

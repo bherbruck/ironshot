@@ -26,9 +26,9 @@ fn path(start: Ray) -> vec3f {
         if depth>0u {
             result += weight * cards(ray,min(hit.t,flight),pdf,absorption);
         }
-        pdf = 0.;
         if flight<hit.t {
             if depth==globals.counts.z {break;}
+            pdf=0.;
             weight *= exp(-absorption*flight);
             ray = Ray(ray.o+flight*ray.d,phase(ray.d,g));
             hit = intersect(ray,0.,FAR,false);
@@ -36,8 +36,9 @@ fn path(start: Ray) -> vec3f {
         }
         if hit.index == MISS {
             if depth == 0u { return globals.background.rgb; }
-            return result + weight * environment(ray.d);
+            return result + weight * (environment(ray.d)+dome_escape(ray.d,pdf));
         }
+        pdf=0.;
         weight *= exp(-absorption*hit.t);
         let tri = triangles[hit.index];
         let obj = objects[tri.object];
@@ -91,7 +92,14 @@ fn path(start: Ray) -> vec3f {
             let side = dot(geo,event.direction);
             if event.factor<=0. || (event.transmitted && side>=0.) || (!event.transmitted && side<=0.) {break;}
             if depth==globals.counts.z {
-                return result + weight * environment(event.direction);
+                var sky=environment(event.direction);
+                if globals.panorama.w>0. {
+                    let escape=Ray(select(origin,p-geo*bias,event.transmitted),normalize(event.direction));
+                    if intersect(escape,0.,FAR,true).index==MISS {
+                        sky+=event.factor*dome_escape(escape.d,event.pdf);
+                    }
+                }
+                return result + weight * sky;
             }
             weight *= event.factor;
             pdf = event.pdf;
@@ -118,7 +126,13 @@ fn path(start: Ray) -> vec3f {
                     indirect += studio_reflection(m,n,v,f0);
                 }
                 if globals.panorama.w>0. {
-                    indirect += ambient_map(m,n,v,f0);
+                    // A terminal BSDF visibility ray keeps sharp metallic
+                    // reflections low-variance, even with zero extra bounces.
+                    let event=scatter(m,b);
+                    if event.pdf>0. && dot(event.direction,geo)>0. &&
+                       intersect(Ray(origin,event.direction),0.,FAR,true).index==MISS {
+                        indirect += event.weight*dome_escape(event.direction,event.pdf);
+                    }
                 }
                 return result + weight*indirect;
             }
@@ -136,6 +150,26 @@ fn path(start: Ray) -> vec3f {
         hit = intersect(ray,0.,FAR,false);
     }
     return result;
+}
+
+// First two Sobol dimensions with an independent digital shift per pixel.
+// The second direction matrix is Pascal's triangle modulo two. Factor the
+// transform into butterfly stages. Batch boundaries never reset the sequence.
+fn film(index: u32, seed: u32, pixel: vec2u) -> vec2f {
+    let x = reverseBits(index);
+    var y = x;
+    y ^= (y & 0x55555555u) << 1u;
+    y ^= (y & 0x33333333u) << 2u;
+    y ^= (y & 0x0f0f0f0fu) << 4u;
+    y ^= (y & 0x00ff00ffu) << 8u;
+    y ^= y << 16u;
+    let shift = vec2u(scramble(seed ^ 0x7389b3ddu),scramble(seed ^ 0x5c419b79u));
+    let uv = (vec2f((vec2u(x,y) ^ shift) >> vec2u(9u)) + 0.5) / 8388608.;
+    // Inverse CDF of a normalized tent. Widen the footprint across pixel edges.
+    let lo = select(vec2f(0.),vec2f(0.125),pixel == vec2u(0u));
+    let hi = select(vec2f(1.),vec2f(0.875),pixel + 1u == globals.image.xy);
+    let centered = 2.*mix(lo,hi,uv) - 1.;
+    return 0.5 + sign(centered) * (1. - sqrt(1. - abs(centered)));
 }
 
 @compute @workgroup_size(8,8,1)
@@ -160,7 +194,9 @@ fn integrate(@builtin(global_invocation_id) id: vec3u) {
     }
     for (var s=0u; s<globals.image.w; s++) {
         state = scramble(i+globals.counts.w*0x9e3779b9u) ^ scramble(globals.image.z+s);
-        let pixel = vec2f(id.xy)+vec2f(random(),random());
+        let pixel = vec2f(id.xy)+film(globals.image.z+s,i+globals.counts.w*0x9e3779b9u,id.xy);
+        // Keep the existing independent lens and bounce dimensions.
+        state += 0x3c6ef372u;
         let value = path(primary(pixel,sample_disk()));
         accum = vec4f(accum.rgb + clamp(value,vec3f(0.),vec3f(65504.)),accum.w);
     }

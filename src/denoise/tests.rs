@@ -201,3 +201,57 @@ fn missing_linear_and_invalid_inputs_leave_history_intact() {
     filter.temporal(&mut frame, &scene, &camera).unwrap();
     assert_eq!(frame.linear[0], Vec3::splat(2.));
 }
+
+#[test]
+fn refractive_noise_is_reduced_without_blending_across_parts() {
+    let (mut frame, mut scene, camera) = fixture(24, 16);
+    scene.instances[0].material = Material::glass();
+    for i in 0..frame.ids.len() {
+        let (x, y) = (i % 24, i / 24);
+        if x >= 16 {
+            frame.ids[i] = 2;
+            frame.linear[i] = Vec3::splat(5.);
+        } else {
+            frame.linear[i] = Vec3::splat(if (x + y) % 2 == 0 { 0.015 } else { 0.185 });
+        }
+    }
+    Denoiser::default()
+        .spatial(&mut frame, &scene, &camera)
+        .unwrap();
+    for (i, c) in frame.linear.iter().enumerate() {
+        if i % 24 >= 16 {
+            assert!(c.abs_diff_eq(Vec3::splat(5.), 1e-5));
+        } else {
+            assert!((c.x - 0.1).abs() < 0.045, "{i} {c}");
+        }
+    }
+}
+
+#[test]
+fn dilated_passes_preserve_filtered_normal_map_detail() {
+    use crate::texture::{Texture, TextureMap, TextureSet};
+    let (mut frame, mut scene, camera) = fixture(24, 16);
+    let mesh = geometry::cuboid(Vec3::ONE).unwrap();
+    let uv = mesh.positions().iter().map(|p| p.truncate()).collect();
+    scene.instances[0].mesh = mesh.with_uvs(uv).unwrap().into();
+    scene.instances[0].textures = Some(
+        TextureSet {
+            normal: Some(TextureMap::new(
+                Texture::from_rgba8(1, 1, vec![128, 128, 255, 255]).unwrap(),
+            )),
+            ..Default::default()
+        }
+        .into(),
+    );
+    for (i, rgb) in frame.linear.iter_mut().enumerate() {
+        *rgb = Vec3::splat(0.5 + 0.1 * (i as f32).sin());
+    }
+    let mut reference = frame.clone();
+    Denoiser::new(1)
+        .spatial(&mut reference, &scene, &camera)
+        .unwrap();
+    Denoiser::default()
+        .spatial(&mut frame, &scene, &camera)
+        .unwrap();
+    assert_eq!(frame.linear, reference.linear);
+}

@@ -1,27 +1,11 @@
 @group(0) @binding(9) var<storage,read> atlas: array<u32>;
 @group(0) @binding(10) var<storage,read> dome: array<u32>;
 
-fn panorama(d:vec3f)->vec3f {
-    let p = globals.panorama;
-    if p.w == 0. { return vec3f(0.); }
-    var angle = 0.;
-    if d.x != 0. || d.z != 0. { angle = atan2(d.x,d.z); }
-    let x = u32(fract(0.5+(p.z-angle)/TURN)*p.x) % u32(p.x);
-    let y = min(u32(atan2(length(d.xz),d.y)*INV_PI*p.y),u32(p.y)-1u);
-    let rgbe = dome[y*u32(p.x)+x];
+fn dome_value(cell:vec2u)->vec3f {
+    let p=globals.panorama;
+    let rgbe=dome[cell.y*u32(p.x)+cell.x];
     return unpack4x8unorm(rgbe).rgb * (p.w * exp2(f32(rgbe>>24u)-128.));
 }
-
-fn ambient_map(m: Material, n: vec3f, v: vec3f, f0: vec3f) -> vec3f {
-    let mirror = panorama(reflect(-v,n));
-    let mean = globals.mean.rgb;
-    let edge = schlick_edge(dot(n,v));
-    let f = mix(f0,vec3f(1.),edge*(1.-m.emission.w));
-    let diff = m.albedo.rgb*(vec3f(1.)-f)*(1.-m.albedo.w);
-    let color = diff*mean + f*mix(mirror,mean,slope(m.emission.w));
-    return mix(color,mix(mirror,mean,slope(m.surface.z)),coat_weight(m,edge));
-}
-
 fn pair(offset:u32)->vec2f {
     return bitcast<vec2f>(vec2u(atlas[offset],atlas[offset+1u]));
 }

@@ -1,0 +1,190 @@
+"""Private Blender worker for Ironshot. Only the Rust host writes the job files."""
+import json
+import sys
+from pathlib import Path
+
+import bpy
+from mathutils import Matrix, Vector
+
+ROOT = Path(__file__).resolve().parent
+
+
+def attach(data, name):
+    obj = bpy.data.objects.new(name, data)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def device(scene, use_gpu):
+    scene.cycles.device = "CPU"
+    if not use_gpu:
+        return "CPU"
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    for backend in ("OPTIX", "METAL", "HIP", "ONEAPI", "CUDA"):
+        try:
+            prefs.compute_device_type = backend
+            devices = prefs.get_devices_for_type(backend)
+        except (TypeError, ValueError):
+            continue
+        active = []
+        for dev in devices:
+            dev.use = dev.type == backend
+            if dev.use:
+                active.append(dev.name)
+        if active:
+            scene.cycles.device = "GPU"
+            return backend + " " + ", ".join(active)
+    raise RuntimeError("Cycles found no compatible compute device. Omit --gpu for CPU.")
+
+
+def camera(scene, job):
+    data = bpy.data.cameras.new("Ironshot lens")
+    obj = attach(data, "Camera")
+    f = Vector(job["forward"]).normalized()
+    r = f.cross(Vector(job["up"])).normalized()
+    obj.matrix_world = Matrix((r, r.cross(f), -f)).transposed().to_4x4()
+    obj.location = job["eye"]
+    data.clip_start = job["near"]
+    data.clip_end = job["far"]
+    data.sensor_fit = "VERTICAL"
+    if job["ortho"]:
+        data.type = "ORTHO"
+        data.ortho_scale = job["extent"]
+    else:
+        data.lens = data.sensor_height / job["extent"]
+        if job["radius"] > 0:
+            data.dof.use_dof = True
+            data.dof.focus_distance = job["focus"]
+            data.dof.aperture_fstop = data.lens * 0.001 / (2 * job["radius"])
+    scene.camera = obj
+
+
+def lighting(scene, j):
+    world = bpy.data.worlds.new("Ironshot environment")
+    scene.world = world
+    world.use_nodes = True
+    tree = world.node_tree
+    node, link = tree.nodes.new, tree.links.new
+    mix = node("ShaderNodeMixRGB")
+    mix.inputs[1].default_value = (*j["ambient"], 1)
+    mix.inputs[2].default_value = (*j["background"], 1)
+    link(node("ShaderNodeLightPath").outputs["Is Camera Ray"], mix.inputs[0])
+    if j["dome"]:
+        env = node("ShaderNodeTexEnvironment")
+        env.image = bpy.data.images.load(str(ROOT / "world.exr"))
+        link(env.outputs[0], mix.inputs[1])
+    link(mix.outputs[0], tree.nodes.get("Background").inputs[0])
+    for direction, rgb in j["suns"]:
+        sun = bpy.data.lights.new("Sun", type="SUN")
+        sun.angle = 0
+        sun.energy = max(rgb) or 1
+        sun.color = [v / sun.energy for v in rgb]
+        attach(sun, "Sun").rotation_euler = Vector(direction).to_track_quat("Z", "Y").to_euler()
+    for panel in j["areas"]:
+        mesh = bpy.data.meshes.new("Light card")
+        mesh.from_pydata(panel["corners"], [], [(0, 1, 2, 3)])
+        obj = attach(mesh, "Softbox")
+        obj.visible_camera = obj.visible_shadow = False
+        mat = bpy.data.materials.new("Emitter")
+        mesh.materials.append(mat)
+        mat.use_nodes = True
+        tree = mat.node_tree
+        node, link = tree.nodes.new, tree.links.new
+        emission = node("ShaderNodeEmission")
+        emission.inputs[0].default_value = (*panel["rgb"], 1)
+        surface = emission.outputs[0]
+        if not panel["two_sided"]:
+            mix = node("ShaderNodeMixShader")
+            link(node("ShaderNodeNewGeometry").outputs["Backfacing"], mix.inputs[0])
+            link(surface, mix.inputs[1])
+            link(node("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[2])
+            surface = mix.outputs[0]
+        link(surface, tree.nodes.get("Material Output").inputs[0])
+
+
+def surfaces(j):
+    for obj in list(bpy.context.scene.objects):
+        if obj.type != "MESH" or not obj.active_material:
+            continue
+        key = str(obj.get("ironshot_id", obj.name.split()[-1]))
+        m = j["materials"].get(key)
+        if not m:
+            continue
+        slot = obj.material_slots[0]
+        mat = slot.material.copy()
+        slot.link = "OBJECT"
+        slot.material = mat
+        tree = mat.node_tree
+        shader = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+        for name, value in (
+            ("Coat Weight", m["coat"]), ("Coat Roughness", m["coat_roughness"]),
+            ("Coat IOR", m["coat_ior"]), ("Subsurface Weight", m["subsurface"]),
+            ("Anisotropic IOR Level", abs(m["anisotropy"])),
+            ("Anisotropic Rotation", 0.25 if m["anisotropy"] < 0 else 0),
+        ):
+            if name in shader.inputs:
+                shader.inputs[name].default_value = value
+        node, link = tree.nodes.new, tree.links.new
+        volume = None
+        density = max(m["absorption"])
+        if density > 0:
+            absorb = node("ShaderNodeVolumeAbsorption")
+            absorb.inputs["Density"].default_value = density
+            absorb.inputs["Color"].default_value = tuple(1 - x / density for x in m["absorption"]) + (1,)
+            volume = absorb.outputs[0]
+        if m["scatter"] > 0:
+            scatter = node("ShaderNodeVolumeScatter")
+            scatter.inputs["Color"].default_value = (1, 1, 1, 1)
+            scatter.inputs["Density"].default_value = m["scatter"]
+            scatter.inputs["Anisotropy"].default_value = m["phase"]
+            if volume:
+                add = node("ShaderNodeAddShader")
+                link(volume, add.inputs[0])
+                link(scatter.outputs[0], add.inputs[1])
+                volume = add.outputs[0]
+            else:
+                volume = scatter.outputs[0]
+        if volume:
+            out = next(n for n in tree.nodes if n.type == "OUTPUT_MATERIAL")
+            link(volume, out.inputs["Volume"])
+
+
+def run(j):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    print("IRONSHOT_DEVICE", device(scene, j["gpu"]), flush=True)
+    scene.cycles.samples = j["samples"]
+    scene.cycles.seed = j["seed"]
+    scene.cycles.use_adaptive_sampling = j["adaptive"]
+    scene.cycles.use_denoising = j["denoise"]
+    scene.cycles.denoiser = "OPENIMAGEDENOISE"
+    for attr in ("max_bounces", "diffuse_bounces", "glossy_bounces", "transmission_bounces", "volume_bounces"):
+        setattr(scene.cycles, attr, j["bounces"])
+    scene.render.resolution_x, scene.render.resolution_y = j["size"]
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = j["transparent"]
+    scene.render.image_settings.file_format = "OPEN_EXR"
+    scene.render.image_settings.color_depth = "32"
+    scene.render.image_settings.color_mode = "RGBA"
+    result = bpy.ops.import_scene.gltf(filepath=str(ROOT / "model.glb"))
+    if "FINISHED" not in result or not scene.objects:
+        raise RuntimeError("Blender failed to load the exported scene")
+    surfaces(j)
+    camera(scene, j)
+    lighting(scene, j)
+    if j["save"]:
+        scene.view_settings.exposure = j["exposure"]
+        scene.render.filepath = "//frame.exr"
+        bpy.ops.file.pack_all()
+        bpy.ops.wm.save_as_mainfile(filepath=str(ROOT / "scene.blend"), compress=True)
+    else:
+        scene.render.filepath = str(ROOT / "frame.exr")
+        if "FINISHED" not in bpy.ops.render.render(write_still=True):
+            raise RuntimeError("Cycles did not complete the frame")
+
+
+for request in sys.stdin:
+    if request.strip() == "render":
+        run(json.loads((ROOT / "job.json").read_text(encoding="utf-8")))
+        print("\nIRONSHOT_DONE", flush=True)

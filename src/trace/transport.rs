@@ -44,7 +44,14 @@ impl Surface {
 }
 
 impl PreparedScene<'_> {
-    fn direct(&self, surface: &Surface, sample: Sample, dimension: usize, terminal: bool) -> Vec3 {
+    fn direct(
+        &self,
+        surface: &Surface,
+        sample: Sample,
+        dimension: usize,
+        terminal: bool,
+        media: &Media,
+    ) -> Vec3 {
         let lights = &self.scene.lighting;
         let incident = |dir: Vec3, max: f32, radiance: Vec3, proposal: Option<f32>| {
             if surface.normal.dot(dir) <= 0.0
@@ -85,12 +92,41 @@ impl PreparedScene<'_> {
             if let Some((dir, distance, radiance, pdf)) = lights.areas[index.min(cards - 1)]
                 .sample(surface.origin, sample.pair(dimension + 1))
             {
-                sum += incident(dir, distance, radiance, Some(pdf / cards as f32));
+                sum += incident(
+                    dir,
+                    distance,
+                    radiance * media.unscattered(distance),
+                    Some(pdf / cards as f32),
+                );
             }
         }
         if let Some(hdri) = &lights.hdri {
             let (dir, radiance, pdf) = hdri.sample(sample.pair(dimension + 8));
             sum += incident(dir, f32::INFINITY, radiance, Some(pdf));
+        }
+        if !self.emitters.is_empty()
+            && let Some(light) = self.emitters.sample(
+                self.scene,
+                surface.origin,
+                sample.draw(dimension + 11),
+                sample.pair(dimension + 12),
+            )
+            && surface.normal.dot(light.direction) > 0.0
+            && surface.geometric.dot(light.direction) > 0.0
+        {
+            // Test the actual first primitive. A fixed shadow-ray shortening
+            // bias can either hit the emitter itself or skip a close blocker.
+            let ray = Ray::new(surface.origin, light.direction);
+            if self
+                .bvh
+                .intersect(&ray, 0.0, f32::INFINITY, false)
+                .is_some_and(|h| (h.instance, h.face) == light.key)
+            {
+                let (transfer, pdf) = surface.response(light.direction);
+                let w = if terminal { 1.0 } else { mis(light.pdf, pdf) };
+                sum +=
+                    transfer * light.radiance * media.unscattered(light.distance) * (w / light.pdf);
+            }
         }
         sum
     }
@@ -114,7 +150,8 @@ impl PreparedScene<'_> {
         // Delta events have no competing explicit light sample.
         let mut continuation: Option<f32> = None;
         for depth in 0..=self.settings.bounces {
-            let dim = 4 + 11 * depth as usize;
+            let stride = if self.emitters.is_empty() { 11 } else { 14 };
+            let dim = 4 + stride * depth as usize;
             let flight = media.free_flight(sample, dim + 10);
             let boundary = next.as_ref().map_or(f32::INFINITY, |h| h.distance);
             if depth != 0 {
@@ -175,7 +212,13 @@ impl PreparedScene<'_> {
             } else {
                 media.attenuation(hit.distance)
             };
-            sum += weight * material.emission;
+            if material.emission.max_element() > 0.0 {
+                // Only the emitted term has a competing mesh-light sample.
+                // Reflected illumination on this surface keeps full weight.
+                let w = continuation
+                    .map_or(1.0, |pdf| mis(pdf, self.emitters.pdf(&hit, ray.direction)));
+                sum += weight * material.emission * w;
+            }
             if !glass && glass_fraction > 0.0 {
                 material.metallic = (material.metallic / (1.0 - glass_fraction)).min(1.0);
                 material.transmission = 0.0;
@@ -191,7 +234,7 @@ impl PreparedScene<'_> {
             };
             let terminal = depth == self.settings.bounces;
             if !glass || (material.roughness > 0.0 && eta != Some(1.0)) {
-                sum += weight * self.direct(&surface, sample, dim, terminal);
+                sum += weight * self.direct(&surface, sample, dim, terminal, &media);
             }
             if terminal {
                 if !glass {

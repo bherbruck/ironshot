@@ -93,6 +93,16 @@ impl SurfaceRenderer {
         self.tracer.as_ref().err().cloned()
     }
 
+    pub(super) fn bounces(&mut self, depth: u32) -> Result<(), String> {
+        if depth > 32 {
+            return Err("Maximum path depth is 32 bounces".into());
+        }
+        let tracer = self.tracer.as_mut().map_err(|e| e.clone())?;
+        tracer.bounces = depth;
+        tracer.reset();
+        Ok(())
+    }
+
     pub(super) fn draw(
         &mut self,
         scene: &Scene,

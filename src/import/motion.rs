@@ -1,6 +1,10 @@
 use super::{
     ImportError::{self, Invalid},
-    Scene, buffers, directory, parse, scene,
+    Scene,
+    budget::Budget,
+    buffers,
+    deform::Deformation,
+    directory, parse, scene,
 };
 use glam::{Mat4, Quat, Vec3, Vec4};
 use gltf::{
@@ -8,7 +12,7 @@ use gltf::{
     animation::{Channel, Interpolation, Property, util::ReadOutputs},
     scene::Transform,
 };
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 /// Load a zero-based animation clip and the default (or first) scene of
 /// a .gltf or .glb. The returned scene starts at its authored rest pose.
@@ -33,7 +37,7 @@ pub fn load_animated(
     {
         return Err(Invalid("animation requires a .gltf or .glb file"));
     }
-    load(&fs::read(path)?, clip_index, Some(directory(path)))
+    load(&super::read_gltf(path)?, clip_index, Some(directory(path)))
 }
 
 /// Read an animation clip from a self-contained GLB or glTF in memory.
@@ -54,12 +58,13 @@ fn load(bytes: &[u8], index: usize, root: Option<&Path>) -> Result<(Scene, Motio
             len,
         )
     })?;
-    let mut motion = Motion::decode(&document, clip, &buffers)?;
-    let scene = scene::assemble(&document, &buffers, root, Some(&mut motion))?;
+    let mut budget = Budget::default();
+    let mut motion = Motion::decode(&document, clip, &buffers, &mut budget)?;
+    let scene = scene::assemble(&document, &buffers, root, Some(&mut motion), &mut budget)?;
     Ok((scene, motion))
 }
 
-/// Node-local translation, rotation and scale animation. Supports STEP,
+/// Node transforms, joint skinning and morph weights. Supports STEP,
 /// LINEAR (shortest-arc SLERP for rotation) and CUBICSPLINE interpolation.
 /// Each [Motion] belongs to the returned scene and its clones. Stable IDs
 /// let callers reorder instances and add other parts without changing the clip.
@@ -69,6 +74,7 @@ pub struct Motion {
     tracks: Vec<Tracks>,
     order: Vec<Node>,
     bindings: HashMap<u32, usize>,
+    deformations: HashMap<u32, Arc<Deformation>>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +89,7 @@ struct Tracks {
     translation: Option<Arc<Curve>>,
     rotation: Option<Arc<Curve>>,
     scale: Option<Arc<Curve>>,
+    weights: Option<Arc<Curve>>,
 }
 
 impl Motion {
@@ -90,10 +97,13 @@ impl Motion {
         document: &gltf::Document,
         clip: gltf::Animation<'_>,
         buffers: &[Vec<u8>],
+        budget: &mut Budget,
     ) -> Result<Self, ImportError> {
         let mut duration = 0_f32;
+        budget.bytes(document.nodes().len(), size_of::<Tracks>())?;
         let mut tracks = vec![Tracks::default(); document.nodes().len()];
         let raw = &document.as_json().animations[clip.index()];
+        budget.bytes(raw.samplers.len(), size_of::<Option<Arc<Curve>>>())?;
         let mut curves: Vec<Option<Arc<Curve>>> = vec![None; raw.samplers.len()];
         if raw.channels.is_empty() {
             return Err(Invalid("glTF animation has no channels"));
@@ -109,28 +119,42 @@ impl Motion {
             let Some(source) = document.as_json().nodes.get(node) else {
                 return Err(Invalid("glTF animation node is out of range"));
             };
-            if source.matrix.is_some() {
+            if source.matrix.is_some() && property != Property::MorphTargetWeights {
                 return Err(Invalid("animated glTF nodes must use TRS transforms"));
             }
             let slot = match property {
                 Property::Translation => &mut tracks[node].translation,
                 Property::Rotation => &mut tracks[node].rotation,
                 Property::Scale => &mut tracks[node].scale,
-                Property::MorphTargetWeights => {
-                    return Err(Invalid("glTF morph animation is unsupported"));
-                }
+                Property::MorphTargetWeights => &mut tracks[node].weights,
             };
             if slot.is_some() {
                 return Err(Invalid("duplicate glTF animation target"));
             }
             let rotation = property == Property::Rotation;
+            let targets = if property == Property::MorphTargetWeights {
+                let count = source
+                    .mesh
+                    .and_then(|id| document.as_json().meshes.get(id.value()))
+                    .and_then(|m| m.primitives.first())
+                    .and_then(|p| p.targets.as_ref())
+                    .map_or(0, Vec::len);
+                if !(1..=1024).contains(&count) {
+                    return Err(Invalid("invalid glTF morph animation target count"));
+                }
+                Some(count)
+            } else {
+                None
+            };
             let entry = &mut curves[channel.sampler().index()];
             let curve = match entry {
-                Some(curve) if curve.rotation != rotation => {
+                Some(curve) if curve.rotation != rotation || curve.targets != targets => {
                     return Err(Invalid("incompatible glTF sampler targets"));
                 }
                 Some(curve) => curve,
-                None => entry.insert(Arc::new(Curve::read(channel, buffers, rotation)?)),
+                None => entry.insert(Arc::new(Curve::read(
+                    channel, buffers, rotation, targets, budget,
+                )?)),
             };
             duration = duration.max(curve.times[curve.times.len() - 1]);
             *slot = Some(Arc::clone(curve));
@@ -140,6 +164,7 @@ impl Motion {
             tracks,
             order: Vec::new(),
             bindings: HashMap::new(),
+            deformations: HashMap::new(),
         })
     }
 
@@ -153,6 +178,12 @@ impl Motion {
 
     pub(super) fn bind_instance(&mut self, id: u32, node: usize) {
         self.bindings.insert(id, node);
+    }
+
+    pub(super) fn bind_deformation(&mut self, id: u32, deformation: Deformation) {
+        if deformation.skinned() || self.tracks[self.bindings[&id]].weights.is_some() {
+            self.deformations.insert(id, Arc::new(deformation));
+        }
     }
 
     /// Time of the last key in seconds. A one-key clip may have zero duration.
@@ -180,7 +211,15 @@ impl Motion {
     /// Use `seconds.rem_euclid(motion.duration())` for positive-duration loops.
     /// Every sample starts from the authored local transforms. Like other
     /// animation, a zero scale requires handling before rendering a scene.
+    /// Invalid deformations mark the part's transform singular for scene
+    /// validation. Use [Motion::try_pose] for the underlying error.
     pub fn pose(&self, scene: &mut Scene, seconds: f32) {
+        let _ = self.try_pose(scene, seconds);
+    }
+
+    /// Like [Motion::pose], with explicit error reporting for a degenerate
+    /// animated mesh. A subsequent valid pose reconstructs its bind geometry.
+    pub fn try_pose(&self, scene: &mut Scene, seconds: f32) -> Result<(), ImportError> {
         let time = seconds.max(0.).min(self.duration);
         let mut world = vec![Mat4::IDENTITY; self.tracks.len()];
         for node in &self.order {
@@ -190,8 +229,20 @@ impl Motion {
         for part in &mut scene.instances {
             if let Some(&index) = self.bindings.get(&part.id) {
                 part.transform = world[index];
+                if let Some(deformation) = self.deformations.get(&part.id) {
+                    let weights = self.tracks[index].weights.as_ref().map(|curve| {
+                        (0..curve.targets.unwrap_or_default())
+                            .map(|i| curve.component(time, i).x)
+                            .collect::<Vec<_>>()
+                    });
+                    if let Err(error) = deformation.apply(part, &world, weights.as_deref()) {
+                        part.transform = Mat4::ZERO;
+                        return Err(error);
+                    }
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -228,6 +279,7 @@ struct Curve {
     values: Vec<Vec4>,
     interpolation: Interpolation,
     rotation: bool,
+    targets: Option<usize>,
 }
 
 impl Curve {
@@ -235,6 +287,8 @@ impl Curve {
         channel: Channel<'_>,
         buffers: &[Vec<u8>],
         rotation: bool,
+        targets: Option<usize>,
+        budget: &mut Budget,
     ) -> Result<Self, ImportError> {
         let sampler = channel.sampler();
         let input = sampler.input();
@@ -244,14 +298,16 @@ impl Curve {
         scene::check_layout(&input, Dimensions::Scalar)?;
         scene::check_layout(
             &output,
-            if rotation {
+            if targets.is_some() {
+                Dimensions::Scalar
+            } else if rotation {
                 Dimensions::Vec4
             } else {
                 Dimensions::Vec3
             },
         )?;
         let float = output.data_type() == DataType::F32 && !output.normalized();
-        let packed = rotation
+        let packed = (rotation || targets.is_some())
             && output.normalized()
             && matches!(
                 output.data_type(),
@@ -261,9 +317,13 @@ impl Curve {
             return Err(Invalid("invalid glTF animation component type"));
         }
         let stride = if cubic { 3 } else { 1 };
-        if (cubic && input.count() < 2) || input.count() * stride != output.count() {
+        if (cubic && input.count() < 2)
+            || (input.count() * stride).checked_mul(targets.unwrap_or(1)) != Some(output.count())
+        {
             return Err(Invalid("inconsistent glTF animation key counts"));
         }
+        budget.bytes(input.count(), size_of::<f32>())?;
+        budget.bytes(output.count(), size_of::<Vec4>())?;
         let reader = channel.reader(|b| Some(buffers[b.index()].as_slice()));
         let times: Vec<_> = reader
             .read_inputs()
@@ -280,6 +340,7 @@ impl Curve {
                 v.map(|p| Vec3::from_array(p).extend(0.)).collect()
             }
             Some(ReadOutputs::Rotations(q)) => q.into_f32().map(Vec4::from_array).collect(),
+            Some(ReadOutputs::MorphTargetWeights(w)) => w.into_f32().map(Vec4::splat).collect(),
             _ => return Err(Invalid("missing glTF animation data")),
         };
         if values.iter().any(|v| !v.is_finite()) {
@@ -299,12 +360,18 @@ impl Curve {
             values,
             interpolation,
             rotation,
+            targets,
         })
     }
 
     fn at(&self, time: f32) -> Vec4 {
+        self.component(time, 0)
+    }
+
+    fn component(&self, time: f32, component: usize) -> Vec4 {
         let cubic = self.interpolation == Interpolation::CubicSpline;
-        let key = |i: usize| if cubic { 3 * i + 1 } else { i };
+        let width = self.targets.unwrap_or(1);
+        let key = |i: usize| (if cubic { 3 * i + 1 } else { i }) * width + component;
         let next = self.times.partition_point(|&t| t <= time);
         let i = next.saturating_sub(1);
         let a = self.values[key(i)];
@@ -317,8 +384,8 @@ impl Curve {
         if cubic {
             // glTF tangents are per second. Scale by the segment duration
             // when evaluating the Hermite basis in normalized time.
-            let out = self.values[key(i) + 1];
-            let incoming = self.values[key(next) - 1];
+            let out = self.values[key(i) + width];
+            let incoming = self.values[key(next) - width];
             let v = 1. - u;
             let value = a * (v * v * (1. + 2. * u))
                 + b * (u * u * (1. + 2. * v))
@@ -341,6 +408,7 @@ mod tests {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::f32::consts::FRAC_1_SQRT_2;
+    use std::fs;
 
     fn fixture(times: [f32; 2]) -> String {
         let mut values = vec![0., 0., 0., 1., 0., 0., 0., 1., 0.];
@@ -432,6 +500,7 @@ mod tests {
                 Vec4::ZERO,
             ],
             rotation: true,
+            targets: None,
             interpolation: Interpolation::CubicSpline,
         };
         assert!(q.at(1.).abs_diff_eq((Vec4::W + Vec4::Y).normalize(), 1e-6));
