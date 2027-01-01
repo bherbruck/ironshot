@@ -48,7 +48,7 @@ try {
       `#native[src="${scene}-${sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
     );
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
-    assert.equal(keys.length, sweep ? 3 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
+    assert.equal(keys.length, scene === "patina" ? 5 : sweep ? 3 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
     const poses = sweep
       ? ["frame0", "frame26", "frame47", "frame72", "frame95", "frame120", "frame143"]
       : [null];
