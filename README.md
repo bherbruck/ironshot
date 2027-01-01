@@ -6,7 +6,7 @@ Ironshot is a standalone rendering and animation engine built in Rust. It runs i
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/cad-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/cad-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/cad-preview/ironshot.html) · [Render video](https://github.com/bherbruck/ironshot/releases/download/cad-preview/coupling.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/cad-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/cad-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/volume-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/volume-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/volume-preview/ironshot.html) · [Watch the edit](https://github.com/bherbruck/ironshot/releases/download/volume-preview/showcase.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/volume-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/volume-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
@@ -20,7 +20,23 @@ For frame 26 the Vulkan ray-query render differed from Blender Cycles by 0.434 l
 
 [Compare CPU fibres](https://github.com/bherbruck/ironshot/releases/download/cad-preview/fiber-cpu.png) with [GPU fibres](https://github.com/bherbruck/ironshot/releases/download/cad-preview/fiber-gpu.png) at 384 samples per pixel. The two images differ by 4.10 RGB levels on average. See the [overlapping volumes](https://github.com/bherbruck/ironshot/releases/download/cad-preview/plume.png) and [pressure-driven vane](https://github.com/bherbruck/ironshot/releases/download/cad-preview/gas-vane.gif) for smoke examples.
 
-Recent additions include [GPU fibre scattering](docs/gpu-fiber.md), [overlapping CPU volume grids](docs/volumes.md), [automatic UV unwrapping](docs/unwrap.md), [gas pressure on rigid bodies](docs/smoke.md), [rolling-shutter correction](docs/reconstruction.md) and [still and video layers in the browser](docs/browser.md).
+[Compare the plume on CPU and GPU](https://bherbruck.github.io/ironshot/compare/#volume/gpu) or [export a lighting EXR from WebGPU](docs/browser-passes.md). The plume uses two overlapping voxel grids. The CPU and GPU images differ by [1.274 RGB levels on average](docs/gpu-volumes.md) at 32 samples per pixel.
+
+[![Velvet, ceramic, brushed gold and glaze on linked rings](examples/bloodshot/openpbr.png)](docs/openpbr.md)
+
+**[Watch the 216-frame edit](https://github.com/bherbruck/ironshot/releases/download/volume-preview/showcase.mp4)** · [Download its portable project](https://github.com/bherbruck/ironshot/releases/download/volume-preview/ironshot-edit.zip) · [See supported Bloodshot v1 fields](docs/bloodshot.md)
+
+The native CLI can open a subset of Bloodshot v1 projects. Use the example in the repository with FFmpeg and ffprobe installed. The desktop archives include the same example in `bloodshot/`.
+
+```sh
+ironshot project inspect examples/bloodshot/edit.json --at @finish
+ironshot project render examples/bloodshot/edit.json -o reel.mp4
+ironshot project package examples/bloodshot/edit.json -o bundle
+ironshot project verify-package bundle
+ironshot topology examples/coupling.glb --clip 0 --time 1
+```
+
+Explore [opaque OpenPBR finishes](docs/openpbr.md), [mesh inspection](docs/mesh-inspection.md), [deformable tracking](docs/surface-tracks.md), [rotating collision sweeps](docs/rigid.md) and [HDR plates](docs/browser.md). See the [parity checklist](docs/parity.md) for limitations and reproducible checks.
 
 **[Relight the GPU render](https://bherbruck.github.io/ironshot/compare/assembly/)** · [Watch the lighting edit](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly.mp4) · [Source EXR](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly.exr) · [Film JSON](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly-mix.json)
 
@@ -190,7 +206,7 @@ fn preview() -> Result<Frame, Box<dyn std::error::Error>> {
 
 ## Coverage and limits
 
-The starting point is Anomaly's MIT-licensed [Bloodshot, revision b3410cf](https://github.com/anomalyco/bloodshot/commit/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2). The [original MIT notice](LICENSE) is retained. This is a partial port with new Rust APIs. It does not run Blood programs or aim for pixel parity with the Metal renderer.
+The starting point is Anomaly's MIT-licensed [Bloodshot, revision b3410cf](https://github.com/anomalyco/bloodshot/commit/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2). The [original MIT notice](LICENSE) is retained. This is a partial port with new Rust APIs. It does not run Blood programs or aim for pixel parity with the Metal renderer. The [LTC sheen data notice](src/trace/openpbr/LTC-LICENSE.txt) covers the Apache-2.0 lookup table used for OpenPBR fuzz.
 
 | Upstream area | Rust implementation |
 |---|---|
