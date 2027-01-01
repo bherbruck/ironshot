@@ -49,6 +49,7 @@ impl GpuPathTracer {
             world: None,
             settings: None,
             accumulated: 0,
+            denoise: false,
         };
         let size = wgpu::Extent3d {
             width,

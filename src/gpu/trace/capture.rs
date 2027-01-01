@@ -44,6 +44,7 @@ impl GpuPathTracer {
     ///
     /// This starts a new accumulation. A later ordinary progressive pass can
     /// refine beauty, but does not modify the returned lighting snapshot.
+    /// Beauty and passes here are unfiltered even if [Self::denoise] is on.
     pub fn render_lighting(
         &mut self,
         scene: &Scene,
@@ -230,9 +231,14 @@ impl Capture {
             if tracer.samples - first <= chunk {
                 encoder.copy_buffer_to_buffer(&image.picks, self.offset, &self.staging, 0, bytes);
                 if cfg!(not(target_arch = "wasm32")) && y + rows == height {
-                    tracer
-                        .pipelines
-                        .display(&mut encoder, &tracer.device, &uniform, image, target);
+                    tracer.pipelines.display(
+                        &mut encoder,
+                        &tracer.device,
+                        &uniform,
+                        image,
+                        target,
+                        false,
+                    );
                 }
             }
             tracer.queue.submit([encoder.finish()]);

@@ -6,6 +6,7 @@ mod bloodshot;
 mod capture;
 mod catalog;
 mod composite;
+mod filter;
 mod inspect;
 mod output;
 mod plate;
@@ -19,7 +20,7 @@ use ironshot::{
     animation::{FrameRate, Shutter, ShutterKernel},
     cycles::{Cycles, Settings},
     demo,
-    denoise::Denoiser,
+    denoise::OidnDevice,
     glam::Vec3,
     import,
     product::{Rig, ground},
@@ -251,6 +252,15 @@ struct Args {
     /// Filter still frames using guided denoising or Cycles Open Image Denoise.
     #[arg(long, conflicts_with = "temporal")]
     denoise: bool,
+    /// Filter native traced RGB with Open Image Denoise 2 and surface guides.
+    ///
+    /// Set IRONSHOT_OIDN to the absolute path to the trusted shared library.
+    /// An absolute IRONSHOT_BLENDER path can also supply the runtime.
+    #[arg(long, conflicts_with_all=["cycles", "temporal", "lighting_passes"])]
+    oidn: bool,
+    /// OIDN device, independent of --gpu. Defaults to CPU.
+    #[arg(long, requires = "oidn", value_enum)]
+    oidn_device: Option<OidnDevice>,
     /// Accumulate adjacent animation frames with reprojection, then filter.
     #[arg(long)]
     temporal: bool,
@@ -281,6 +291,9 @@ struct Args {
     /// Adjust display exposure in stops. EXR stays scene-linear.
     #[arg(long, allow_negative_numbers = true)]
     exposure: Option<f32>,
+    /// Scale AgX contrast about middle gray in log space (0.25..4).
+    #[arg(long, default_value_t = 1.)]
+    log_contrast: f32,
     /// Redistribute this fraction of highlight energy into bloom (0..1).
     #[arg(long, default_value_t = 0.)]
     bloom: f32,
@@ -349,6 +362,7 @@ fn cycles_renderer(args: &Args) -> Cycles {
 #[derive(Clone, Copy)]
 struct ShotOptions {
     transparent: bool,
+    denoise: bool,
     caustics: Option<Caustics>,
 }
 
@@ -380,6 +394,7 @@ impl ShotOptions {
         );
         Ok(Self {
             transparent: args.transparent,
+            denoise: args.denoise,
             caustics: (photons > 0 && args.trace > 0).then(|| Caustics {
                 photons,
                 radius: args.caustic_radius.unwrap_or(0.),
@@ -488,11 +503,13 @@ impl Backend {
         ShotOptions {
             transparent,
             caustics,
+            denoise,
         }: ShotOptions,
     ) -> Result<Option<LightPasses>> {
         match self {
             Self::Cycles(renderer) => {
                 renderer.settings.seed = seed;
+                renderer.settings.denoise = denoise;
                 renderer.settings.transparent = transparent;
                 renderer.render_frame(scene, cam, target)?;
             }
@@ -613,7 +630,9 @@ fn clip_seconds(phase: f64, duration: f32) -> f32 {
     (phase * f64::from(duration)) as f32
 }
 
-fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
+fn setup(args: &Args, aspect: f32, demo: Option<project::Demo>) -> Result<Shot> {
+    let planetary = matches!(demo, Some(project::Demo::Planetary));
+    let celadon = matches!(demo, Some(project::Demo::Celadon));
     ensure!(
         args.trace > 0
             || !(args.adaptive
@@ -723,6 +742,12 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
             import::load(path).with_context(|| format!("opening {}", path.display()))?,
             None,
         ),
+        _ if celadon => (
+            ironshot::celadon::Settings::default()
+                .scene()
+                .map_err(anyhow::Error::msg)?,
+            None,
+        ),
         _ if planetary => (
             ironshot::planetary::scene().map_err(anyhow::Error::msg)?,
             None,
@@ -787,6 +812,8 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
     .context("no visible geometry")?;
     let mut camera = if let Some(lens) = authored {
         lens
+    } else if celadon {
+        ironshot::celadon::Settings::default().camera(0.)
     } else if planetary {
         ironshot::planetary::camera(aspect)
     } else if args.input.is_some() {
@@ -955,6 +982,14 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
     let save_blend = ext.eq_ignore_ascii_case("blend");
     let save_glb = ext.eq_ignore_ascii_case("glb");
     let wav = ext.eq_ignore_ascii_case("wav");
+    if args.oidn {
+        ensure!(
+            !(save_blend || save_glb || wav),
+            "--oidn requires rendered output"
+        );
+        ensure!(args.trace > 0, "--oidn requires positive --trace samples");
+        args.denoise = true;
+    }
     if args.shadow_caustics {
         ensure!(
             !(save_glb || wav),
@@ -1120,7 +1155,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         base,
         receiver,
         motion,
-    } = setup(&args, frame.aspect(), false)?;
+    } = setup(&args, frame.aspect(), None)?;
     let capture = Capture::new(&args, &scene)?;
     let materials = args
         .multilayer
@@ -1263,7 +1298,18 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
             .all(|s| (0.0..=1.0).contains(&s)),
         "effect amounts must be between 0 and 1"
     );
-    let grade = args.bloom > 0. || args.grain > 0. || args.vignette > 0. || post.lut.is_some();
+    ensure!(
+        (0.25..=4.).contains(&args.log_contrast),
+        "log contrast must be in 0.25..4"
+    );
+    let grade = args.log_contrast != 1.
+        || args.bloom > 0.
+        || args.grain > 0.
+        || args.vignette > 0.
+        || post.lut.is_some();
+    let mut denoiser = (args.temporal || (args.denoise && !args.cycles && project.is_none()))
+        .then(|| filter::NativeFilter::new(&args))
+        .transpose()?;
     let mut report = args
         .qa_report
         .as_deref()
@@ -1300,7 +1346,6 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
     } else {
         None
     };
-    let mut denoiser = Denoiser::default();
 
     let batch = checkpointed
         .then(|| batch::Batch::open(&args, &matches))
@@ -1364,18 +1409,14 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
             draw((rate.time(index), 1.), &mut frame)
         }
         .with_context(|| format!("rendering frame {index}"))?;
-        if args.temporal || (args.denoise && !args.cycles && project.is_none()) {
+        if let Some(denoiser) = &mut denoiser {
             let center = shutter
                 .samples(rate, index)
                 .nth(usize::from(args.shutter) / 2)
                 .unwrap()
                 .0;
             let cam = pose(&mut scene, phase_at(index, center))?;
-            if args.temporal {
-                denoiser.temporal(&mut frame, &scene, &cam)?;
-            } else {
-                denoiser.spatial(&mut frame, &scene, &cam)?;
-            }
+            denoiser.apply(&mut frame, &scene, &cam, args.temporal)?;
         }
         if let Some(title) = &title {
             title.draw(&mut frame, &lighting, 1.)?;
@@ -1384,7 +1425,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
             graph.apply(&mut frame, &lighting, rate.time(index))?;
         }
         if grade {
-            post.apply(
+            post.apply_with_contrast(
                 &mut frame,
                 &lighting,
                 if project.is_some() {
@@ -1392,6 +1433,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
                 } else {
                     (index % u64::from(args.frames)) as u32
                 },
+                args.log_contrast,
             )?;
         }
         if let Some(id) = args.outline {

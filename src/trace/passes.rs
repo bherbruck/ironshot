@@ -151,6 +151,59 @@ struct Visibility<'a> {
     forward: Vec3,
     bvh: Bvh,
 }
+
+fn sampled_surface(
+    part: &Instance,
+    hit: &Hit,
+    smooth: Vec3,
+    view: Vec3,
+) -> (crate::Material, Vec3) {
+    let (mat, mapped) = part.surface(hit.face, hit.weights, smooth);
+    let normal = if mapped.dot(view) > 0. && mapped.dot(hit.normal) > 0. {
+        mapped
+    } else {
+        smooth
+    };
+    (mat, normal)
+}
+
+/// Resolve just the two denoising planes from the beauty frame's center
+/// picks. No motion-vector records, ranked mattes or scene traversal.
+#[cfg(all(feature = "oidn", not(target_arch = "wasm32")))]
+pub(crate) fn picked_surfaces<'a>(
+    frame: &'a crate::Frame,
+    scene: &'a Scene,
+    camera: &'a Camera,
+) -> impl Fn(usize) -> Option<(Vec3, Vec3)> + Sync + 'a {
+    let picks = super::bvh::PickGeometry::new(scene);
+    let rays = camera.rays(frame.aspect());
+    let forward = camera.forward();
+    let vp = camera.view_projection(frame.aspect());
+    let scale = Vec2::new(2., -2.) / Vec2::new(frame.width as f32, frame.height as f32);
+    move |pixel| {
+        let id = frame.ids[pixel];
+        if id == 0 {
+            return None;
+        }
+        let xy = Vec2::new((pixel % frame.width) as f32, (pixel / frame.width) as f32);
+        let corner = xy * scale + Vec2::new(-1., 1.);
+        let (origin, direction) = rays.ray(corner + scale * 0.5);
+        let ray = Ray::new(origin, direction);
+        let f = direction.dot(forward);
+        let clip = camera.near / f..camera.far / f;
+        let (hit, smooth) = picks.resolve(scene, id, frame.faces[pixel], &ray, clip)?;
+        // At a silhouette a GPU edge tie can put a different surface under
+        // the same CAD label. Never substitute the far side of a glass shell.
+        let depth = vp.project_point3(origin + direction * hit.distance).z;
+        if !depth.is_finite() || (depth - frame.depth[pixel]).abs() > 64. * f32::EPSILON {
+            return None;
+        }
+        let (mat, normal) =
+            sampled_surface(&scene.instances[hit.instance], &hit, smooth, -direction);
+        Some((mat.albedo, normal))
+    }
+}
+
 impl<'a> Visibility<'a> {
     fn new(view: View<'a>, aspect: f32, mut bvh: Bvh) -> Result<Self, Error> {
         view.validate()?;
@@ -189,12 +242,7 @@ impl<'a> Visibility<'a> {
         let smooth = self
             .bvh
             .smooth_normal(self.view.scene, &hit, -ray.direction);
-        let (mat, mapped) = part.surface(hit.face, hit.weights, smooth);
-        let normal = if mapped.dot(-ray.direction) > 0. && mapped.dot(hit.normal) > 0. {
-            mapped
-        } else {
-            smooth
-        };
+        let (mat, normal) = sampled_surface(part, &hit, smooth, -ray.direction);
         let w = hit.weights;
         let uv = mesh
             .uvs()

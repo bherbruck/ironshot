@@ -519,6 +519,13 @@ impl WebGpu {
     pub fn transparent(&mut self, enabled: bool) {
         self.0.transparent(enabled);
     }
+    /// Filter the progressive display without discarding or altering its
+    /// samples. Call `snapshot` to present immediately, even after convergence.
+    /// Raster frames and additive light-pass exports stay unfiltered.
+    pub fn set_denoise(&mut self, enabled: bool) -> Result<(), JsValue> {
+        self.0.set_denoise(enabled)?;
+        Ok(())
+    }
     /// Render one raster frame for immediate canvas readback. Unlike an
     /// interactive draw, this reports a timeout instead of skipping a frame.
     pub fn capture(&mut self, player: &Player, width: u32, height: u32) -> Result<(), JsValue> {

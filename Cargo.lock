@@ -643,6 +643,7 @@ dependencies = [
  "gltf",
  "half",
  "image",
+ "libloading",
  "libm",
  "png",
  "pollster",

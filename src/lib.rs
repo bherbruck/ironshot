@@ -46,6 +46,7 @@ pub mod events;
 mod exposure;
 mod film;
 pub use film::FilmError;
+pub mod celadon;
 #[cfg(feature = "import")]
 pub mod export;
 pub mod fluid;

@@ -52,17 +52,30 @@ pub(super) struct Hit {
 }
 
 impl Triangle {
+    #[inline]
     fn intersect(&self, instance: usize, ray: &Ray, min: f32, max: f32) -> Option<Hit> {
+        self.intersect_with_margin(instance, ray, min, max, 0.)
+    }
+
+    #[inline]
+    fn intersect_with_margin(
+        &self,
+        instance: usize,
+        ray: &Ray,
+        min: f32,
+        max: f32,
+        margin: f32,
+    ) -> Option<Hit> {
         let p = ray.direction.cross(self.ac);
         let inv = self.ab.dot(p).recip();
         let t = ray.origin - self.vertex;
         let u = t.dot(p) * inv;
-        if !(0.0..=1.0).contains(&u) {
+        if !(-margin..=1.0 + margin).contains(&u) {
             return None;
         }
         let q = t.cross(self.ab);
         let v = ray.direction.dot(q) * inv;
-        if v < 0.0 || u + v > 1.0 {
+        if v < -margin || u + v > 1.0 + margin {
             return None;
         }
         let distance = self.ac.dot(q) * inv;
@@ -139,6 +152,116 @@ impl Placement {
             self.inverse * (ray.origin - self.model.w_axis.truncate()),
             self.inverse * ray.direction,
         )
+    }
+
+    #[inline]
+    fn smooth_normal(&self, mesh: &Mesh, hit: &Hit, view: Vec3, bevel: Option<Bevel>) -> Vec3 {
+        let local = if let Some(normals) = mesh.normals() {
+            let [a, b, c] = mesh.indices()[hit.face].map(|i| normals[i as usize]);
+            let w = hit.weights;
+            a * w.x + b * w.y + c * w.z
+        } else if bevel.is_some() {
+            let [a, b, c] = mesh.indices()[hit.face].map(|i| mesh.positions()[i as usize]);
+            (b - a).cross(c - a).normalize()
+        } else {
+            return hit.normal;
+        };
+        let local = bevel.map_or(local, |filter| filter.shade(self, hit, local));
+        let n = (self.inverse.transpose() * local).normalize_or_zero();
+        let n = if n.dot(hit.normal) < 0. { -n } else { n };
+        if n.dot(view) > 0. { n } else { hit.normal }
+    }
+}
+
+/// Recover barycentrics on an already picked instance without searching the
+/// scene. Only authored face labels need a mesh tree, as they may repeat.
+#[cfg(all(feature = "oidn", not(target_arch = "wasm32")))]
+pub(super) struct PickGeometry(HashMap<u32, (usize, Placement)>);
+
+#[cfg(all(feature = "oidn", not(target_arch = "wasm32")))]
+impl PickGeometry {
+    pub(super) fn new(scene: &Scene) -> Self {
+        let mut trees = HashMap::new();
+        let mut placements = HashMap::new();
+        for (index, part) in scene
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.visible)
+        {
+            let mesh = &part.mesh;
+            let geometry = mesh.face_labels().map(|_| {
+                Arc::clone(
+                    trees
+                        .entry(Arc::as_ptr(mesh))
+                        .or_insert_with(|| Arc::new(mesh_tree(mesh))),
+                )
+            });
+            let placement = Placement {
+                mesh: Arc::clone(mesh),
+                geometry,
+                edges: None,
+                visible: true,
+                model: part.transform,
+                inverse: Mat3::from_mat4(part.transform).inverse(),
+                bounds: Bounds::default(),
+            };
+            placements.insert(part.id, (index, placement));
+        }
+        Self(placements)
+    }
+
+    pub(super) fn resolve(
+        &self,
+        scene: &Scene,
+        id: u32,
+        label: u32,
+        ray: &Ray,
+        clip: std::ops::Range<f32>,
+    ) -> Option<(Hit, Vec3)> {
+        let (index, placement) = self.0.get(&id)?;
+        let part = &scene.instances[*index];
+        let local = placement.local_ray(ray);
+        let test = |tri: &Triangle, far| {
+            // The GPU can break a shared-edge tie differently from the
+            // CPU. Only for this already picked face, permit a few ULPs of
+            // barycentric error and project the weights back onto the face.
+            // Keep the original distance, coverage and depth checks.
+            let mut hit =
+                tri.intersect_with_margin(*index, &local, clip.start, far, 8. * f32::EPSILON)?;
+            if hit.weights.min_element() < 0. {
+                hit.weights = hit.weights.max(Vec3::ZERO);
+                hit.weights /= hit.weights.element_sum();
+            }
+            (part.coverage(hit.face, hit.weights) > 0.).then_some(hit)
+        };
+        let mut hit = if let Some(tree) = &placement.geometry {
+            tree.intersect(&local, clip.start, clip.end, false, |tri, far| {
+                if part.mesh.face(tri.face) != label {
+                    return None;
+                }
+                test(tri, far)
+            })?
+        } else {
+            let face = label as usize;
+            let [a, b, c] = part
+                .mesh
+                .indices()
+                .get(face)?
+                .map(|i| part.mesh.positions()[i as usize]);
+            test(
+                &Triangle {
+                    vertex: a,
+                    ab: b - a,
+                    ac: c - a,
+                    face,
+                },
+                clip.end,
+            )?
+        };
+        hit.normal = (placement.inverse.transpose() * hit.normal).try_normalize()?;
+        let smooth = placement.smooth_normal(&part.mesh, &hit, -ray.direction, None);
+        Some((hit, smooth))
     }
 }
 
@@ -278,23 +401,7 @@ impl Bvh {
 
     pub(super) fn smooth_normal(&self, scene: &Scene, hit: &Hit, view: Vec3) -> Vec3 {
         let mesh = &scene.instances[hit.instance].mesh;
-        let part = &self.placements[hit.instance];
-        let local = if let Some(normals) = mesh.normals() {
-            let [a, b, c] = mesh.indices()[hit.face].map(|i| normals[i as usize]);
-            let w = hit.weights;
-            a * w.x + b * w.y + c * w.z
-        } else if self.bevel.is_some() {
-            let [a, b, c] = mesh.indices()[hit.face].map(|i| mesh.positions()[i as usize]);
-            (b - a).cross(c - a).normalize()
-        } else {
-            return hit.normal;
-        };
-        let local = self
-            .bevel
-            .map_or(local, |filter| filter.shade(part, hit, local));
-        let n = (self.placements[hit.instance].inverse.transpose() * local).normalize_or_zero();
-        let n = if n.dot(hit.normal) < 0. { -n } else { n };
-        if n.dot(view) > 0. { n } else { hit.normal }
+        self.placements[hit.instance].smooth_normal(mesh, hit, view, self.bevel)
     }
 
     /// Interior transport must find a boundary of the original solid, even

@@ -15,6 +15,7 @@ use view::View;
 
 enum Source {
     Bearing,
+    Celadon,
     Planetary,
     Model,
     Animated(Box<model::Animation>, Vec3, Vec3),
@@ -98,6 +99,7 @@ impl Shot {
                     .unwrap_or_else(|| Camera::fit(*lo, *hi, view.aspect));
                 adjust(camera)
             }
+            Source::Celadon => adjust(crate::celadon::Settings::default().camera(phase as f32)),
             Source::Planetary => {
                 planetary::animate(&mut self.scene, phase as f32);
                 adjust(planetary::camera(view.aspect))
@@ -127,6 +129,10 @@ impl Shot {
                 Source::Bearing,
             )),
             "planetary" => Ok(Self::new(planetary::scene()?, Source::Planetary)),
+            "celadon" => Ok(Self::new(
+                crate::celadon::Settings::default().scene()?,
+                Source::Celadon,
+            )),
             _ => Err("Unknown sample scene".into()),
         }
     }

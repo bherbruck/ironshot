@@ -16,6 +16,7 @@
   let preferredSamples = quality.value;
   let causticRadius = 0;
   let explicitPhotons = false;
+  let explicitDenoise = false;
   const photonLimitNotice =
     "WebGPU uses up to 1,048,576 photons per shot. The original count is kept for export.";
   const progress = $("progress");
@@ -205,6 +206,8 @@
           : "Use direct lighting and closed glass. Smaller radii sharpen the pattern but add noise.";
   }
   function restoreCaustics(studio = {}) {
+    explicitDenoise = studio.denoise !== undefined;
+    $("denoise").checked = studio.denoise === true;
     const input = $("caustics");
     input.querySelector("[data-imported]")?.remove();
     const count = studio.caustics ?? 0;
@@ -233,6 +236,7 @@
     $("guideHelp").hidden = $("guiding").disabled || $("guiding").value === "0";
     const caustics = $("caustics").value !== "0";
     $("caustics").disabled = !enabled;
+    $("denoise").disabled = !enabled;
     $("causticRadius").disabled = !enabled || !caustics;
     $("causticRadius").parentElement.hidden = !caustics;
     $("causticHelp").hidden = !caustics;
@@ -546,6 +550,7 @@
       device.guiding(Number($("guiding").value));
       const { caustics, causticRadius } = causticOptions();
       device.caustics(ViewerProject.webPhotons(caustics), causticRadius ?? 0);
+      device.set_denoise($("denoise").checked);
     }
   }
   function paintCpu(width, height) {
@@ -700,7 +705,12 @@
     baseFinish = "original";
     resetPartMenu();
     $("optics").reset();
-    if (!restoredTimeline && name === "local" && localModel?.sample === "lens") {
+    if (!restoredTimeline && name === "celadon") {
+      preferredSamples = "32";
+      if (!quality.disabled) quality.value = preferredSamples;
+      $("bounces").value = "5";
+      restoreCaustics({ denoise: true });
+    } else if (!restoredTimeline && name === "local" && localModel?.sample === "lens") {
       preferredSamples = "32";
       if (!quality.disabled) quality.value = preferredSamples;
       $("bounces").value = "4";
@@ -750,6 +760,7 @@
   }
   function sceneTimeline(name, duration) {
     if (duration !== undefined) return Timeline.clip(duration);
+    if (name === "celadon") return new Timeline(120, 60);
     return new Timeline(name === "planetary" ? 288 : name === "bearing" ? 96 : 192, 24);
   }
   function setupTimeline(restoredTimeline) {
@@ -924,6 +935,7 @@
         bounces: Number($("bounces").value),
         ...($("guiding").value !== "0" && { guiding: Number($("guiding").value) }),
         ...causticOptions(),
+        ...(explicitDenoise && { denoise: $("denoise").checked }),
         finish: baseFinish,
         part: Number(part.value),
         parts: Array.from(part.options)
@@ -1745,6 +1757,19 @@
       $("causticRadius").value = causticRadius || "";
     };
     $("optics").oninput = (event) => {
+      if (event.target.id === "denoise") {
+        explicitDenoise = true;
+        if (sourceTimeline || busy) return queueDraw();
+        if (active === "gpu" && !quality.disabled && Number(quality.value)) {
+          try {
+            device.set_denoise(event.target.checked);
+            if (trace.samples > 0) device.snapshot(engine, gpu.width, gpu.height);
+          } catch (error) {
+            traceFailed(error);
+          }
+        }
+        return;
+      }
       optics();
       if (event.target.id === "causticRadius") {
         const field = event.target;
@@ -1988,6 +2013,11 @@
       }
     } else disableGpu();
     backend.disabled = false;
+    if (location.hash === "#celadon") {
+      scene.value = "celadon";
+      scene.onchange();
+      jump(57);
+    }
     if (location.hash === "#focus") {
       $("light").value = "focus";
       applyLook();

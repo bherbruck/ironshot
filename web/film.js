@@ -545,6 +545,7 @@ class FilmProject {
             "light_shape",
             "caustics",
             "caustic_radius",
+            "denoise",
             "material",
             "orbit",
             "pitch",
@@ -633,10 +634,10 @@ class FilmProject {
     const scene = input != null ? "local" : (spec.demo ?? "bearing");
     if (
       (input != null && spec.demo != null) ||
-      !["local", "planetary", "bearing"].includes(scene) ||
+      !["local", "planetary", "bearing", "celadon"].includes(scene) ||
       (!input && scene === "local")
     )
-      throw Error("Use input or one of the bearing and planetary demos.");
+      throw Error("Use input or a built-in demo (bearing, planetary, celadon).");
     const gltfScene = spec.gltf_scene ?? null,
       gltfCamera = spec.gltf_camera ?? null;
     const variant = spec.gltf_variant ?? null;
@@ -707,6 +708,7 @@ class FilmProject {
         light,
         ...panels,
         ...photons,
+        ...ViewerProject.denoiseSettings(spec.denoise),
         strength: 1,
         angle: 0,
         ev: 0,
@@ -720,7 +722,7 @@ class FilmProject {
     };
     return {
       project: { state, model: model.bytes },
-      name: (model.name ?? (scene === "bearing" ? "Thrust bearing" : "Planetary gears")).slice(
+      name: (model.name ?? ({bearing: "Thrust bearing", planetary: "Planetary gears", celadon: "Celadon"})[scene]).slice(
         0,
         80,
       ),
@@ -924,7 +926,7 @@ class FilmProject {
           if (state.track.turntable && state.clip == null && state.gltfCamera == null)
             spec.turntable = true;
           if (film?.zUp) spec.z_up = true;
-        } else if (state.scene === "planetary") spec.demo = "planetary";
+        } else if (state.scene !== "bearing") spec.demo = state.scene;
         if (film?.world) spec.camera_space = "world";
         if (film?.grade && !sequence.plateGrade) grades.add(film.grade);
         if (studio.floor) spec.ground = true;
@@ -941,6 +943,7 @@ class FilmProject {
         );
         if (caustics !== undefined) spec.caustics = caustics;
         if (causticRadius !== undefined) spec.caustic_radius = causticRadius;
+        Object.assign(spec, ViewerProject.denoiseSettings(studio.denoise));
         Object.assign(spec, ViewerProject.panelSettings(studio.light, studio));
         if (studio.angle !== 0 || studio.strength !== 1 || studio.ev !== 0)
           throw Error(

@@ -65,6 +65,89 @@ fn spatial_reduces_noise_preserving_hdr_and_surface_boundaries() {
     assert!(residual < 0.25 * noise);
 }
 
+// Deterministic, approximately uniform noise in [-1, 1].
+fn fluctuation(i: usize) -> f32 {
+    let h = (i as u32 + 12345).wrapping_mul(0x9e37_79b9);
+    let h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+    (h ^ (h >> 15)) as f32 / 2147483648. - 1.
+}
+
+#[test]
+fn unannotated_and_low_budget_frames_keep_the_broad_filter() {
+    let (mut raw, mut scene, camera) = fixture(16, 8);
+    scene.instances[0].material = Material::glass();
+    for (i, color) in raw.linear.iter_mut().enumerate() {
+        *color = Vec3::splat(0.1 + 0.08 * fluctuation(i));
+    }
+    let mut reference = raw.clone();
+    let mut filter = Denoiser::default();
+    filter.spatial(&mut reference, &scene, &camera).unwrap();
+    assert_ne!(reference.linear, raw.linear);
+    // Switch budgets on the same allocation to catch stale range estimates.
+    for samples in [128, 1, 4, 0] {
+        let mut frame = raw.clone();
+        filter.set_samples(samples);
+        filter.spatial(&mut frame, &scene, &camera).unwrap();
+        if samples == 128 {
+            assert_ne!(frame.linear, reference.linear);
+        } else {
+            assert_eq!(frame.linear, reference.linear);
+        }
+    }
+}
+
+#[test]
+fn dark_shadow_stays_sharp_on_a_single_noisy_surface() {
+    let (mut frame, scene, camera) = fixture(48, 24);
+    let shadow = Vec3::new(0.006, 0.010, 0.016);
+    let lit = Vec3::new(0.015, 0.022, 0.039);
+    let target = |x| if x < 24 { shadow } else { lit };
+    let mut noise = 0.;
+    for (i, color) in frame.linear.iter_mut().enumerate() {
+        let error = Vec3::splat(0.0009 * fluctuation(i));
+        noise += error.length_squared();
+        *color = target(i % frame.width) + error;
+    }
+    let mut filter = Denoiser::default();
+    filter.set_samples(64);
+    filter.spatial(&mut frame, &scene, &camera).unwrap();
+    let mut residual = 0.;
+    for row in frame.linear.chunks_exact(frame.width) {
+        assert!(row[23].abs_diff_eq(shadow, 0.001));
+        assert!(row[24].abs_diff_eq(lit, 0.001));
+        for (x, color) in row.iter().enumerate() {
+            residual += (*color - target(x)).length_squared();
+        }
+    }
+    assert!(residual < noise * 0.2, "{residual} vs {noise}");
+}
+
+#[test]
+fn high_sample_filter_preserves_one_pixel_highlights_and_reduces_noise() {
+    let (mut frame, scene, camera) = fixture(48, 24);
+    let target = |i: usize| if i.is_multiple_of(4) { 0.45 } else { 0.36 };
+    let mut noise = 0.;
+    for (i, color) in frame.linear.iter_mut().enumerate() {
+        let error = 0.022 * fluctuation(i);
+        noise += error * error;
+        *color = Vec3::splat(target(i) + error);
+    }
+    let mut filter = Denoiser::default();
+    filter.set_samples(256);
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    let mut residual = 0.;
+    let mut contrast = 0.;
+    for (i, color) in frame.linear.iter().enumerate() {
+        residual += (color.x - target(i)).powi(2);
+        if i.is_multiple_of(4) {
+            contrast += color.x - frame.linear[i + 1].x;
+        }
+    }
+    contrast /= (frame.linear.len() / 4) as f32;
+    assert!(contrast > 0.08, "{contrast}");
+    assert!(residual < noise * 0.55, "{residual} vs {noise}");
+}
+
 #[test]
 fn static_average_is_linear_and_reset_drops_history() {
     let (mut frame, scene, camera) = fixture(1, 1);

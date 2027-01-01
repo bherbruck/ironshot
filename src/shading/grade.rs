@@ -39,11 +39,17 @@ impl ToneMap {
     /// Scene-linear to display-linear RGB at unit log contrast.
     #[inline]
     pub fn apply(self, linear: Vec3) -> Vec3 {
+        self.with_contrast(linear, 1.)
+    }
+
+    /// Slope about the AgX log-encoded middle gray, before the sigmoid.
+    /// Clip has no logarithmic encoding and ignores this control.
+    pub(crate) fn with_contrast(self, linear: Vec3, slope: f32) -> Vec3 {
         let rgb = linear.clamp(Vec3::ZERO, Vec3::splat(f32::MAX));
         match self {
             Self::Clip => rgb.min(Vec3::ONE),
-            Self::AgX => agx(rgb).powf(2.2),
-            Self::AgXOcio => ocio(rgb),
+            Self::AgX => agx(rgb, slope).powf(2.2),
+            Self::AgXOcio => ocio(rgb, slope),
         }
     }
 
@@ -51,7 +57,7 @@ impl ToneMap {
     pub(super) fn rgba(self, linear: Vec3) -> [u8; 4] {
         let encoded = match self {
             // Combine the AgX gamma and the sRGB transfer's power segment.
-            Self::AgX => agx(linear.clamp(Vec3::ZERO, Vec3::splat(f32::MAX))).map(|x| {
+            Self::AgX => agx(linear.clamp(Vec3::ZERO, Vec3::splat(f32::MAX)), 1.).map(|x| {
                 if x <= 0.0031308_f32.powf(1.0 / 2.2) {
                     12.92 * crate::math::powf(x, 2.2)
                 } else {
@@ -68,7 +74,16 @@ impl ToneMap {
 }
 
 #[inline]
-fn agx(rgb: Vec3) -> Vec3 {
+fn contrast(x: f32, slope: f32) -> f32 {
+    const PIVOT: f32 = 10.0 / 16.5;
+    if slope == 1. {
+        x
+    } else {
+        (x - PIVOT) * slope + PIVOT
+    }
+}
+
+fn agx(rgb: Vec3, slope: f32) -> Vec3 {
     const INSET: Mat3 = Mat3::from_cols(
         Vec3::new(0.84247906, 0.04232824, 0.04237565),
         Vec3::new(0.0784336, 0.87846864, 0.0784336),
@@ -81,12 +96,13 @@ fn agx(rgb: Vec3) -> Vec3 {
     );
     let mapped = (INSET * rgb).map(|value| {
         let x = ((crate::math::log2(value.max(1e-7)) + 12.47393) / 16.5).clamp(0.0, 1.0);
+        let x = contrast(x, slope).clamp(0., 1.);
         (((((15.5 * x - 40.14) * x + 31.96) * x - 6.868) * x + 0.4298) * x + 0.1191) * x - 0.00232
     });
     (OUTSET * mapped).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
-fn ocio(rgb: Vec3) -> Vec3 {
+fn ocio(rgb: Vec3, slope: f32) -> Vec3 {
     const INSET: Mat3 = Mat3::from_cols(
         Vec3::new(0.544813, 0.14041553, 0.088811904),
         Vec3::new(0.37379614, 0.75414324, 0.1788851),
@@ -99,7 +115,7 @@ fn ocio(rgb: Vec3) -> Vec3 {
     );
     let inset = INSET * rgb;
     let mut mapped = inset.map(|value| {
-        let x = ((value.max(1e-10).log2() + 12.473931) / 16.5).clamp(-10.0, 10.0);
+        let x = contrast((value.max(1e-10).log2() + 12.473931) / 16.5, slope).clamp(-10.0, 10.0);
         let offset = x - 10.0 / 16.5;
         let scale = if offset < 0.0 { -0.5656756 } else { 0.7151983 };
         let t = 2.4 * offset / scale;
@@ -135,6 +151,16 @@ fn ocio(rgb: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contrast_pivots_at_middle_gray() {
+        for mapper in [ToneMap::AgX, ToneMap::AgXOcio] {
+            let f = |v, s| mapper.with_contrast(Vec3::splat(v), s).x;
+            assert!(f(0.04, 1.2) < f(0.04, 1.));
+            assert!((f(0.18, 1.2) - f(0.18, 1.)).abs() < 0.001);
+            assert!(f(0.8, 1.2) > f(0.8, 1.));
+        }
+    }
 
     #[test]
     fn srgb_bytes_round_trip() {

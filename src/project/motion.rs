@@ -10,8 +10,9 @@ use serde::Deserialize;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Demo {
+pub(crate) enum Demo {
     Bearing,
+    Celadon,
     Planetary,
 }
 

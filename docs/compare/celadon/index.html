@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Celadon · Bloodshot and Ironshot</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0a0e13;color:#f5f5f2;font:15px/1.5 system-ui,sans-serif}
+main{width:min(960px,94vw);margin:auto;padding:24px 0 44px}
+header,nav,footer,.tools{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+nav{padding-bottom:16px;border-bottom:1px solid #253039}
+a{color:#a7ddcc;text-underline-offset:4px}
+h1{font:normal clamp(38px,6vw,64px)/1.1 Georgia,serif;margin:22px 0 8px}
+p{color:#b7c1c9;max-width:76ch;margin:8px 0 20px}
+button,select{font:inherit;color:inherit;border:1px solid #44505a;border-radius:6px;background:#151c24;padding:7px 12px;cursor:pointer}
+button[aria-pressed=true]{background:#b1dece;color:#091516;border-color:#b1dece}
+.tools{margin-bottom:12px}
+figure{--split:50%;margin:0;position:relative;aspect-ratio:16/9;overflow:hidden;border-radius:8px;background:#151c24}
+img,input{position:absolute;inset:0;width:100%;height:100%;margin:0}
+#left{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+#divider{position:absolute;top:0;bottom:0;left:var(--split);width:2px;transform:translateX(-50%);background:#fff9}
+#divider::after{content:"‹ ›";white-space:pre;display:grid;place-items:center;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);border-radius:50%;width:38px;height:38px;background:#f5f5f2;color:#0a0e13;font-size:20px}
+input{opacity:0;cursor:ew-resize;touch-action:pan-y}
+figure:focus-within{outline:2px solid #bbefdc;outline-offset:3px}
+figure b{position:absolute;top:12px;padding:4px 10px;font-size:13px;background:#070a0fbe;border-radius:4px}
+#first{left:12px}#second{right:12px}
+footer{padding:12px 0;border-bottom:1px solid #253039;font-size:14px}
+output{font-variant-numeric:tabular-nums;color:#e6edea}
+details{margin-top:16px}summary{cursor:pointer}
+@media(max-width:580px){button,select{font-size:14px;padding:6px 9px}figure b{top:5px;font-size:11px}footer{gap:6px}}
+</style>
+<main>
+<nav><strong>Ironshot &nbsp; / &nbsp; Renderer comparisons</strong><a href="../../#celadon">Open the live scene ↗</a></nav>
+<header><h1>Celadon</h1><span>960 × 540 &nbsp; · &nbsp; 60 fps &nbsp; · &nbsp; 2 s</span></header>
+<p>Drag across the cup to compare Anomaly’s original Bloodshot render on the left with the Rust port on the right. Watch the glaze on the rim and the reflection along the foot.</p>
+<div class="tools">
+<div role="group" aria-label="Frame">
+<button data-f="0">000 · Foot</button>
+<button data-f="57" aria-pressed="true">057 · Rim</button>
+<button data-f="119">119 · Interior</button>
+</div>
+<label>Ironshot filter &nbsp;<select id="mode"><option value="guided">Guided</option><option value="cuda">OIDN · CUDA</option></select></label>
+</div>
+<figure>
+<img id="right" src="guided-57.png" alt="Ironshot render of a glazed green cup with a brass foot">
+<img id="left" src="bloodshot-57.png" alt="Bloodshot reference from the original Celadon film">
+<b id="first">Bloodshot</b><b id="second">Ironshot</b>
+<div id="divider"></div>
+<input aria-label="Bloodshot share of image" type="range" min="0" max="100" value="50" step="0.1">
+</figure>
+<footer><a id="original" href="bloodshot-57.png">Bloodshot PNG</a><output aria-live="polite"></output><a id="port" href="guided-57.png">Ironshot PNG</a></footer>
+<details open>
+<summary>How the frames were made</summary>
+<p>Bloodshot 0.1.2 ran its <a href="https://github.com/anomalyco/bloodshot/blob/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2/src/examples/flagship/celadon.blood">original example</a> on CPU. The <a href="https://github.com/bherbruck/ironshot/blob/main/src/celadon.rs">Rust port</a> traced 48 samples per pixel with five bounces on an RTX 4090 using Vulkan. The filter selector changes only the Ironshot image.</p>
+<p>Mean absolute error (MAE) averages the absolute difference across all RGB channels on a 0–255 scale. Peak is the largest channel difference. The light transport, bloom, shutter and denoising differ. These three frames test one scene.</p>
+<a href="https://github.com/bherbruck/ironshot/blob/main/docs/compare/celadon/README.md">Reproduce the comparison</a> &nbsp; · &nbsp; <a href="../">Compare Ironshot with Cycles</a>
+</details>
+</main>
+<script>
+const el = s => document.querySelector(s);
+const data = {
+  guided: {0:[3.220,71],57:[3.371,91],119:[3.355,78]},
+  cuda: {0:[3.213,53],57:[3.365,65],119:[3.350,65]},
+};
+const range = el("input");
+function slide() {
+  el("figure").style.setProperty("--split",range.value+"%");
+  el("#first").hidden = +range.value < 15;
+  el("#second").hidden = +range.value > 85;
+}
+range.oninput = slide;
+function render() {
+  const [f,filter] = location.hash.slice(1).split("/");
+  const frame = ["0","57","119"].includes(f) ? f : "57";
+  const mode = filter === "cuda" ? "cuda" : "guided";
+  el("#mode").value = mode;
+  for (const button of document.querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button.dataset.f === frame));
+    button.onclick = () => location.hash = button.dataset.f + "/" + mode;
+  }
+  el("#mode").onchange = e => location.hash = frame + "/" + e.target.value;
+  el("#left").src = el("#original").href = "bloodshot-" + frame + ".png";
+  el("#right").src = el("#port").href = mode + "-" + frame + ".png";
+  const [mae,peak] = data[mode][frame];
+  el("output").textContent = "RGB MAE " + mae.toFixed(3) + "  ·  Peak " + peak;
+}
+window.onhashchange = render;
+render();
+</script>
+</html>

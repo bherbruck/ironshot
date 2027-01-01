@@ -4,6 +4,10 @@
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
+**[Try Celadon](https://bherbruck.github.io/ironshot/#celadon)** · [Compare three frames with Bloodshot](https://bherbruck.github.io/ironshot/compare/celadon/) · [Denoising options](docs/denoising.md)
+
+Celadon is a [direct Rust port](src/celadon.rs) of [Anomaly’s original Bloodshot film](https://github.com/anomalyco/bloodshot/blob/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2/src/examples/flagship/celadon.blood). The projection lens, thrust bearing and F6 coupling were created for Ironshot. The projects under [examples/bloodshot](examples/bloodshot/) exercise Bloodshot’s project format.
+
 **[Open the projection lens](https://bherbruck.github.io/ironshot/#lens)** · [Compare with Cycles Shadow Caustics](https://bherbruck.github.io/ironshot/compare/#lens/query) · [Photon mapping guide](docs/caustics.md)
 
 [![A rotating glass element focuses light into a five-lobed pattern on ceramic](docs/compare/lens-query.png)](https://bherbruck.github.io/ironshot/#lens)

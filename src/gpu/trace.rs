@@ -25,6 +25,8 @@
 //! instances. The ordinary shader omits these tables and scattering functions.
 //! [GpuPathTracer::caustics] enables a focused photon pass. Light paths
 //! and receiver queries run on the GPU and share a camera-independent map.
+//! [GpuPathTracer::set_denoise] optionally filters the display and linear
+//! image on the GPU, leaving the path sums and light passes untouched.
 //!
 //! Native hosts can use `GpuPathTracer::render_lighting` to capture ten
 //! additive passes and optional [light groups](crate::trace::passes::LightGroups)
@@ -143,6 +145,7 @@ pub struct GpuPathTracer {
     image: Option<Image>,
     settings: Option<Settings>,
     accumulated: u32,
+    denoise: bool,
     #[cfg(not(target_arch = "wasm32"))]
     export: Option<(Texture, Readback)>,
 }
@@ -296,6 +299,7 @@ impl GpuPathTracer {
             world: None,
             image: None,
             accumulated: 0,
+            denoise: false,
             #[cfg(not(target_arch = "wasm32"))]
             export: None,
         })
@@ -317,6 +321,20 @@ impl GpuPathTracer {
     /// Samples recorded, including pending submissions.
     pub fn accumulated_samples(&self) -> u32 {
         self.accumulated
+    }
+    /// Filter the scene-linear image before display grading and ordinary
+    /// readback. Disabled by default. This changes only the next resolve,
+    /// so switching it preserves every accumulated path. Use [Self::refresh]
+    /// to update a paused viewport without sampling again.
+    ///
+    /// Additive lighting exports always use unfiltered contributions and beauty.
+    pub fn set_denoise(&mut self, enabled: bool) {
+        self.denoise = enabled;
+    }
+
+    /// Whether ordinary viewport and image resolves use spatial denoising.
+    pub fn denoise(&self) -> bool {
+        self.denoise
     }
     /// Discard history while retaining geometry and buffer allocations.
     pub fn reset(&mut self) {
@@ -342,6 +360,36 @@ impl GpuPathTracer {
         target: &Texture,
     ) -> Result<(), RenderError> {
         self.record(encoder, scene, camera, target, false)
+    }
+
+    /// Resolve the most recently recorded image again, without tracing rays.
+    /// Supply the same scene and a same-size [COLOR] target. Submit after
+    /// the original pass. A reset or a new image requires [Self::encode].
+    pub fn refresh(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        target: &Texture,
+    ) -> Result<(), RenderError> {
+        if self.accumulated == 0 {
+            return Err(GpuError::Limit("no accumulated paths to resolve").into());
+        }
+        Self::check_target(target)?;
+        let image = self.image.as_ref().unwrap();
+        if image.attachments.depth.size() != target.size() {
+            return Err(GpuError::Target.into());
+        }
+        let mut globals = pipeline::Globals::new(
+            scene,
+            self.settings.unwrap(),
+            self.world.as_ref().unwrap(),
+            image,
+        );
+        globals.image[3] = self.accumulated;
+        let uniform = globals.upload(&self.device);
+        self.pipelines
+            .display(encoder, &self.device, &uniform, image, target, self.denoise);
+        Ok(())
     }
 
     fn record(
@@ -370,8 +418,24 @@ impl GpuPathTracer {
                 first: self.accumulated,
                 count: self.samples,
             },
+            self.denoise,
         );
         self.accumulated = total;
+        Ok(())
+    }
+
+    fn check_target(target: &Texture) -> Result<(), GpuError> {
+        if target.format() != COLOR
+            || target.sample_count() != 1
+            || target.mip_level_count() != 1
+            || target.size().depth_or_array_layers != 1
+            || target.dimension() != wgpu::TextureDimension::D2
+            || !target
+                .usage()
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(GpuError::Target);
+        }
         Ok(())
     }
 
@@ -386,18 +450,8 @@ impl GpuPathTracer {
         if !self.glossy_filter.is_finite() || self.glossy_filter < 0. {
             return Err(GpuError::Limit("expected a finite, nonnegative glossy filter").into());
         }
+        Self::check_target(target)?;
         let size = target.size();
-        if target.format() != COLOR
-            || target.sample_count() != 1
-            || target.mip_level_count() != 1
-            || size.depth_or_array_layers != 1
-            || target.dimension() != wgpu::TextureDimension::D2
-            || !target
-                .usage()
-                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-        {
-            return Err(GpuError::Target.into());
-        }
         let settings = Settings {
             caustics: self.caustics,
             guiding: self.guiding,

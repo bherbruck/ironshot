@@ -160,6 +160,23 @@ fn key(args: &Args, matches: &ArgMatches) -> Result<String> {
         digest.update(serde_json::to_vec(&(id, values))?);
     }
     let mut files = BTreeSet::new();
+    if args.oidn {
+        let path = crate::filter::runtime()?;
+        if let Some(dir) = path.parent() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("OpenImageDenoise")
+                    && entry.path().is_file()
+                {
+                    files.insert(entry.path());
+                }
+            }
+        }
+        files.insert(path);
+    }
     if let Some(path) = &args.composite {
         files.extend(super::composite::dependencies(path)?);
     }

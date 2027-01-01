@@ -16,6 +16,7 @@ pub(super) struct SurfaceRenderer {
     renderer: GpuRenderer,
     tracer: Result<GpuPathTracer, String>,
     tracing: Arc<AtomicBool>,
+    refresh_pending: bool,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     blit: wgpu::RenderPipeline,
@@ -86,6 +87,7 @@ impl SurfaceRenderer {
             renderer,
             tracer,
             tracing: Arc::new(AtomicBool::new(false)),
+            refresh_pending: false,
             surface,
             config,
             blit,
@@ -124,6 +126,17 @@ impl SurfaceRenderer {
             tracer.transparent = enabled;
             tracer.reset();
         }
+    }
+
+    pub(super) fn set_denoise(&mut self, enabled: bool) -> Result<(), String> {
+        let tracer = self.tracer.as_mut().map_err(|e| e.clone())?;
+        // A completed trace may have no more refinement frames scheduled.
+        // Its next snapshot must resolve the same samples with the new filter.
+        if tracer.denoise() != enabled {
+            tracer.set_denoise(enabled);
+            self.refresh_pending = tracer.accumulated_samples() > 0;
+        }
+        Ok(())
     }
 
     pub(super) fn guiding(&mut self, paths: u32) -> Result<(), String> {
@@ -245,8 +258,19 @@ impl SurfaceRenderer {
                     .map_err(|e| e.to_string())?;
                 tracer.accumulated_samples()
             }
-            // Redisplay the converged target for toBlob without touching its samples.
-            Pass::Snapshot => self.tracer.as_ref().map_or(0, |t| t.accumulated_samples()),
+            Pass::Snapshot => {
+                // Queue the resolve behind any in-flight refinement. The
+                // following blit and canvas readback see the same image.
+                if self.refresh_pending
+                    && let Ok(tracer) = &mut self.tracer
+                    && tracer.accumulated_samples() > 0
+                {
+                    tracer
+                        .refresh(&mut encoder, scene, &target.color)
+                        .map_err(|e| e.to_string())?;
+                }
+                self.tracer.as_ref().map_or(0, |t| t.accumulated_samples())
+            }
         };
         let view = output.texture.create_view(&Default::default());
         {
@@ -269,6 +293,7 @@ impl SurfaceRenderer {
         }
         let queue = self.renderer.queue();
         queue.submit([encoder.finish()]);
+        self.refresh_pending = false;
         if pass == Pass::Refine {
             // Never build a queue of stale rays behind an interactive drag.
             let tracing = Arc::clone(&self.tracing);

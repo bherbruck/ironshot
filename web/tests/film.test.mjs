@@ -131,6 +131,30 @@ test("film and portable edits retain inherited, off, custom and CPU-only caustic
   assert.deepEqual(parse(FilmProject.write((await read(native)).sequence)), native);
 });
 
+test("film denoising retains inherited, enabled and explicitly disabled shots across edits", async () => {
+  const settings = [{}, { denoise: true }, { denoise: false }];
+  const tracks = [settings.map((fields, i) => ({ ...fields, start: i * 6, end: (i + 1) * 6 }))];
+  const project = await read({ fps: 24, tracks });
+  const restored = await ViewerProject.unpack(
+    ViewerProject.packSequence(project, project.sequence, project.edit),
+  );
+  const output = FilmProject.write(restored.sequence);
+  assert.equal(output.notices.length, 0);
+  const film = parse(output);
+  for (const [i, expected] of settings.entries()) {
+    const { studio } = restored.sequence.items[i].project.state;
+    assert.equal(studio.denoise, expected.denoise);
+    assert.equal(film.tracks[0][i].denoise, expected.denoise);
+  }
+  assert.deepEqual(parse(FilmProject.write((await read(film)).sequence)), film);
+  for (const denoise of [null, "false", 0, 1, [], {}])
+    await assert.rejects(read({ tracks: [[{ start: 0, end: 4, denoise }]] }), /denois/i);
+  await assert.rejects(
+    read({ tracks: [[{ start: 0, end: 4, solid: [0, 0, 0, 1], denoise: true }]] }),
+    /denois/i,
+  );
+});
+
 test("native caustic limits apply before playback and exclude plate layers", async () => {
   for (const patch of [
     { caustics: -1 },

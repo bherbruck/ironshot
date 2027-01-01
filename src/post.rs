@@ -41,6 +41,8 @@ pub enum PostError {
     Strength(&'static str),
     #[error("invalid exposure")]
     Exposure,
+    #[error("AgX log contrast must be finite and between 0.25 and 4")]
+    Contrast,
     #[error("non-finite scene radiance at pixel {0}")]
     Radiance(usize),
 }
@@ -55,6 +57,21 @@ impl PostProcess {
         lighting: &Lighting,
         seed: u32,
     ) -> Result<(), PostError> {
+        self.apply_with_contrast(frame, lighting, seed, 1.)
+    }
+
+    /// As [Self::apply], with Bloodshot's AgX log contrast control.
+    /// A slope of one preserves the default grade. Clip ignores contrast.
+    pub fn apply_with_contrast(
+        &self,
+        frame: &mut Frame,
+        lighting: &Lighting,
+        seed: u32,
+        slope: f32,
+    ) -> Result<(), PostError> {
+        if !(0.25..=4.).contains(&slope) {
+            return Err(PostError::Contrast);
+        }
         for (name, value) in [
             ("bloom", self.bloom),
             ("vignette", self.vignette),
@@ -91,7 +108,12 @@ impl PostProcess {
                         continue;
                     }
                     let i = y * w + x;
-                    if bloom.is_none() && k == 0.0 && self.grain == 0.0 && self.lut.is_none() {
+                    if slope == 1.
+                        && bloom.is_none()
+                        && k == 0.0
+                        && self.grain == 0.0
+                        && self.lut.is_none()
+                    {
                         px[..3].copy_from_slice(&lighting.rgba(src[i])[..3]);
                         continue;
                     }
@@ -103,7 +125,10 @@ impl PostProcess {
                     }
                     let dx = (2 * x + 1) as f32 - w as f32;
                     linear /= (1.0 + k * (dx * dx + dy * dy)).powi(2);
-                    let mut rgb = lighting.tone_map.apply(linear).map(srgb_encode);
+                    let mut rgb = lighting
+                        .tone_map
+                        .with_contrast(linear, slope)
+                        .map(srgb_encode);
                     if let Some(lut) = &self.lut {
                         rgb = lut.sample(rgb).clamp(Vec3::ZERO, Vec3::ONE);
                     }

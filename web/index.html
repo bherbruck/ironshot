@@ -37,7 +37,7 @@
   <div class="divider"></div>
   <label class="pick scene">
     <svg><use href="#box"/></svg>
-    <select aria-label="Scene" id="scene"><option value="bearing">Thrust bearing</option><option value="planetary">Planetary gears</option></select>
+    <select aria-label="Scene" id="scene"><option value="bearing">Thrust bearing</option><option value="planetary">Planetary gears</option><option value="celadon">Celadon · Bloodshot</option></select>
     <svg class="chevron"><use href="#down"/></svg>
   </label>
   <span class="spacer"></span>
@@ -156,6 +156,7 @@
           <option value="16384">16,384 paths</option><option value="65536">65,536 paths</option>
         </select></label>
         <p id="guideHelp" hidden>Training runs on the CPU once per view. Enable for difficult indirect light.</p>
+        <label title="Reduce noise on WebGPU path traces without changing the samples">Denoise<input type="checkbox" id="denoise"></label>
         <label>Caustics<select id="caustics" title="Trace light through closed glass onto nearby surfaces with WebGPU">
           <option value="0">Off</option><option value="16384">16,384 photons</option>
           <option value="65536">65,536 photons</option><option value="262144">262,144 photons</option>

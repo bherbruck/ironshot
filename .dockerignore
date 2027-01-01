@@ -12,6 +12,7 @@ examples/*
 docs/*
 !docs/*.md
 !examples/showreel.json
+!examples/celadon.json
 !examples/coupling.glb
 !examples/lens.glb
 !examples/lens.py

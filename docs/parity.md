@@ -11,6 +11,8 @@ Ironshot aims to cover the film workflows in [Bloodshot b3410cf](https://github.
 
 ## Rendering and assets
 
+[Celadon](compare/celadon/README.md) compares three frames rendered with Bloodshot’s original executable against a Rust port. Other scene studies use Ironshot examples unless credited to an upstream film. [Denoising](denoising.md) covers WebGPU preview filtering, native guided filtering and optional OIDN 2. Cross-frame stability, full cinema grading and the remaining flagship films are open.
+
 | Area | Working path and evidence | Open |
 | --- | --- | --- |
 | Fast previews | Rust rasterization, native GPU and browser WebGPU, CPU fallback. [Viewport tests](../tests/viewport.rs) and [GPU tests](../tests/gpu.rs) | Cross-vendor performance and pixel checks on Apple Silicon, AMD and integrated devices |

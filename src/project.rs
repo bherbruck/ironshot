@@ -1,16 +1,17 @@
 //! Frame-indexed assembly edits with camera and lens motion per layer.
 pub(crate) mod masks;
 mod motion;
+use super::filter::NativeFilter;
 use super::{Args, Backend, Finish, Set, Shot, ShotOptions, plate, setup};
 use anyhow::{Context, Result, ensure};
 use ironshot::{
     Camera, Frame, Lighting, ToneMap,
     animation::FrameRate,
     demo,
-    denoise::Denoiser,
     edit::{Clip, Fades, Timeline, Track},
 };
-use motion::{CameraKey, CameraSpace, Demo, Transition};
+pub(crate) use motion::Demo;
+use motion::{CameraKey, CameraSpace, Transition};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -139,6 +140,8 @@ struct Spec {
     caustics: Option<u32>,
     #[serde(default, deserialize_with = "present")]
     caustic_radius: Option<f32>,
+    #[serde(default, deserialize_with = "present")]
+    denoise: Option<bool>,
     material: Option<Finish>,
     #[serde(default)]
     orbit: [f32; 2],
@@ -167,6 +170,8 @@ enum Source {
 struct SceneSource {
     shot: Shot,
     options: ShotOptions,
+    pitch_offset: f32,
+    custom_aperture: bool,
     spec: Spec,
     zoom: [f32; 2],
     duration: Duration,
@@ -182,7 +187,7 @@ pub(super) struct Edit {
     timeline: Timeline,
     sources: Vec<Source>,
     active_plates: Vec<usize>,
-    denoiser: Option<Denoiser>,
+    denoiser: Option<NativeFilter>,
     pub lighting: Lighting,
     pub end: u32,
     frame_locked: bool,
@@ -353,7 +358,9 @@ impl Edit {
             active_plates: vec![],
             lighting,
             end,
-            denoiser: (args.denoise && !args.cycles).then(Denoiser::default),
+            denoiser: (!args.cycles)
+                .then(|| NativeFilter::new(args))
+                .transpose()?,
         })
     }
 
@@ -480,6 +487,7 @@ impl Source {
                 s.caustics.is_none() && s.caustic_radius.is_none(),
                 "caustics and caustic_radius are only valid on 3D shots"
             );
+            ensure!(s.denoise.is_none(), "denoise is only valid on 3D shots");
             let files = s
                 .plate_files
                 .map(|paths| paths.iter().map(|p| base.join(p)).collect::<Vec<_>>());
@@ -621,6 +629,10 @@ impl Source {
             "shot zoom should be in 0.01..100"
         );
         local.transparent |= s.transparent;
+        // Exported WebGPU shots may also be opened as raster previews.
+        if let Some(enabled) = s.denoise {
+            local.denoise = enabled && (args.trace > 0 || args.cycles);
+        }
         // A budget replaces the whole CLI photon configuration. An omitted
         // radius uses automatic sizing for the shot's own scene and budget.
         if s.caustics.is_some() || s.caustic_radius.is_some() {
@@ -629,16 +641,18 @@ impl Source {
         }
         let options = ShotOptions::new(&local)?;
 
-        let mut shot = setup(&local, aspect, matches!(s.demo, Some(Demo::Planetary)))?;
+        let mut shot = setup(&local, aspect, s.demo)?;
         if !s.camera_keys.is_empty()
             && s.input.is_none()
-            && !matches!(s.demo, Some(Demo::Planetary))
+            && matches!(s.demo, None | Some(Demo::Bearing))
         {
             shot.base = ironshot::camera::bearing_view(aspect);
         }
         Ok(Self::Scene(Box::new(SceneSource {
             shot,
             options,
+            pitch_offset: local.pitch.to_radians(),
+            custom_aperture: local.aperture.is_some(),
             spec: s,
             zoom,
             duration,
@@ -688,6 +702,15 @@ impl SceneSource {
             }
         } else if matches!(self.spec.demo, Some(Demo::Planetary)) {
             ironshot::planetary::animate(&mut self.shot.scene, t);
+        } else if matches!(self.spec.demo, Some(Demo::Celadon)) {
+            camera = ironshot::celadon::Settings::default()
+                .camera(t)
+                .orbit(0., self.pitch_offset);
+            camera.projection = self.shot.base.projection;
+            if self.custom_aperture {
+                camera.lens_radius = self.shot.base.lens_radius;
+                camera.focus_distance = self.shot.base.focus_distance;
+            }
         } else if self.spec.input.is_none() {
             demo::animate(&mut self.shot.scene, t);
         }
@@ -742,7 +765,7 @@ impl SceneSource {
         output_frame: f64,
         [w, h]: [u32; 2],
         seed: u32,
-        denoiser: Option<&mut Denoiser>,
+        denoiser: Option<&mut NativeFilter>,
     ) -> Result<Frame> {
         let mut frame = Frame::new(w, h)?;
         frame.enable_linear();
@@ -757,8 +780,10 @@ impl SceneSource {
             &super::Capture::Beauty,
             self.options,
         )?;
-        if let Some(filter) = denoiser {
-            filter.spatial(&mut frame, scene, &camera)?
+        if self.options.denoise
+            && let Some(filter) = denoiser
+        {
+            filter.apply(&mut frame, scene, &camera, false)?
         }
         Ok(frame)
     }

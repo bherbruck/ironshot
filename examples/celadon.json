@@ -1,0 +1,4 @@
+{
+  "fps": 60,
+  "tracks": [[{"start": 0, "end": 120, "demo": "celadon", "denoise": true}]]
+}

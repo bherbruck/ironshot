@@ -28,6 +28,14 @@ pub(super) struct Globals {
 }
 
 impl Globals {
+    pub fn upload(&self, device: &Device) -> Buffer {
+        device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("Path settings"),
+            contents: bytemuck::bytes_of(self),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    }
+
     pub fn new(scene: &Scene, settings: Settings, world: &World, image: &Image) -> Self {
         let camera = settings.camera;
         let size = image.attachments.depth.size();
@@ -144,6 +152,7 @@ pub(super) struct Pipelines {
     #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
     capture: PipelineCache,
     resolve: wgpu::RenderPipeline,
+    denoise: OnceLock<wgpu::RenderPipeline>,
     pub(super) sobol: wgpu::TextureView,
 }
 
@@ -239,6 +248,12 @@ impl Pipelines {
                 include_str!("gather.wgsl")
             ));
             source = source.replace("// @caustics ", "");
+        }
+        // Both resolves use the shared base module, regardless of which
+        // specialized compute shader wrote the image.
+        if index == 0 && kernel == Kernel::Beauty {
+            source.push('\n');
+            source.push_str(include_str!("denoise.wgsl"));
         }
         // Fibre state includes four distributions per invocation. Keep
         // it out of the ordinary shader, including its private storage.
@@ -341,25 +356,19 @@ impl Pipelines {
         Ok(slot.get_or_init(|| pipeline))
     }
 
-    pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Ironshot path tracing"),
-            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, 0, Kernel::Beauty).into()),
-        });
-        let mut integrate = pipeline_cache();
-        integrate[0] = OnceLock::from(Self::compute(device, &module, 0, Kernel::Beauty));
-        let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Resolve accumulated radiance"),
+    fn resolver(device: &Device, module: &wgpu::ShaderModule, entry: &str) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(entry),
             layout: None,
             vertex: wgpu::VertexState {
-                module: &module,
+                module,
                 entry_point: Some("fullscreen"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("resolve"),
+                module,
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 targets: &[COLOR, LINEAR, IDS].map(|format| {
                     Some(wgpu::ColorTargetState {
@@ -380,7 +389,17 @@ impl Pipelines {
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
+        })
+    }
+
+    pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Ironshot path tracing"),
+            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, 0, Kernel::Beauty).into()),
         });
+        let mut integrate = pipeline_cache();
+        integrate[0] = OnceLock::from(Self::compute(device, &module, 0, Kernel::Beauty));
+        let resolve = Self::resolver(device, &module, "resolve");
         // Share the CPU tracer's digital net. An integer texture keeps the
         // compute shader within WebGPU's eight portable storage bindings.
         let net = &crate::trace::NET;
@@ -413,11 +432,12 @@ impl Pipelines {
             #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
             capture: pipeline_cache(),
             resolve,
+            denoise: OnceLock::new(),
             sobol,
         }
     }
 
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, pass: Pass<'_>) {
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, pass: Pass<'_>, denoise: bool) {
         let Pass {
             device,
             scene,
@@ -463,7 +483,7 @@ impl Pipelines {
                 let band = rows.min(height - y);
                 let uniform = self.dispatch(encoder, &pass, integrate, &globals, band);
                 if end - start <= chunk && y + band == height {
-                    self.display(encoder, device, &uniform, image, target);
+                    self.display(encoder, device, &uniform, image, target, denoise);
                 } else if let Some(queue) = submit {
                     // Native export owns its encoder. Submit bounded units so
                     // the OS can schedule other work during expensive shots.
@@ -490,11 +510,7 @@ impl Pipelines {
             ..
         } = *pass;
         let width = globals.image[0];
-        let uniform = device.create_buffer_init(&BufferInitDescriptor {
-            label: Some("Path settings"),
-            contents: bytemuck::bytes_of(globals),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform = globals.upload(device);
         let inputs = [
             entry(0, &uniform),
             entry(1, &world.objects),
@@ -549,10 +565,17 @@ impl Pipelines {
         uniform: &Buffer,
         image: &Image,
         target: &Texture,
+        denoise: bool,
     ) {
+        let pipeline = if denoise {
+            self.denoise
+                .get_or_init(|| Self::resolver(device, &self.module, "denoise"))
+        } else {
+            &self.resolve
+        };
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Trace result"),
-            layout: &self.resolve.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 entry(0, uniform),
                 entry(7, &image.sum),
@@ -586,7 +609,7 @@ impl Pipelines {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&self.resolve);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bindings, &[]);
         pass.draw(0..3, 0..1);
     }

@@ -7,6 +7,8 @@
 //! identified. Replacing a mesh (including a freshly deformed skin) or
 //! material drops history on that part. Lighting or viewport size changes
 //! invalidate the whole history. Changing display exposure is safe.
+//! Use [Denoiser::set_samples] when the render budget is known. This helps
+//! the filter distinguish Monte Carlo noise from details on a single part.
 //!
 //! ```
 //! use ironshot::{Camera, Frame, PathTracer, Scene, denoise::Denoiser};
@@ -22,6 +24,18 @@
 //! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+
+#[cfg(all(feature = "oidn", not(target_arch = "wasm32")))]
+mod guides;
+#[cfg(all(feature = "oidn", not(target_arch = "wasm32")))]
+mod native;
+#[cfg(all(feature = "oidn", not(target_arch = "wasm32")))]
+mod oidn;
+#[cfg(all(feature = "oidn", not(target_arch = "wasm32")))]
+pub use {
+    guides::guides,
+    oidn::{Oidn, OidnDevice},
+};
 
 mod spatial;
 mod temporal;
@@ -51,6 +65,7 @@ pub enum DenoiseError {
 /// Filter before compositing or drawing outlines. Alpha is preserved.
 pub struct Denoiser {
     passes: u8,
+    samples: u32,
     guides: Vec<Guide>,
     scratch: Vec<Vec3>,
     history: Option<History>,
@@ -68,10 +83,21 @@ impl Denoiser {
     pub fn new(passes: u8) -> Self {
         Self {
             passes: passes.min(5),
+            samples: 0,
             guides: Vec::new(),
             scratch: Vec::new(),
             history: None,
         }
+    }
+
+    /// Set the camera samples per pixel in each new input frame. Use zero
+    /// for an unknown budget. Up to four samples retain the original broad
+    /// filter. Above that budget the range adapts to local RGB variance.
+    ///
+    /// The hint applies to both spatial and temporal filtering. It persists
+    /// across [Self::reset] and does not change the temporal history weights.
+    pub fn set_samples(&mut self, samples: u32) {
+        self.samples = samples;
     }
 
     /// Drop accumulated radiance after a cut, seek or render setting change.
@@ -141,6 +167,9 @@ impl Denoiser {
             history.accumulate(frame, scene, camera, &self.guides, &mut self.scratch);
         } else {
             self.reset();
+        }
+        if self.passes > 0 {
+            spatial::ranges(frame, &mut self.guides, self.samples);
         }
         for pass in 0..self.passes {
             spatial::filter(frame, &self.guides, &mut self.scratch, pass);

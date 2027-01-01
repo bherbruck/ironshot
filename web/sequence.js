@@ -401,6 +401,7 @@ class SequenceRenderer {
       // One WebGPU surface is shared by all shots. Clear the previous
       // layer's photon pass for older projects and unlit cutaways.
       traceDevice.caustics(ViewerProject.webPhotons(studio.caustics), studio.causticRadius ?? 0);
+      traceDevice.set_denoise(studio.denoise === true);
       if (!view.ortho) player.lens(view.aperture / 100, view.focus / 100);
     }
     return player;

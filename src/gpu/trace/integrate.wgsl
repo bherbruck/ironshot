@@ -432,7 +432,9 @@ struct Fragment {
 }
 @fragment fn resolve(@builtin(position) pos: vec4f) -> Fragment {
     let index = u32(pos.x) + u32(pos.y)*globals.image.x;
-    let value = colors[index];
+    return resolve_color(index,colors[index]);
+}
+fn resolve_color(index:u32,value:vec4f) -> Fragment {
     if globals.background.w==0. {
         let count=bitcast<f32>(keys_in[index+globals.image.x*globals.image.y].x);
         let samples=f32(globals.image.z+globals.image.w);

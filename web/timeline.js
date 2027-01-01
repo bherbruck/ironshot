@@ -379,6 +379,11 @@ class ViewerProject {
 
   // An omitted budget inherits native renderer settings. Explicit zero
   // disables the pass. The shader uses the squared radius in f32.
+  static denoiseSettings(denoise) {
+    if (denoise === undefined) return {};
+    if (typeof denoise !== "boolean") throw Error("Use true or false for denoise.");
+    return { denoise };
+  }
   static causticSettings(caustics, causticRadius) {
     if (caustics === undefined && causticRadius === undefined) return {};
     if (!Number.isSafeInteger(caustics) || caustics < 0 || caustics > 10000000)
@@ -730,7 +735,7 @@ class ViewerProject {
           name.length <= 1024 &&
           !/[\\/\x00-\x1f]/.test(name)
         : name === null;
-    require(["local", "bearing", "planetary"].includes(state?.scene), "scene");
+    require(["local", "bearing", "planetary", "celadon"].includes(state?.scene), "scene");
     require((state.scene === "local") === Boolean(modelSize) &&
       asset(state.model, modelSize), "model");
     require(asset(state.hdr, hdrSize), "HDR file");
@@ -760,6 +765,7 @@ class ViewerProject {
     ViewerProject.panelSettings(look.light, look);
     require(!Object.hasOwn(look, "guiding") || [0, 4096, 16384, 65536].includes(look.guiding), "guiding");
     ViewerProject.causticSettings(look.caustics, look.causticRadius);
+    ViewerProject.denoiseSettings(look.denoise);
     require(typeof look.floor === "boolean" &&
       typeof look.finish === "string" &&
       integer(look.part, 0xffffffff) &&

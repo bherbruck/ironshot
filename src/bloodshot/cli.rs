@@ -8,7 +8,7 @@ pub(crate) use sample::MovieIndex;
 mod svg;
 use super::{Prepared, prepare};
 use anyhow::{Context, Result, ensure};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use ironshot::animation::FrameRate;
 use serde_json::{Value, json};
 use std::{
@@ -133,6 +133,12 @@ pub(crate) struct Job {
     /// Denoise path-traced 3D shots.
     #[arg(long)]
     denoise: bool,
+    /// Denoise native traced 3D shots with Open Image Denoise 2.
+    #[arg(long, conflicts_with = "cycles")]
+    oidn: bool,
+    /// OIDN device, independent of --gpu. Defaults to CPU.
+    #[arg(long, requires = "oidn", value_enum)]
+    oidn_device: Option<ironshot::denoise::OidnDevice>,
 }
 
 #[derive(Debug, Clone)]
@@ -577,11 +583,16 @@ impl Job {
         if let Some(radius) = self.caustic_radius {
             argv.push(format!("--caustic-radius={radius}").into());
         }
+        if let Some(device) = self.oidn_device {
+            argv.push("--oidn-device".into());
+            argv.push(device.to_possible_value().unwrap().get_name().into());
+        }
         for (name, enabled) in [
             ("--gpu", self.gpu),
             ("--cycles", self.cycles),
             ("--shadow-caustics", self.shadow_caustics),
             ("--denoise", self.denoise),
+            ("--oidn", self.oidn),
         ] {
             if enabled {
                 argv.push(name.into());

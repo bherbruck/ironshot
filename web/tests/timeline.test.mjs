@@ -95,6 +95,21 @@ test("path guiding budgets round trip and reject unsupported values", async () =
   }
 });
 
+test("portable projects keep optional GPU denoising strictly boolean", async () => {
+  const open = async (patch) => {
+    const state = { ...projectState, studio: { ...projectState.studio, ...patch } };
+    const file = ViewerProject.pack(state, Uint8Array.of(1), Uint8Array.of(2));
+    return (await ViewerProject.unpack(file)).state.studio;
+  };
+  assert.ok(!Object.hasOwn(await open({}), "denoise"), "legacy settings stay untouched");
+  for (const denoise of [true, false]) {
+    assert.equal((await open({ denoise })).denoise, denoise);
+  }
+  for (const denoise of [null, "false", 0, 1, [], {}]) {
+    await assert.rejects(open({ denoise }), /denois/i);
+  }
+});
+
 test("portable caustic controls omit defaults and validate the GPU photon and radius limits", async () => {
   const open = (patch) =>
     ViewerProject.unpack(
@@ -471,7 +486,7 @@ const shot = (overrides = {}) => ({
   ...overrides,
 });
 
-test("a shared GPU applies each shot's caustic settings once and clears the map at cuts", async () => {
+test("a shared GPU applies photon and denoise settings once per traced shot and clears them at cuts", async () => {
   const Renderer = runInNewContext(source + "\nSequenceRenderer", {
     PlatePool: class {},
     FilmGraphics: { required: () => false },
@@ -481,16 +496,17 @@ test("a shared GPU applies each shot's caustic settings once and clears the map 
     model: Uint8Array.of(1),
     hdr: Uint8Array.of(2),
   });
-  const glass = project({ caustics: 65536, causticRadius: 0.04, bounces: 0 });
+  const glass = project({ caustics: 65536, causticRadius: 0.04, bounces: 0, denoise: true });
   const sequence = new ShotSequence([
     shot({ project: glass }),
     shot({ project: project({}) }),
-    shot({ project: project({ caustics: 16384 }) }),
-    shot({ project: project({ caustics: 9999999 }) }),
+    shot({ project: project({ caustics: 16384, denoise: true }) }),
+    shot({ project: project({ caustics: 9999999, denoise: false }) }),
   ]);
   const edit = { frame: 0, selected: 0, speed: "1", preview: true, open: true };
   const restored = await ViewerProject.unpack(ViewerProject.packSequence(glass, sequence, edit));
   const launches = [];
+  const denoising = [];
   let spp = 0;
   const gpu = {
     transparent() {},
@@ -498,6 +514,9 @@ test("a shared GPU applies each shot's caustic settings once and clears the map 
       spp = 0;
     },
     guiding() {},
+    set_denoise(enabled) {
+      denoising.push(enabled);
+    },
     caustics(...args) {
       launches.push(args);
     },
@@ -528,6 +547,7 @@ test("a shared GPU applies each shot's caustic settings once and clears the map 
     [1048576, 0],
     [65536, 0.04],
   ]);
+  assert.deepEqual(denoising, [true, false, true, false, true]);
 });
 
 test("inclusive trims, fractional and reverse playback sample absolute source frames", () => {

@@ -36,7 +36,8 @@ required-features = ["cli"]
 portable-math = ["dep:libm", "glam/libm"]
 graphics = ["dep:tiny-skia", "dep:rustybuzz", "dep:unicode-bidi", "dep:unicode-script"]
 default = ["cli"]
-cli = ["dep:clap", "dep:gif", "dep:png", "dep:flate2", "cycles", "graphics", "dep:serde", "dep:sha2", "dep:quote", "dep:syn", "dep:roxmltree", "dep:svgtypes"]
+cli = ["oidn", "dep:clap", "dep:gif", "dep:png", "dep:flate2", "cycles", "graphics", "dep:serde", "dep:sha2", "dep:quote", "dep:syn", "dep:roxmltree", "dep:svgtypes"]
+oidn = ["dep:libloading", "dep:anyhow"]
 cycles = ["import", "dep:anyhow", "dep:exr", "dep:tempfile"]
 import = ["dep:gltf", "dep:base64", "dep:image", "dep:serde_json"]
 
@@ -48,6 +49,9 @@ browser = ["graphics", "dep:anyhow", "dep:serde", "dep:sha2", "dep:gif", "dep:ex
 wasm-bindgen = { version = "=0.2.129", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", features = ["HtmlCanvasElement","CanvasRenderingContext2d","ImageData"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = { version = "0.8.9", optional = true }
 
 [dependencies]
 roxmltree = { version = "0.21", optional = true }
