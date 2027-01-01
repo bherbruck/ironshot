@@ -57,6 +57,7 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <header><h1>Compare renderers</h1><div id="choices" role="group" aria-label="Scene">
 <button data-id="bearing" aria-pressed="true">Bearing</button>
 <button data-id="coupling" aria-pressed="false">F6 coupling</button>
+<button data-id="sweep" aria-pressed="false">F6 in motion</button>
 <button data-id="dial" aria-pressed="false">Machined dial</button>
 <button data-id="glass" aria-pressed="false">Glass</button>
 <button data-id="mesh" aria-pressed="false">Mesh lights</button>
@@ -65,10 +66,12 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <button data-id="coated" aria-pressed="false">Thin film</button>
 <button data-id="title" aria-pressed="false">Titles</button>
 <button data-id="motion" aria-pressed="false">Bloodshot edit</button>
+<button data-id="shutter" aria-pressed="false">Swipe blur</button>
 <button data-id="layers" aria-pressed="false">Cutouts</button>
 </div></header>
 <div id="versions">
 <button type="button" id="watch" hidden>Play edit</button>
+<label id="stepLabel" hidden>Frame <select id="pose"></select></label>
 <label>Left image <select id="version"><option value="native">GPU compute</option><option value="previous">Film preview</option></select></label>
 <button type="button" id="diff" aria-pressed="false">Difference ×8</button>
 </div>
@@ -95,6 +98,8 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 </main>
 <script>
 const notes = {
+ sweep:"At each of four shutter times both engines render the moving assembly with 32 samples per pixel. Switch between compute, hardware ray queries and guided queries. Check the copper washer edges and screw heads.",
+ shutter:"The two cards cross at frame 37. Both engines average 16 samples over 125° before grading. The MP4 uses the Windows CLI and the WebM uses the browser exporter.",
  coated:"Compare the two hub coatings against Ironshot CPU. Both GPU modes trace the same 320 and 435 nm materials at frame 26. Watch the highlights around the upper flange.",
  title:"Each frame uses the same DejaVu fonts in both renderers. Choose Frame 26 · System to see how platform defaults change the layout. Both engines use the same video.",
  motion:"Compare the Rust compositor with Bloodshot 0.1.2 on Vulkan. Frame 86 has the largest mean error. At frame 138, inspect the left edge of the rightmost card for the largest channel difference.",
@@ -113,6 +118,8 @@ const version=document.getElementById("version");
 // [mean absolute error, RMS error, peak absolute error, first peak x, first peak y]
 // Verified against the decoded PNG pairs by web/tests/compare.mjs.
 const errors={
+ shutter:{"frame0":[0.094,0.727,53,930,133],"frame36":[0.209,0.767,28,498,69],"frame37":[0.237,0.83,28,222,75],"frame38":[0.265,0.975,38,512,105],"frame64":[0.32,1.502,53,318,111],"frame85":[0.282,0.883,32,141,62],"frame133":[0.248,0.729,28,697,74]},
+ sweep:{"frame0":{"compute":[1.015,3.608,161,430,130],"query":[1.016,3.608,161,430,130],"guided":[1.033,3.646,161,430,130]},"frame26":{"compute":[0.777,2.864,99,419,170],"query":[0.775,2.862,99,419,170],"guided":[0.777,2.876,99,419,170]},"frame47":{"compute":[0.932,3.174,118,395,48],"query":[0.933,3.179,118,395,48],"guided":[0.933,3.18,118,395,48]},"frame72":{"compute":[0.885,2.936,102,351,122],"query":[0.885,2.938,102,351,122],"guided":[0.888,2.951,102,351,122]},"frame95":{"compute":[0.922,3.021,77,192,93],"query":[0.922,3.022,77,192,93],"guided":[0.924,3.036,77,192,93]},"frame120":{"compute":[0.844,3.165,157,311,83],"query":[0.844,3.166,157,311,83],"guided":[0.846,3.171,157,311,83]},"frame143":{"compute":[0.967,3.367,123,431,129],"query":[0.968,3.368,123,431,129],"guided":[0.984,3.408,123,431,129]}},
  title:{frame0:[0.248,3.744,189,144,54],frame3:[0.811,7.039,189,144,54],frame6:[0.861,7.532,217,124,389],frame9:[0.845,7.248,219,186,385],frame14:[0.813,7.106,198,105,420],frame26:[0.836,7.915,234,130,383],frame72:[0.847,7.916,234,130,383],frame143:[0.838,7.915,234,130,383],system:[5.497,31.992,246,216,158]},
  coated:{gpu:[0.277,1.602,124,614,168],query:[0.278,1.603,124,614,168]},
  motion:{"frame0":[0.094,0.727,53,930,133],"frame37":[0.441,1.864,109,475,508],"frame48":[0.255,1.084,54,203,108],"frame84":[0.496,1.977,93,527,508],"frame86":[0.695,2.718,91,549,508],"frame96":[0.135,1.192,75,105,100],"frame128":[0.675,3.248,150,96,154],"frame135":[0.534,2.462,69,553,173],"frame138":[0.457,2.768,153,901,243]},
@@ -151,21 +158,23 @@ const errors={
   "native": [1.099,2.465,133,207,118]
  }
 };
-const names={system:"Frame 26 · System",frame0:"Frame 0",frame3:"Frame 3",frame6:"Frame 6",frame9:"Frame 9",frame14:"Frame 14",frame26:"Frame 26",frame72:"Frame 72",frame143:"Frame 143",frame37:"Frame 37",frame48:"Frame 48",frame84:"Frame 84",frame96:"Frame 96",frame86:"Frame 86",frame128:"Frame 128",frame135:"Frame 135",frame138:"Frame 138",gpu:"GPU compute",native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
+const names={compute:"GPU compute",guided:"Guided ray queries",system:"Frame 26 · System",frame0:"Frame 0",frame3:"Frame 3",frame6:"Frame 6",frame9:"Frame 9",frame14:"Frame 14",frame26:"Frame 26",frame72:"Frame 72",frame143:"Frame 143",frame37:"Frame 37",frame48:"Frame 48",frame84:"Frame 84",frame96:"Frame 96",frame86:"Frame 86",frame128:"Frame 128",frame135:"Frame 135",frame138:"Frame 138",gpu:"GPU compute",native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
 const byId=id=>document.getElementById(id);
-function select(scene,requested){
+function select(scene,requested,mode){
  const id=Object.hasOwn(errors,scene)?scene:"bearing";
  const volume=id==="volume";
  const rings=id==="rings";
  const coated=id==="coated";
  const cpuReference=volume||rings||coated;
  const title=id==="title";
- const motion=id==="motion"||title;
+ const sweep=id==="sweep";
+ const shutter=id==="shutter";
+ const motion=id==="motion"||title||shutter;
  const movie=byId("movie");
  const playing=motion&&requested==="play";
  if(playing&&movie.dataset.clip!==id){
   movie.dataset.clip=id;
-  movie.setAttribute("aria-label",title?"Thin film material study":"Three animated product shots");
+  movie.setAttribute("aria-label",title?"Thin film material study":shutter?"Motion blur across three animated cards":"Three animated product shots");
   for(const source of movie.querySelectorAll("source")){
    source.src=id+(source.type==="video/mp4"?".mp4":".webm");
   }
@@ -192,36 +201,47 @@ function select(scene,requested){
  const reference=motion?"Bloodshot":cpuReference?"Ironshot CPU":"Cycles";
  document.querySelector("figure").classList.toggle("portrait",volume);
  byId("reference").textContent=motion?"Bloodshot · Vulkan":cpuReference?"Ironshot · CPU":"Cycles · OptiX";
- byId("settings").textContent=volume?"240 × 300 with 32":rings?"960 × 540 with 128":coated?"960 × 540 with 96":"1280 × 720 with 128";
+ byId("settings").textContent=sweep?"640 × 360 with 32":volume?"240 × 300 with 32":rings?"960 × 540 with 128":coated?"960 × 540 with 96":"1280 × 720 with 128";
  byId("b").textContent=reference+" PNG";
- const options=errors[id];
- const key=Object.hasOwn(options,requested)?requested:title?"frame26":motion?"frame0":cpuReference?"gpu":"native";
- version.replaceChildren(...Object.keys(names).filter(k=>Object.hasOwn(options,k)).map(k=>new Option(names[k],k)));
+ const frames=errors[id];
+ const pose=byId("pose");
+ byId("stepLabel").hidden=!sweep;
+ if(sweep){
+  pose.replaceChildren(...Object.keys(frames).map(k=>new Option(k.slice(5),k)));
+  pose.value=Object.hasOwn(frames,requested)?requested:"frame26";
+  pose.onchange=()=>location.hash=id+"/"+pose.value+"/"+version.value;
+ }
+ const options=sweep?frames[pose.value]:frames;
+ const choice=sweep?mode:requested;
+ const key=Object.hasOwn(options,choice)?choice:sweep?"guided":shutter?"frame37":title?"frame26":motion?"frame0":cpuReference?"gpu":"native";
+ const keys=motion?Object.keys(options):Object.keys(names).filter(k=>Object.hasOwn(options,k));
+ version.replaceChildren(...keys.map(k=>new Option(names[k]??"Frame "+k.slice(5),k)));
  version.value=key;
- byId("depth").textContent=coated?"five":cpuReference||id==="mesh"?"two":"eight";
- const guide=title?"compare/title.md":coated?"gpu-iridescence.md":motion?"compare/motion.md":rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
- document.querySelector("nav a").href=id==="coupling"?"../#coupling":coated||title?"../#coated":"../";
+ byId("depth").textContent=coated||sweep?"five":cpuReference||id==="mesh"?"two":"eight";
+ const guide=sweep?"compare/coupling-motion.md":shutter?"browser-shutter.md":title?"compare/title.md":coated?"gpu-iridescence.md":motion?"compare/motion.md":rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ document.querySelector("nav a").href=shutter?"../#shutter":id==="coupling"||sweep?"../#coupling":coated||title?"../#coated":"../";
  byId("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+guide;
- byId("label").textContent="Ironshot · "+names[key];
+ const label=version.selectedOptions[0].textContent;
+ byId("label").textContent="Ironshot · "+label;
  const [mean,rms,peak,x,y]=options[key];
  byId("metric").innerHTML="Mean RGB error vs "+reference+" &nbsp;<b>"+mean.toFixed(3)+"</b> / 255";
  byId("detail").innerHTML="RMS <strong>"+rms.toFixed(3)+"</strong> &nbsp; Peak <strong>"+peak+"</strong> at ("+x+", "+y+")";
  for(const button of document.querySelectorAll("#choices button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));
  for(const [target,link] of [["native","a"],["cycles","b"]]){
-  const file=motion?id+"-"+key+(target==="native"?".png":"-bloodshot.png"):id+"-"+(target==="native"?key:cpuReference?"cpu":target)+".png";
+  const file=sweep?id+"-"+pose.value+"-"+(target==="native"?key:"cycles")+".png":motion?id+"-"+key+(target==="native"?".png":"-bloodshot.png"):id+"-"+(target==="native"?key:cpuReference?"cpu":target)+".png";
   byId(target).src=file;
   byId(link).href=file;
  }
- byId("native").alt=names[key]+" rendering of "+id;
+ byId("native").alt=label+" rendering of "+id;
  byId("cycles").alt=reference+" rendering of "+id;
- byId("note").textContent=playing&&title?"Six seconds at 24 fps. The group moves the text and material labels together. Pause and compare the nearest frame to Bloodshot.":playing?"Three linked 24 fps projects in one 144-frame edit. Pause or scrub to a cut, then compare the closest sampled frame against Bloodshot.":notes[id];
+ byId("note").textContent=shutter?notes.shutter:playing&&title?"Six seconds at 24 fps. The group moves the text and material labels together. Pause and compare the nearest frame to Bloodshot.":playing?"Three linked 24 fps projects in one 144-frame edit. Pause or scrub to a cut, then compare the closest sampled frame against Bloodshot.":notes[id];
  if(playing){
   byId("a").href=id+".mp4";
   byId("a").textContent="Download MP4";
   byId("b").href="https://github.com/bherbruck/ironshot/tree/main/examples/bloodshot";
   byId("b").textContent="Source projects";
  }else byId("a").textContent="Ironshot PNG";
- version.onchange=()=>location.hash=id+"/"+version.value;
+ version.onchange=()=>location.hash=id+"/"+(sweep?pose.value+"/":"")+version.value;
 }
 byId("diff").onclick=()=>{
  const enabled=document.querySelector("figure").classList.toggle("difference");

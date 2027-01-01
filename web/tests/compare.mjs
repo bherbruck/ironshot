@@ -20,36 +20,79 @@ try {
   const slider = page.locator("input");
   assert.equal(await menu.inputValue(), "query");
   let pairs = 0;
-  for (const scene of ["bearing", "coupling", "dial", "glass", "mesh", "layers", "volume", "rings", "coated", "title", "motion"]) {
+  for (const scene of [
+    "bearing",
+    "coupling",
+    "dial",
+    "glass",
+    "mesh",
+    "layers",
+    "volume",
+    "rings",
+    "coated",
+    "title",
+    "motion",
+    "shutter",
+    "sweep",
+  ]) {
     const title = scene === "title";
-    const motion = scene === "motion" || title;
+    const shutter = scene === "shutter";
+    const sweep = scene === "sweep";
+    const motion = scene === "motion" || title || shutter;
     const cpuReference = ["volume", "rings", "coated"].includes(scene);
     await page.click(`button[data-id="${scene}"]`);
-    await page.waitForSelector(`#native[src="${scene}-${title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`);
-    const keys = await menu.locator("option").evaluateAll(options => options.map(o => o.value));
-    assert.equal(keys.length, motion ? 9 : scene === "glass" ? 4 : 2);
-    for (const key of keys) {
-      await menu.selectOption(key);
-      const left = `${scene}-${key}.png`;
-      const right = motion ? `${scene}-${key}-bloodshot.png` : `${scene}-${cpuReference ? "cpu" : "cycles"}.png`;
-      assert.equal(await page.locator("#reference").textContent(), motion ? "Bloodshot · Vulkan" : cpuReference ? "Ironshot · CPU" : "Cycles · OptiX");
-      await page.waitForSelector(`#native[src="${left}"]`);
-      await page.evaluate(() => Promise.all([...document.images].map(i => i.decode())));
-      assert.equal(await page.locator("#a").getAttribute("href"), left);
-      assert.equal(await page.locator("#b").getAttribute("href"), right);
-      const { difference: d } = JSON.parse(execFileSync(binary, [
-        "measure", "docs/compare/" + left, "docs/compare/" + right,
-      ]));
-      assert.equal(await page.locator("#metric b").textContent(), d.mae.toFixed(3));
-      pairs++;
-      const detail = await page.locator("#detail").textContent();
-      assert(detail.includes(d.rmse.toFixed(3)) && detail.includes(d.peak + " at (" + d.worst.join(", ") + ")"));
-      await page.click("#diff");
-      assert(await slider.isHidden());
-      assert.equal(await candidate.evaluate(n => getComputedStyle(n).mixBlendMode), "difference");
-      assert.equal(await page.locator("#images").evaluate(n => getComputedStyle(n).filter), "brightness(8)");
-      await page.click("#diff");
-      assert(await slider.isVisible());
+    await page.waitForSelector(
+      `#native[src="${scene}-${sweep ? "frame26-guided" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
+    );
+    const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
+    assert.equal(keys.length, sweep ? 3 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
+    const poses = sweep
+      ? ["frame0", "frame26", "frame47", "frame72", "frame95", "frame120", "frame143"]
+      : [null];
+    for (const pose of poses) {
+      if (sweep) {
+        await page.selectOption("#pose", pose);
+        await page.waitForSelector(`#native[src^="sweep-${pose}-"]`);
+      }
+      for (const key of keys) {
+        await menu.selectOption(key);
+        const left = sweep ? `sweep-${pose}-${key}.png` : `${scene}-${key}.png`;
+        const right = sweep
+          ? `sweep-${pose}-cycles.png`
+          : motion
+            ? `${scene}-${key}-bloodshot.png`
+            : `${scene}-${cpuReference ? "cpu" : "cycles"}.png`;
+        assert.equal(
+          await page.locator("#reference").textContent(),
+          motion ? "Bloodshot · Vulkan" : cpuReference ? "Ironshot · CPU" : "Cycles · OptiX",
+        );
+        await page.waitForSelector(`#native[src="${left}"]`);
+        await page.evaluate(() => Promise.all([...document.images].map((i) => i.decode())));
+        assert.equal(await page.locator("#a").getAttribute("href"), left);
+        assert.equal(await page.locator("#b").getAttribute("href"), right);
+        const { difference: d } = JSON.parse(
+          execFileSync(binary, ["measure", "docs/compare/" + left, "docs/compare/" + right]),
+        );
+        assert.equal(await page.locator("#metric b").textContent(), d.mae.toFixed(3));
+        pairs++;
+        const detail = await page.locator("#detail").textContent();
+        assert(
+          detail.includes(d.rmse.toFixed(3)) &&
+            detail.includes(d.peak + " at (" + d.worst.join(", ") + ")"),
+        );
+        await page.click("#diff");
+        assert(await slider.isHidden());
+        assert.equal(
+          await candidate.evaluate((n) => getComputedStyle(n).mixBlendMode),
+          "difference",
+        );
+        assert.equal(
+          await page.locator("#images").evaluate((n) => getComputedStyle(n).filter),
+          "brightness(8)",
+        );
+        await page.click("#diff");
+        assert(await slider.isVisible());
+      }
     }
     await slider.press("End");
     assert.equal(await slider.inputValue(), "100");
@@ -61,7 +104,10 @@ try {
     const video = document.querySelector("video");
     return !video.hidden && video.currentTime > 0 && video.currentSrc.includes("title.");
   });
-  await page.locator("video").evaluate(v => { v.pause(); v.currentTime = 0.25; });
+  await page.locator("video").evaluate((v) => {
+    v.pause();
+    v.currentTime = 0.25;
+  });
   await page.click("#watch");
   await page.waitForSelector('#native[src="title-frame6.png"]');
   await page.goto(url + "#motion/play");
@@ -70,12 +116,30 @@ try {
     return !video.hidden && video.currentTime > 0 && video.videoWidth === 960;
   });
   assert(await slider.isHidden());
-  await page.locator("video").evaluate(v => { v.pause(); v.currentTime = 3.2; });
+  await page.locator("video").evaluate((v) => {
+    v.pause();
+    v.currentTime = 3.2;
+  });
   await page.click("#watch");
   await page.waitForSelector('#native[src="motion-frame96.png"]');
   assert(await slider.isVisible());
   assert(await page.locator("video").isHidden());
   await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto(url + "#shutter/play");
+  await page.waitForFunction(() => {
+    const video = document.querySelector("video");
+    return !video.hidden && video.currentTime > 0 && video.currentSrc.includes("shutter.");
+  });
+  await page.locator("video").evaluate((v) => {
+    v.pause();
+    v.currentTime = (37 * 1001) / 30000;
+  });
+  await page.click("#watch");
+  await page.waitForSelector('#native[src="shutter-frame37.png"]');
+  await page.goto(url + "#sweep/frame143/guided");
+  await page.waitForSelector('#native[src="sweep-frame143-guided.png"]');
+  assert.equal(await page.inputValue("#pose"), "frame143");
+  assert(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
   await page.goto(url + "#glass/legacy");
   await page.waitForSelector('#native[src="glass-legacy.png"]');
   assert(await page.evaluate(() => document.body.scrollWidth <= innerWidth));

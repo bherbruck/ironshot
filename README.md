@@ -46,7 +46,7 @@ With the same video and fonts, mean RGB error against Bloodshot 0.1.2 ranged fro
 
 Across those same eight frames, Chrome exports from the original MP4 edit differed from Bloodshot by 0.54 to 1.11 RGB levels on average out of 255, and from the Windows CLI by 0.37 to 0.62. These checks measure compositing with a shared movie. To repeat them, follow the [browser test setup](docs/browser-graphics.md#check-a-viewer-build) and run `node web/tests/graphics.mjs dist/ironshot.html --compare` with H.264 support.
 
-**[Try motion blur](https://bherbruck.github.io/ironshot/#shutter)** · [Compare sharp and blurred frames](docs/browser-shutter.md) · [Open the source project](examples/bloodshot/shutter.json) · [Download the project](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/swipe.ironshot) · [Watch the swipe](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/swipe.mp4)
+**[Try motion blur](https://bherbruck.github.io/ironshot/#shutter)** · [Compare sharp and blurred frames](docs/browser-shutter.md) · [Open the source project](examples/bloodshot/shutter.json) · [Download the project](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/swipe.ironshot) · [Watch the swipe](https://github.com/bherbruck/ironshot/releases/download/shutter-preview/swipe.mp4) · [Compare with Bloodshot](https://bherbruck.github.io/ironshot/compare/#shutter/frame37)
 
 At the **swipe** marker, choose **Shutter** and switch between one and 16 samples. The viewer uses a single sample while playing and restores the saved exposure on pause and export. The [seven-frame comparison](docs/browser-shutter.md#reproduce-the-comparison) covers the original H.264 media in Chrome, native Ironshot and Bloodshot 0.1.2.
 
@@ -112,6 +112,8 @@ Use [emissive meshes](docs/gpu-lights.md) to light a shot on the GPU. Both path 
 [![Standard and guided GPU renders of a relief with reflected light](docs/guided-bounce.png)](docs/guiding.md#use-guiding-on-a-gpu)
 
 Both halves use 32 samples per pixel. In [this indirect-light test](docs/guiding.md#a-difficult-indirect-light-scene), guiding reduced linear RGB error by 26.2%. The first render took longer to train the guide. Choose **Studio → Camera & light paths → Path guiding** in WebGPU mode to try it.
+
+[Compare seven animated poses with Cycles](https://bherbruck.github.io/ironshot/compare/#sweep/frame26/guided) or [inspect the measurements](docs/compare/coupling-motion.md). On the metallic F6 assembly, guiding gave a slightly higher mean error than ordinary ray queries.
 
 Explore [animated shaders](examples/animated_shader.rs), [rigid-body collision detection](docs/rigid.md) and [pressure-projected liquid](docs/liquid.md) in Rust.
 
