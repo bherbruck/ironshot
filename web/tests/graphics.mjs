@@ -9,7 +9,9 @@ import { chromium } from "playwright-core";
 
 const args = process.argv.slice(2);
 const graphicsOnly = args.includes("--graphics-only");
-const input = args.find((arg) => arg !== "--graphics-only") ?? "target/viewer/index.html";
+const compare = args.includes("--compare");
+assert.ok(!(graphicsOnly && compare), "Reference comparisons require the original H.264 plate.");
+const input = args.find((arg) => !arg.startsWith("--")) ?? "target/viewer/index.html";
 const source = /^https?:/.test(input) ? new URL(input).href : pathToFileURL(resolve(input)).href;
 const repo = [
   new URL("../../", import.meta.url),
@@ -187,6 +189,27 @@ try {
   try {
     await open([film, ...assets]);
     await check("v1 frame 0", true);
+    if (compare) {
+      const rows = [];
+      for (const n of [0, 3, 6, 9, 14, 26, 72, 143]) {
+        await page.locator("#seek").fill(String(n));
+        await frame(n);
+        const png = (await download("#export")).toString("base64");
+        const row = { frame: n };
+        for (const [label, suffix] of [
+          ["CLI", ""],
+          ["Bloodshot", "-bloodshot"],
+        ]) {
+          const ref = await fixture(`docs/compare/title-frame${n}${suffix}.png`);
+          const { mae, rms } = await page.evaluate(measure, [png, ref.toString("base64")]);
+          row[label + " MAE"] = mae.toFixed(4);
+          row[label + " RMS"] = rms.toFixed(4);
+          assert.ok(mae <= 3 && rms <= 11, `${label} mismatch at frame ${n}: ${mae}, ${rms}`);
+        }
+        rows.push(row);
+      }
+      console.table(rows);
+    }
     await explode();
     await check("v1 @explode");
 
