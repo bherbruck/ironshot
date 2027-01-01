@@ -35,6 +35,7 @@ try {
     "title",
     "motion",
     "retime",
+    "events",
     "shutter",
     "sweep",
   ]) {
@@ -42,7 +43,7 @@ try {
     const shutter = scene === "shutter";
     const flux = scene === "flux";
     const sweep = scene === "sweep" || flux;
-    const retime = scene === "retime";
+    const retime = scene === "retime" || scene === "events";
     const motion = scene === "motion" || title || shutter || retime;
     const cpuReference = ["volume", "rings", "coated"].includes(scene);
     await page.click(`button[data-id="${scene}"]`);
@@ -50,7 +51,7 @@ try {
       `#native[src="${scene}-${flux ? "frame72-native" : sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
     );
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
-    assert.equal(keys.length, scene === "patina" || flux ? 5 : sweep ? 3 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
+    assert.equal(keys.length, scene === "patina" || flux ? 5 : sweep ? 3 : scene === "events" ? 13 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
     const poses = flux
       ? ["frame0", "frame24", "frame48", "frame72", "frame96", "frame120"]
       : sweep
@@ -106,6 +107,17 @@ try {
     await slider.press("Home");
     assert.equal(await slider.inputValue(), "0");
   }
+  await page.goto(url + "#events/play");
+  await page.waitForFunction(() => {
+    const video = document.querySelector("video");
+    return !video.hidden && video.currentTime > 0 && video.currentSrc.includes("events.");
+  });
+  await page.locator("video").evaluate((v) => {
+    v.pause();
+    v.currentTime = 66 / 24;
+  });
+  await page.click("#watch");
+  await page.waitForSelector('#native[src="events-frame66.png"]');
   await page.goto(url + "#title/play");
   await page.waitForFunction(() => {
     const video = document.querySelector("video");
