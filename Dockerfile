@@ -3,7 +3,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock LICENSE ./
 COPY src/ src/
 RUN cargo build --locked --release --features gpu --bin ironshot && strip target/release/ironshot
-RUN apt-get update && apt-get install -y --no-install-recommends python3-minimal
+RUN apt-get update && apt-get install -y --no-install-recommends python3
 COPY container/licenses.py ./
 RUN cargo metadata --locked --features gpu --format-version 1 \
     --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" | python3 licenses.py
