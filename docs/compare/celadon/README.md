@@ -24,4 +24,10 @@ ironshot --project examples/celadon.json --gpu --trace 48 --bounces 5 --at 57 --
 ironshot measure guided-57.png bloodshot-57.png
 ```
 
-For the CUDA comparison, configure [Open Image Denoise](../../denoising.md), add `--oidn --oidn-device cuda` and write to `cuda-57.png`. To render all 120 frames, omit `--at 57` and set the output to a directory. The comparison measures three stills only.
+For the CUDA comparison, configure [Open Image Denoise](../../denoising.md), add `--oidn --oidn-device cuda` and write to `cuda-57.png`. To render all 120 frames, omit `--at 57` and set the output to a directory.
+
+## Full camera move
+
+The [synchronized playback](motion.mp4) pairs the original on the left with the guided Rust render on the right. The [120 per-frame measurements](motion.csv) use 480 × 270 PNGs before compression. RGB MAE averaged 3.351 and ranged from 3.248 at frame 0 to 3.402 at frame 55. Mean block SSIM was 0.9873. These scores compare corresponding frames. They do not measure flicker.
+
+With Bloodshot, Ironshot, Node and FFmpeg on your path, run `node docs/compare/celadon/motion.mjs /path/to/new/workdir`. This regenerates the CSV and silent side-by-side video. To use renders from separate machines, place the original files under `bloodshot/f0.png` through `bloodshot/f119.png` and the port under `ironshot/f000000.png` through `ironshot/f000119.png` in that work directory and append `--reuse`.

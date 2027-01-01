@@ -29,6 +29,12 @@ figure b{position:absolute;top:12px;padding:4px 10px;font-size:13px;background:#
 footer{padding:12px 0;border-bottom:1px solid #253039;font-size:14px}
 output{font-variant-numeric:tabular-nums;color:#e6edea}
 details{margin-top:16px}summary{cursor:pointer}
+video{display:block;width:100%;border-radius:8px;background:#05070a}
+h2{font:normal 32px Georgia,serif;margin:30px 0 8px}
+.labels{display:grid;grid-template-columns:1fr 1fr;text-align:center;padding-bottom:6px}
+.transport{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:12px 0}
+.transport input{position:static;width:auto;opacity:1;flex:1;accent-color:#b1dece;cursor:pointer}
+.transport output{font-size:14px;min-width:90px}
 @media(max-width:580px){button,select{font-size:14px;padding:6px 9px}figure b{top:5px;font-size:11px}footer{gap:6px}}
 </style>
 <main>
@@ -51,10 +57,23 @@ details{margin-top:16px}summary{cursor:pointer}
 <input aria-label="Bloodshot share of image" type="range" min="0" max="100" value="50" step="0.1">
 </figure>
 <footer><a id="original" href="bloodshot-57.png">Bloodshot PNG</a><output aria-live="polite"></output><a id="port" href="guided-57.png">Ironshot PNG</a></footer>
+<section>
+<h2>Camera lift</h2>
+<p>Over 120 frames at 480 × 270 per side, mean RGB error ranged from 3.248 to 3.402. Frame 55 had the highest average. The comparison uses the guided filter throughout.</p>
+<div class="labels"><strong>Bloodshot</strong><strong>Ironshot</strong></div>
+<video muted playsinline loop preload="auto" width="960" style="aspect-ratio:32/9" aria-label="Synchronized side-by-side camera move" src="motion.mp4"></video>
+<div class="transport">
+<button id="play">Play</button>
+<input id="scrub" type="range" min="0" max="119" step="1" value="0" aria-label="Camera lift frame">
+<output id="time" for="scrub">Frame 000</output>
+<button id="worst">Go to 055</button>
+</div>
+<a href="motion.mp4">Two-second MP4</a> &nbsp; · &nbsp; <a href="motion.csv">Per-frame errors (CSV)</a>
+</section>
 <details open>
 <summary>How the frames were made</summary>
 <p>Bloodshot 0.1.2 ran its <a href="https://github.com/anomalyco/bloodshot/blob/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2/src/examples/flagship/celadon.blood">original example</a> on CPU. The <a href="https://github.com/bherbruck/ironshot/blob/main/src/celadon.rs">Rust port</a> traced 48 samples per pixel with five bounces on an RTX 4090 using Vulkan. The filter selector changes only the Ironshot image.</p>
-<p>Mean absolute error (MAE) averages the absolute difference across all RGB channels on a 0–255 scale. Peak is the largest channel difference. The light transport, bloom, shutter and denoising differ. These three frames test one scene.</p>
+<p>Mean absolute error (MAE) averages the absolute difference across all RGB channels on a 0–255 scale. Peak is the largest channel difference. All measurements use the original PNGs before video compression. The light transport, bloom, shutter and denoising differ.</p>
 <a href="https://github.com/bherbruck/ironshot/blob/main/docs/compare/celadon/README.md">Reproduce the comparison</a> &nbsp; · &nbsp; <a href="../">Compare Ironshot with Cycles</a>
 </details>
 </main>
@@ -76,7 +95,7 @@ function render() {
   const frame = ["0","57","119"].includes(f) ? f : "57";
   const mode = filter === "cuda" ? "cuda" : "guided";
   el("#mode").value = mode;
-  for (const button of document.querySelectorAll("button")) {
+  for (const button of document.querySelectorAll("button[data-f]")) {
     button.setAttribute("aria-pressed", String(button.dataset.f === frame));
     button.onclick = () => location.hash = button.dataset.f + "/" + mode;
   }
@@ -88,5 +107,25 @@ function render() {
 }
 window.onhashchange = render;
 render();
+const video = el("video");
+const scrub = el("#scrub");
+const stamp = n => el("#time").textContent = "Frame " + String(n).padStart(3, "0");
+function seek(n) {
+  video.pause();
+  scrub.value = n;
+  video.currentTime = (Number(n) + 0.5) / 60;
+  stamp(n);
+}
+scrub.oninput = () => seek(scrub.value);
+el("#worst").onclick = () => seek(55);
+el("#play").onclick = () => video.paused ? video.play() : video.pause();
+function tick() {
+  const n = Math.min(119, Math.floor(video.currentTime * 60));
+  scrub.value = n;
+  stamp(n);
+  if (!video.paused) requestAnimationFrame(tick);
+}
+video.onplay = () => { el("#play").textContent = "Pause"; tick(); };
+video.onpause = () => { el("#play").textContent = "Play"; };
 </script>
 </html>

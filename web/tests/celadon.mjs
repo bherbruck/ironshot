@@ -26,14 +26,24 @@ try {
         }
       });
       const {difference} = JSON.parse(execFileSync(cli, ["measure", resolve(dir,file), resolve(dir,ref)]));
-      const label = await page.locator("output").textContent();
+      const label = await page.locator("footer output").textContent();
       assert.ok(label.includes(difference.mae.toFixed(3)) && label.endsWith("Peak " + difference.peak));
     }
   }
-  await page.locator("input").press("Home");
+  await page.locator("figure input").press("Home");
   assert.ok(await page.locator("#first").isHidden());
-  await page.locator("input").press("End");
+  await page.locator("figure input").press("End");
   assert.ok(await page.locator("#second").isHidden());
+  await page.click("#worst");
+  await page.waitForFunction(() => {
+    const v = document.querySelector("video");
+    return v.readyState >= 2 && !v.seeking && v.paused && v.duration === 2 && Math.floor(v.currentTime * 60) === 55;
+  });
+  await page.click("#play");
+  await page.waitForFunction(() => document.querySelector("#scrub").valueAsNumber > 56);
+  await page.click("#play");
+  await page.locator("#scrub").press("End");
+  assert.equal(await page.textContent("#time"), "Frame 119");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   console.log("All six Celadon pairs, labels, slider and mobile width verified");
 } finally {
