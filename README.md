@@ -1,5 +1,7 @@
 # Ironshot
 
+**[Open Ironshot in your browser](https://bherbruck.github.io/ironshot/)** · [Download the offline viewer](https://github.com/bherbruck/ironshot/raw/main/dist/ironshot.html)
+
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
 [![Animated exploded thrust bearing rendered by this crate](docs/bearing.gif)](docs/bearing.png)
@@ -12,10 +14,9 @@ Download [the single-file viewer](dist/ironshot.html) and open it locally. Play 
 
 ## Run with Docker
 
-The private [GHCR package](https://github.com/users/bherbruck/packages/container/package/ironshot) includes both the browser viewer and the GPU-enabled Linux x86-64 CLI. Sign in with a GitHub account that has package access. At the Docker password prompt use a classic personal access token with `read:packages`.
+The [GHCR package](https://github.com/bherbruck/ironshot/pkgs/container/ironshot) includes both the browser viewer and the GPU-enabled Linux x86-64 CLI.
 
 ```sh
-docker login ghcr.io -u YOUR_GITHUB_USERNAME
 docker pull ghcr.io/bherbruck/ironshot:latest
 docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/bherbruck/ironshot:latest
 ```
@@ -72,7 +73,7 @@ Add this dependency to the host manifest. For a reproducible host build, pin the
 ironshot = { git = "https://github.com/bherbruck/ironshot.git", default-features = false }
 ```
 
-The core depends on glam, Rayon and thiserror. Enable the optional `import` feature to load models. The default `cli` feature includes import and image encoding. The repository is private, so a consuming build needs GitHub access.
+The core depends on glam, Rayon and thiserror. Enable the optional `import` feature to load models. The default `cli` feature includes import and image encoding.
 
 ### SolidCraft integration
 

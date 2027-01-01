@@ -1,5 +1,7 @@
 # Browser viewer
 
+[Open the live viewer](https://bherbruck.github.io/ironshot/). GitHub Pages serves the same file as the offline download. Pushing an updated `dist/ironshot.html` to main deploys it automatically.
+
 Download [ironshot.html](../dist/ironshot.html) using GitHub's download button and open the saved file in a browser. The page embeds Rust WebAssembly, shaders, controls and notices. It makes no network requests and needs no server. The two built-in scenes are generated at runtime.
 
 The viewer starts paused at the first frame. Use the scene menu to switch between the exploded thrust bearing and the planetary gear train. Open a local model for a turntable animation. Its bytes stay in the browser.
