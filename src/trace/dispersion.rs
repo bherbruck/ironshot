@@ -5,7 +5,7 @@
 use super::{
     PreparedScene, Ray, Sample,
     bvh::Hit,
-    passes::{LightSample, Recorder},
+    passes::{LightPass, LightSample, Recorder},
 };
 use crate::Material;
 use glam::Vec3;
@@ -58,9 +58,13 @@ impl PreparedScene<'_> {
         &self,
         ray: Ray,
         next: Option<Hit>,
+        coverage: f32,
         sample: Sample,
         lighting: Option<&mut LightSample>,
     ) -> Vec3 {
+        if next.is_none() && self.transparent {
+            return Vec3::ZERO;
+        }
         // The first path is a normal RGB path until it meets dispersive
         // glass. Replay only affected paths, keeping random choices common
         // across channels so noise does not create artificial color fringes.
@@ -82,6 +86,18 @@ impl PreparedScene<'_> {
                 if let (Some(dst), Some(src)) = (&mut passes, other) {
                     dst.sample.take_channel(&src.sample, channel);
                 }
+            }
+        }
+        if next.is_some() && coverage < 1.0 {
+            let backdrop = if self.transparent {
+                Vec3::ZERO
+            } else {
+                self.scene.lighting.background * (1.0 - coverage)
+            };
+            rgb = rgb * coverage + backdrop;
+            if let Some(src) = &mut passes {
+                src.sample.scale(coverage);
+                src.primary(LightPass::Environment, backdrop);
             }
         }
         if let (Some(dst), Some(src)) = (lighting, passes) {

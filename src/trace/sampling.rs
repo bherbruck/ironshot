@@ -137,6 +137,22 @@ impl Sample {
         }
     }
 
+    /// Separate scrambles for coverage decisions. Variable numbers of
+    /// alpha layers never shift lens, lighting or BSDF dimensions.
+    pub fn opacity(self, depth: u32, layer: usize) -> f32 {
+        let key = mix(depth ^ 0xac1d_07a5).wrapping_add(layer as u32);
+        // Distinct high Sobol axes for the primary reservoir and early
+        // continuations. Reusing an axis with another scramble can still
+        // correlate half-coverage choices. Fall back to a hashed variate
+        // on deep paths and long stacks, just as draw does for BSDFs.
+        let axis = match (depth, layer) {
+            (0, 1..=8) => AXES - layer,
+            (0..=5, 0) => AXES - 9 - depth as usize,
+            _ => AXES,
+        };
+        self.interior(key as usize).draw(axis)
+    }
+
     pub fn pair(self, dimension: usize) -> Vec2 {
         Vec2::new(self.draw(dimension), self.draw(dimension + 1))
     }

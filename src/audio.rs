@@ -126,7 +126,7 @@ fn render(args: &Args) -> Result<TempDir> {
     let offset = boundary(u64::from(args.at));
     let end = boundary(u64::from(args.at) + u64::from(args.frames));
     let count = end - offset;
-    if !args.sound.is_empty() {
+    if !args.sound.is_empty() || args.sound_mix.is_some() {
         super::sound::compose(args, dir.path(), &path, offset, count)?;
     } else {
         let mut decode = Command::new("ffmpeg");

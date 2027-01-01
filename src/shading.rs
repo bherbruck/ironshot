@@ -8,7 +8,7 @@ mod punctual;
 mod studio;
 pub use environment::{AreaLight, Hdri, HdriError};
 pub use grade::{ToneMap, srgb};
-pub use material::Material;
+pub use material::{AlphaMode, Material};
 pub use punctual::{PunctualLight, Spot};
 pub use studio::Studio;
 

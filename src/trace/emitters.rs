@@ -76,7 +76,10 @@ pub(super) fn luminance(rgb: Vec3) -> f64 {
 }
 
 fn emission(instance: &Instance, face: usize, weights: Vec3) -> Vec3 {
-    let base = instance.material.emission;
+    // Explicit light and photon samples represent a patch of area.
+    // A path hitting that patch instead selects coverage stochastically,
+    // so its accepted hit still uses the unmodified surface radiance.
+    let base = instance.material.emission * instance.coverage(face, weights);
     let Some(map) = instance
         .textures
         .as_ref()
@@ -106,13 +109,16 @@ fn triangle(instance: &Instance, face: usize) -> (Vec3, Vec3, Vec3) {
 impl Emitters {
     pub fn new(scene: &Scene) -> Self {
         let mut result = Self::default();
-        let emitting = scene
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.visible && i.material.emission.max_element() > 0.0);
+        let emitting = scene.instances.iter().enumerate().filter(|(_, i)| {
+            i.visible && i.material.emission.max_element() > 0.0 && i.material.coverage(1.0) > 0.0
+        });
         let textured = |i: &Instance| {
-            i.mesh.uvs().is_some() && i.textures.as_ref().is_some_and(|t| t.emission.is_some())
+            i.mesh.uvs().is_some()
+                && i.textures.as_ref().is_some_and(|t| {
+                    t.emission.is_some()
+                        || (i.material.alpha_mode != crate::AlphaMode::Opaque
+                            && t.base_color.is_some())
+                })
         };
         // Limit the extra CDF storage for maps to roughly 2 MiB per scene.
         // Very dense meshes fall back to a single estimate per triangle.
@@ -126,7 +132,8 @@ impl Emitters {
         for (index, instance) in emitting {
             let mapped = textured(instance);
             let side = if mapped { side } else { 1 };
-            let base = luminance(instance.material.emission);
+            let base =
+                luminance(instance.material.emission) * f64::from(instance.material.coverage(1.0));
             for face in 0..instance.mesh.indices().len() {
                 let (_, ab, ac) = triangle(instance, face);
                 let area = ab.cross(ac).length() * 0.5;

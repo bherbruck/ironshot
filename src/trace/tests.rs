@@ -29,6 +29,20 @@ fn dark() -> Scene {
 }
 
 #[test]
+fn coverage_choices_do_not_lock_together_between_bounces() {
+    let samples = (0..1024).map(|i| Sample::new(0, 93, i));
+    for a in 1..5 {
+        for b in a + 1..=5 {
+            let both = samples
+                .clone()
+                .filter(|s| s.opacity(a, 0) < 0.5 && s.opacity(b, 0) < 0.5)
+                .count();
+            assert_eq!(both, 256, "bounces {a}, {b}");
+        }
+    }
+}
+
+#[test]
 fn shadow_blocker_only_affects_lighting() {
     let mut scene = dark();
     scene

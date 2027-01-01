@@ -249,3 +249,70 @@ fn morph_seek_uses_original_indices_then_reapplies_face_layout() {
     clip.try_pose(&mut scene, 0.).unwrap();
     assert_eq!(draw(&mut scene).rgba(), initial.rgba());
 }
+
+#[test]
+fn transformed_cutout_alpha_survives_independent_uvs_and_glb() {
+    let mut doc = model(INDEPENDENT);
+    let material = &mut doc["materials"][0];
+    material["alphaMode"] = json!("MASK");
+    material["alphaCutoff"] = json!(0.36);
+    let pbr = &mut material["pbrMetallicRoughness"];
+    pbr["baseColorFactor"] = json!([1., 1., 1., 0.72]);
+    pbr["baseColorTexture"]["extensions"] =
+        json!({"KHR_texture_transform":{"scale":[-1,1],"offset":[1,0]}});
+    let scene = load(&doc).unwrap();
+    let bytes = export::glb(&scene).unwrap();
+    let restored = import::gltf_scene(&bytes).unwrap();
+    for asset in [&scene, &restored] {
+        let part = &asset.instances[0];
+        assert_eq!(part.mesh.positions().len(), 6);
+        assert_eq!(part.coverage(0, Vec3::new(0.8, 0.1, 0.1)), 1.);
+        assert_eq!(part.coverage(0, Vec3::new(0.1, 0.8, 0.1)), 0.);
+    }
+}
+
+#[test]
+fn vertex_tint_and_base_alpha_multiply_before_atlas_quantization() {
+    let mut doc = model(INDEPENDENT);
+    let material = &mut doc["materials"][0];
+    material["alphaMode"] = json!("BLEND");
+    material["pbrMetallicRoughness"]["baseColorFactor"] = json!([1., 1., 1., 0.7]);
+    let colors = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 128],
+        [0, 0, 255, 0],
+        [255, 255, 255, 255],
+    ];
+    let uri = format!(
+        "data:application/octet-stream;base64,{}",
+        STANDARD.encode(colors.as_flattened())
+    );
+    doc["buffers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"byteLength":16,"uri":uri}));
+    doc["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer":1,"byteLength":16}));
+    doc["accessors"].as_array_mut().unwrap().push(
+        json!({"bufferView":7,"componentType":5121,"count":4,"type":"VEC4","normalized":true}),
+    );
+    doc["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = json!(7);
+    let scene = load(&doc).unwrap();
+    let restored = import::gltf_scene(&export::glb(&scene).unwrap()).unwrap();
+    let map = TextureMap::new(Texture::from_rgba8(16, 16, image(0).into_raw()).unwrap());
+    let weights = Vec3::new(0.37, 0.20, 0.43);
+    let uv = Vec2::new(1. - weights.x, 1. - weights.z);
+    let expected = map.sample_color(uv) * weights;
+    let coverage = 0.7 * map.sample_alpha(uv) * (weights.x + weights.y * 128. / 255.);
+    for part in [&scene.instances[0], &restored.instances[0]] {
+        assert!(
+            part.surface(0, weights, Vec3::Z)
+                .0
+                .albedo
+                .abs_diff_eq(expected, 0.006)
+        );
+        assert!((part.coverage(0, weights) - coverage).abs() < 0.003);
+    }
+}

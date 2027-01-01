@@ -136,6 +136,7 @@ class CameraTrack {
   #keys = [];
   #lastFrame;
   turntable = true;
+  linearZoom = false;
   static #channels = {
     yaw: [-1e6, 1e6],
     pitch: [-2, 1.1],
@@ -205,7 +206,9 @@ class CameraTrack {
     for (const name of Object.keys(CameraTrack.#channels)) {
       // Constant relative magnification produces a steady zoom.
       camera[name] =
-        name === "zoom" ? a.zoom * (b.zoom / a.zoom) ** s : a[name] + (b[name] - a[name]) * s;
+        name === "zoom" && !this.linearZoom
+          ? a.zoom * (b.zoom / a.zoom) ** s
+          : a[name] + (b[name] - a[name]) * s;
     }
     return camera;
   }
@@ -216,6 +219,7 @@ class CameraTrack {
       version: 1,
       lastFrame: this.#lastFrame,
       turntable: this.turntable,
+      ...(this.linearZoom ? { linearZoom: true } : {}),
       keys: this.#keys,
     };
   }
@@ -237,6 +241,7 @@ class CameraTrack {
       throw RangeError("Camera file requires a matching timeline length.");
     const track = new CameraTrack(lastFrame);
     track.turntable = file.turntable;
+    track.linearZoom = file.linearZoom === true;
     for (const key of file.keys) {
       if (!key || !key.ease || track.at(key.frame))
         throw TypeError("Invalid or duplicate camera key.");
@@ -257,7 +262,7 @@ class ViewerProject {
     return n;
   });
 
-  static #checksum(sections) {
+  static checksum(sections) {
     let crc = 0xffffffff;
     for (const bytes of sections)
       for (let i = 0; i < bytes.length; i++)
@@ -321,7 +326,7 @@ class ViewerProject {
     const words = new DataView(header.buffer);
     words.setUint32(8, version, true);
     sizes.forEach((length, i) => words.setUint32(12 + 4 * i, length, true));
-    words.setUint32(24, this.#checksum(sections), true);
+    words.setUint32(24, this.checksum(sections), true);
     return new Blob([header, ...sections], { type: "application/octet-stream" });
   }
 
@@ -344,7 +349,7 @@ class ViewerProject {
       sections.push(new Uint8Array(await file.slice(offset, offset + size).arrayBuffer()));
       offset += size;
     }
-    if (this.#checksum(sections) !== words.getUint32(24, true))
+    if (this.checksum(sections) !== words.getUint32(24, true))
       throw Error("The project checksum does not match. The file may be damaged.");
     const [manifest, model, hdr] = sections;
     let state;
@@ -392,6 +397,7 @@ class ViewerProject {
     };
     const sequence = new ShotSequence(
       shots.map((shot) => ({ ...shot, project: project(shot.project) })),
+      edit?.fps,
     );
     if (
       !Number.isInteger(edit?.selected) ||
@@ -436,7 +442,16 @@ class ViewerProject {
     require(typeof state.draft === "boolean" && Array.isArray(state.otherTracks), "camera tracks");
     new CameraTrack(0).set(0, state.camera);
     const look = state.studio;
-    require(["original", "softbox", "warm", "strips", "hdri"].includes(look?.light) &&
+    require([
+      "original",
+      "softbox",
+      "warm",
+      "strips",
+      "hdri",
+      "strip",
+      "catalog",
+      "film-softbox",
+    ].includes(look?.light) &&
       (look.light !== "hdri" || hdrSize), "lighting");
     require(typeof look.floor === "boolean" &&
       typeof look.finish === "string" &&

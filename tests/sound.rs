@@ -205,3 +205,68 @@ fn ducking_primes_before_the_key_and_matches_stitched_seeks() {
     stitched.extend(mix(dir, "last.wav", &["--at", "12"]));
     assert!(stitched == full);
 }
+
+#[test]
+#[ignore = "requires ffmpeg on PATH"]
+fn bus_routing_preserves_echoes_across_partial_exports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fixture(dir, std::iter::once(4096).chain(std::iter::repeat_n(0, 31)));
+    fs::write(
+        dir.join("edit.json"),
+        r#"{
+            "tracks":[[{"start":0,"end":29}]],
+            "sound":[[{"input":"fixture.wav","start":0,"end":1,"bus":"dry",
+                "pan_keys":[[0,-1],[1,0]],"gain_keys":[[0,0],[1,-20]]}]],
+            "mix":{"buses":[
+                {"name":"echo","effects":[
+                    {"type":"delay","time_ms":200,"feedback":0.5,"ping_pong":true}]},
+                {"name":"dry","sends":[{"bus":"echo","gain_db":-20}]}
+            ]}
+        }"#,
+    )
+    .unwrap();
+    let full = mix(dir, "mix.wav", &[]);
+    assert_eq!(stereo(&full, 0), [0.125, 0.]);
+    assert!((stereo(&full, 9600)[0] - 0.0125).abs() < 1e-6);
+    assert!((stereo(&full, 19200)[1] - 0.00625).abs() < 1e-6);
+    let split = (3usize * 48_000).div_ceil(29);
+    let tail = mix(dir, "tail.wav", &["--at", "3"]);
+    assert!(tail == full[split * 6..]);
+}
+
+#[test]
+#[ignore = "requires ffmpeg on PATH"]
+fn standalone_mix_routes_repeated_audio_in_argument_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fixture(dir, std::iter::once(4096).chain(std::iter::repeat_n(0, 31)));
+    fs::write(
+        dir.join("edit.json"),
+        r#"{"tracks":[[{"start":0,"end":2}]]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("mix.json"),
+        r#"{
+        "routes":["left","right"],
+        "buses":[{"name":"right","pan":1,"gain_db":-20},{"name":"left","pan":-1}]
+    }"#,
+    )
+    .unwrap();
+    let full = mix(
+        dir,
+        "mix.wav",
+        &[
+            "--mix",
+            "mix.json",
+            "--audio",
+            "fixture.wav",
+            "--audio",
+            "fixture.wav",
+        ],
+    );
+    let [l, r] = stereo(&full, 0);
+    assert_eq!(l, 0.125);
+    assert!((r - 0.0125).abs() < 1e-6);
+}

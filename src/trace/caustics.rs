@@ -88,7 +88,9 @@ impl PreparedScene<'_> {
         let mut media = Media::default();
         let mut spectrum = PhotonSpectrum::default();
         for depth in 0..=options.max_interfaces {
-            let hit = self.bvh.intersect(&ray, 0.0, f32::INFINITY, false)?;
+            let hit = self
+                .bvh
+                .continuation(self.scene, &ray, sample, u32::from(depth))?;
             if depth == 0 && (hit.instance != target || !hit.front_face) {
                 return None;
             }

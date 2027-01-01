@@ -11,7 +11,13 @@
 //! four bytes per texel of each distinct image, sampler descriptors, and
 //! eight bytes per textured triangle corner (24 with authored tangents).
 //! Instances share data across frames, including animated poses.
+//!
+//! [crate::shading::AlphaMode] controls base-color coverage. The preview
+//! composes blended triangles back to front in linear light before grading.
+//! Centroid sorting can misorder intersecting surfaces. The path tracer
+//! tests actual intersections. Both pick the nearest positive coverage.
 mod atlas;
+mod blend;
 mod light;
 mod meshes;
 mod pipeline;
@@ -34,6 +40,17 @@ pub const COLOR: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 const LINEAR: TextureFormat = TextureFormat::Rgba16Float;
 const IDS: TextureFormat = TextureFormat::Rg32Uint;
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
+
+// A negative threshold means continuous coverage. An opaque material
+// always passes the mask test, including at zero texture alpha.
+fn coverage(material: crate::Material) -> [f32; 2] {
+    use crate::shading::AlphaMode;
+    match material.alpha_mode {
+        AlphaMode::Opaque => [1., 0.],
+        AlphaMode::Mask { cutoff } => [material.opacity, cutoff],
+        AlphaMode::Blend => [material.opacity, -1.],
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum GpuError {
@@ -62,10 +79,14 @@ impl From<GpuError> for RenderError {
 
 /// One renderer per viewport. Cached meshes are shared across frame submissions.
 pub struct GpuRenderer {
+    /// Clear the viewport to transparent black. Outputs use straight alpha.
+    pub transparent: bool,
     device: Device,
     queue: Queue,
     adapter_name: Option<String>,
     pipeline: wgpu::RenderPipeline,
+    module: wgpu::ShaderModule,
+    layers: Option<blend::Layers>,
     meshes: meshes::MeshCache,
     textures: Option<preview::Textures>,
     attachments: Option<Attachments>,
@@ -127,7 +148,8 @@ impl GpuRenderer {
     pub async fn from_device_async(device: Device, queue: Queue) -> Result<Self, GpuError> {
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipeline = pipeline::create(&device);
+        let module = pipeline::shader(&device);
+        let pipeline = pipeline::create(&device, &module, false);
         let validation = scope.pop().await;
         if let Some(e) = validation.or(internal.pop().await) {
             return Err(GpuError::Validation(e.to_string()));
@@ -137,6 +159,9 @@ impl GpuRenderer {
             queue,
             adapter_name: None,
             pipeline,
+            module,
+            layers: None,
+            transparent: false,
             meshes: Default::default(),
             textures: None,
             attachments: None,
@@ -192,9 +217,28 @@ impl GpuRenderer {
         let device = &self.device;
         self.meshes.prepare(device, scene)?;
         let textures = preview::prepare(&mut self.textures, device, scene)?;
-        let bindings = pipeline::snapshot(
+        let layered = scene
+            .instances
+            .iter()
+            .any(|i| i.visible && i.material.alpha_mode != crate::shading::AlphaMode::Opaque);
+        let layers = layered.then(|| {
+            let layers = self
+                .layers
+                .get_or_insert_with(|| blend::Layers::new(device, &self.module, size));
+            if layers.accumulation.size() != size {
+                layers.accumulation = texture(device, size, LINEAR);
+            }
+            layers
+        });
+        let order = if layered {
+            blend::Order::new(device, scene, camera)?
+        } else {
+            None
+        };
+        let pipeline = layers.as_ref().map_or(&self.pipeline, |l| &l.draw);
+        let (bindings, globals) = pipeline::snapshot(
             device,
-            &self.pipeline,
+            pipeline,
             textures,
             scene,
             camera,
@@ -208,18 +252,27 @@ impl GpuRenderer {
         }
         let [color, linear, ids, depth] =
             [target, &a.linear, &a.ids, &a.depth].map(|tex| tex.create_view(&Default::default()));
+        let accumulation = layers
+            .as_ref()
+            .map(|l| l.accumulation.create_view(&Default::default()));
         let light = &scene.lighting;
         let bg = light.background;
         let mapped = light.tone_map.apply(bg * light.exposure.exp2());
-        let clear = |c: glam::Vec3| wgpu::Color {
-            r: c.x as f64,
-            g: c.y as f64,
-            b: c.z as f64,
-            a: 1.,
+        let clear = |c: glam::Vec3| {
+            if self.transparent {
+                wgpu::Color::TRANSPARENT
+            } else {
+                wgpu::Color {
+                    r: c.x as f64,
+                    g: c.y as f64,
+                    b: c.z as f64,
+                    a: 1.,
+                }
+            }
         };
         let colors = [
             (&color, clear(mapped)),
-            (&linear, clear(bg)),
+            (accumulation.as_ref().unwrap_or(&linear), clear(bg)),
             (&ids, wgpu::Color::TRANSPARENT),
         ]
         .map(|(view, value)| {
@@ -246,9 +299,16 @@ impl GpuRenderer {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bindings, &[]);
         self.meshes.draw(&mut pass, scene);
+        if let Some(order) = order {
+            order.draw(&mut pass, &self.meshes, scene);
+        }
+        drop(pass);
+        if let (Some(layers), Some(source)) = (layers, accumulation) {
+            layers.display(device, encoder, &globals, &source, [&color, &linear]);
+        }
         Ok(())
     }
 }

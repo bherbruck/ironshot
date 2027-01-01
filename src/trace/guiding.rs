@@ -232,17 +232,22 @@ impl Guide {
                 let (o, d) = rays.pupil(ndc, sample.disk(2));
                 let ray = Ray::new(o, d);
                 let axial = d.dot(forward);
-                let next =
+                let first =
                     scene
                         .bvh
                         .intersect(&ray, camera.near / axial, camera.far / axial, false);
+                let (next, coverage) =
+                    scene
+                        .bvh
+                        .primary(scene.scene, &ray, first, camera.far / axial, sample);
                 let mut band = Band::new(i as usize % 3);
                 let total =
                     scene.trace_band(ray, next, sample, &mut band, Some(&mut records), None);
                 for record in records.drain(..) {
                     // The contribution after this bounce already contains
                     // BRDF, cosine, reciprocal proposal, MIS and roulette.
-                    let energy = luminance((total - record.prefix).max(Vec3::ZERO));
+                    let energy =
+                        luminance((total - record.prefix).max(Vec3::ZERO)) * f64::from(coverage);
                     if energy.is_finite() && energy > 0.0 {
                         let key = Key::new(record.position, record.normal, width);
                         deposits.push((key, record.bin, energy));

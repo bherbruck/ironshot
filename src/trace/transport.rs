@@ -190,14 +190,16 @@ impl PreparedScene<'_> {
             value
         };
         let mut incident = |dir: Vec3, max: f32, radiance: Vec3, proposal: Option<f32>| {
-            if !vertex.accepts(dir)
-                || self
-                    .bvh
-                    .intersect(&Ray::new(origin, dir), 0.0, max, true)
-                    .is_some()
-            {
+            if !vertex.accepts(dir) {
                 return Vec3::ZERO;
             }
+            let visibility = self
+                .bvh
+                .visibility(self.scene, &Ray::new(origin, dir), max, None);
+            if visibility == 0.0 {
+                return Vec3::ZERO;
+            }
+            let radiance = radiance * visibility;
             // Delta sources have no competing BSDF sample.
             if proposal.is_none()
                 && let Vertex::Surface(surface) = &vertex
@@ -274,16 +276,19 @@ impl PreparedScene<'_> {
             // Test the actual first primitive. A fixed shadow-ray shortening
             // bias can either hit the emitter itself or skip a close blocker.
             let ray = Ray::new(origin, light.direction);
-            if self
+            let visibility = self
                 .bvh
-                .intersect(&ray, 0.0, f32::INFINITY, false)
-                .is_some_and(|h| (h.instance, h.face) == light.key)
-            {
+                .visibility(self.scene, &ray, f32::INFINITY, Some(light.key));
+            if visibility > 0.0 {
                 let (transfer, pdf) = vertex.response(light.direction, media);
                 let w = if terminal { 1.0 } else { mis(light.pdf, pdf) };
                 sum += record(
                     light.direction,
-                    transfer * light.radiance * media.unscattered(light.distance) * (w / light.pdf),
+                    transfer
+                        * light.radiance
+                        * media.unscattered(light.distance)
+                        * (w / light.pdf)
+                        * visibility,
                 );
             }
         }
@@ -364,7 +369,7 @@ impl PreparedScene<'_> {
                 let direction = media.scatter(forward, sample.pair(dim + 4));
                 ray = Ray::new(position, direction);
                 continuation = finite_lights.then(|| media.phase_pdf(forward.dot(direction)));
-                next = self.bvh.intersect(&ray, 0.0, f32::INFINITY, false);
+                next = self.bvh.continuation(self.scene, &ray, sample, depth + 1);
                 continue;
             }
             let Some(hit) = next else {
@@ -635,7 +640,7 @@ impl PreparedScene<'_> {
                 }
                 weight /= survival;
             }
-            next = self.bvh.intersect(&ray, 0.0, f32::INFINITY, false);
+            next = self.bvh.continuation(self.scene, &ray, sample, depth + 1);
         }
         sum
     }

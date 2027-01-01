@@ -1,18 +1,20 @@
 //! Two-sided CPU preview rendering with a deterministic depth and picking pass.
 //!
 //! Faces are clipped before perspective division. Each horizontal band owns
-//! its rows and visits faces in scene order, so a depth tie always preserves
-//! the first fragment, independent of the Rayon pool size.
+//! its rows. Translucent layers are depth-sorted at each pixel, with
+//! scene order breaking ties independently of the Rayon pool size.
 //!
 //! The preview samples the pixel center and evaluates direct lighting and
 //! ambient fill without tracing shadows. Use [`crate::PathTracer`] for
 //! occlusion, indirect lighting or a finite aperture.
 
 mod clip;
+mod layers;
 
-use crate::{Camera, Frame, Instance, Scene};
+use crate::{AlphaMode, Camera, Frame, FramePlanes, Instance, Scene};
 use clip::{Vertex, clip};
 use glam::{I64Vec2, I64Vec3, Mat3, Mat4, Vec2, Vec3};
+use layers::Layers;
 use rayon::prelude::*;
 
 const ROWS: usize = 16;
@@ -30,7 +32,23 @@ pub struct Rasterizer {
 #[derive(Default)]
 struct Band {
     indices: Vec<usize>,
+    masks: Vec<usize>,
+    blends: Vec<usize>,
     hits: Vec<Hit>,
+}
+
+struct Pass<'a> {
+    scene: &'a Scene,
+    triangles: &'a [Triangle],
+    backdrop: Option<Vec3>,
+    background: [u8; 4],
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    top: usize,
+    width: usize,
+    rows: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -60,9 +78,23 @@ struct Triangle {
 impl Rasterizer {
     /// Replace every color, depth and object ID in `frame`. The frame's
     /// aspect ratio controls the camera projection. Both windings are visible.
+    /// The nearest fragment with positive coverage supplies the depth and
+    /// pick. Blended color includes the scene backdrop and has opaque alpha.
     /// Validate externally supplied data with [`Scene::validate`] and
     /// [`Camera::is_valid`] before rendering.
     pub fn render(&mut self, scene: &Scene, camera: &Camera, frame: &mut Frame) {
+        self.draw(scene, camera, frame, Some(scene.lighting.background));
+    }
+
+    /// Render against transparent black. RGBA contains straight (unassociated)
+    /// sRGB and linear coverage. [`Frame::linear`] contains straight scene-linear
+    /// RGB when enabled. Empty pixels have zero color and alpha. Lighting,
+    /// including reflections, uses the same environment as [`Self::render`].
+    pub fn render_transparent(&mut self, scene: &Scene, camera: &Camera, frame: &mut Frame) {
+        self.draw(scene, camera, frame, None);
+    }
+
+    fn draw(&mut self, scene: &Scene, camera: &Camera, frame: &mut Frame, backdrop: Option<Vec3>) {
         let (width, height) = (frame.width, frame.height);
         let size = Vec2::new(width as f32, height as f32);
         let vp = camera.view_projection(size.x / size.y);
@@ -70,6 +102,8 @@ impl Rasterizer {
         self.bands.resize_with(height.div_ceil(ROWS), Band::default);
         for band in &mut self.bands {
             band.indices.clear();
+            band.masks.clear();
+            band.blends.clear();
         }
         for (index, instance) in scene.instances.iter().enumerate() {
             if instance.visible {
@@ -77,10 +111,15 @@ impl Rasterizer {
             }
         }
 
-        // Visibility first: nested parts cost depth tests, but only the
-        // nearest surface at each pixel pays for material evaluation.
+        // Establish opaque visibility before allocating blended fragments.
         let stride = width * ROWS;
-        let background = scene.lighting.rgba(scene.lighting.background);
+        let background = backdrop.map_or([0; 4], |rgb| scene.lighting.rgba(rgb));
+        let pass = Pass {
+            scene,
+            triangles: &self.triangles,
+            backdrop,
+            background,
+        };
         // The optional linear buffer is empty for normal viewport renders.
         // Supply an empty slice per band in that case, without allocating.
         let padding = if frame.linear.is_empty() {
@@ -102,56 +141,42 @@ impl Rasterizer {
         )
             .into_par_iter()
             .enumerate()
-            .for_each(|(i, (band, depth, ids, faces, rgba, linear))| {
-                depth.fill(f32::INFINITY);
-                band.hits.resize(depth.len(), Hit::default());
-                for &index in &band.indices {
-                    self.triangles[index].cover(index, i * ROWS, width, depth, &mut band.hits);
-                }
-                let (colors, _) = rgba.as_chunks_mut::<4>();
-                for (pixel, color) in colors.iter_mut().enumerate() {
-                    let rgb = if depth[pixel].is_infinite() {
-                        ids[pixel] = 0;
-                        faces[pixel] = 0;
-                        *color = background;
-                        scene.lighting.background
-                    } else {
-                        let hit = band.hits[pixel];
-                        let tri = &self.triangles[hit.triangle];
-                        let instance = &scene.instances[tri.instance];
-                        let (normal, view) = tri.surface(hit.u, hit.v);
-                        let lighting = &scene.lighting;
-                        let distant = lighting.areas.is_empty() && lighting.punctual.is_empty();
-                        let rgb = if instance.textures.is_none() && distant {
-                            lighting.shade(&instance.material, normal, view)
-                        } else {
-                            let w = tri.barycentric * Vec3::new(1. - hit.u - hit.v, hit.u, hit.v);
-                            let w = w / w.element_sum();
-                            let (mat, n) = instance.surface(tri.source, w, normal);
-                            if distant {
-                                lighting.shade(&mat, n, view)
-                            } else {
-                                let points = instance.mesh.indices()[tri.source]
-                                    .map(|j| instance.mesh.positions()[j as usize]);
-                                let p = instance.transform.transform_point3(
-                                    Mat3::from_cols(points[0], points[1], points[2]) * w,
-                                );
-                                lighting.shade_at(&mat, p, n, view)
-                            }
-                        };
-                        *color = scene.lighting.rgba(rgb);
-                        ids[pixel] = instance.id;
-                        faces[pixel] = instance.mesh.face(tri.source);
-                        rgb
+            .for_each_init(
+                Layers::default,
+                |layers, (i, (band, depth, ids, faces, rgba, linear))| {
+                    let frame = FramePlanes {
+                        depth,
+                        ids,
+                        faces,
+                        rgba,
+                        linear: (!linear.is_empty()).then_some(linear),
                     };
-                    if let Some(output) = linear.get_mut(pixel) {
-                        *output = rgb;
-                    }
-                }
-            });
+                    let window = Window {
+                        top: i * ROWS,
+                        width,
+                        rows: ROWS,
+                    };
+                    band.render(&pass, window, frame, layers);
+                },
+            );
     }
 
     fn submit(&mut self, index: usize, instance: &Instance, vp: Mat4, camera: &Camera, size: Vec2) {
+        let mut mode = instance.material.alpha_mode;
+        if !matches!(mode, AlphaMode::Opaque) {
+            let maximum = instance.material.coverage(1.);
+            if maximum == 0. {
+                return;
+            }
+            if maximum == 1.
+                && instance
+                    .textures
+                    .as_ref()
+                    .is_none_or(|t| t.base_color.is_none())
+            {
+                mode = AlphaMode::Opaque;
+            }
+        }
         let mesh = &instance.mesh;
         let transform = instance.transform;
         if mesh.positions().len() > 8 && clip::outside(mesh.bounds(), transform, vp) {
@@ -189,11 +214,141 @@ impl Rasterizer {
                     let first = triangle.begin[1] / ROWS;
                     let last = (triangle.end[1] - 1) / ROWS;
                     for band in &mut self.bands[first..=last] {
-                        band.indices.push(self.triangles.len());
+                        let list = match mode {
+                            AlphaMode::Opaque => &mut band.indices,
+                            AlphaMode::Mask { .. } => &mut band.masks,
+                            AlphaMode::Blend => &mut band.blends,
+                        };
+                        list.push(self.triangles.len());
                     }
                     self.triangles.push(triangle);
                 }
             });
+        }
+    }
+}
+
+impl Band {
+    fn render(
+        &mut self,
+        pass: &Pass<'_>,
+        window: Window,
+        mut frame: FramePlanes<'_>,
+        layers: &mut Layers,
+    ) {
+        frame.depth.fill(f32::INFINITY);
+        self.hits.resize(frame.depth.len(), Hit::default());
+        for &index in &self.indices {
+            pass.triangles[index].cover::<false>(
+                index,
+                window,
+                frame.depth,
+                &mut self.hits,
+                |_, _, _| true,
+            );
+        }
+        for &index in &self.masks {
+            let tri = &pass.triangles[index];
+            let instance = &pass.scene.instances[tri.instance];
+            tri.cover::<true>(index, window, frame.depth, &mut self.hits, |_, _, hit| {
+                instance.coverage(tri.source, tri.weights(hit)) > 0.
+            });
+        }
+        if self.blends.is_empty() {
+            pass.write(frame, &self.hits, None);
+            return;
+        }
+
+        // Reduce the strip height when many surfaces overlap. Every strip
+        // sees every layer, and the scratch storage is reused immediately.
+        let rows = layers::strip_rows(&self.blends, pass.triangles);
+        let stride = rows * window.width;
+        for start in (0..frame.depth.len()).step_by(stride) {
+            let end = (start + stride).min(frame.depth.len());
+            let window = Window {
+                top: window.top + start / window.width,
+                rows: (end - start) / window.width,
+                ..window
+            };
+            let strip = FramePlanes {
+                depth: &mut frame.depth[start..end],
+                ids: &mut frame.ids[start..end],
+                faces: &mut frame.faces[start..end],
+                rgba: &mut frame.rgba[start * 4..end * 4],
+                linear: frame.linear.as_deref_mut().map(|m| &mut m[start..end]),
+            };
+            let hits = &mut self.hits[start..end];
+            layers.gather(&self.blends, pass, window, strip.depth, hits);
+            pass.write(strip, hits, Some(layers));
+        }
+    }
+}
+
+impl Pass<'_> {
+    fn write(&self, frame: FramePlanes<'_>, hits: &[Hit], mut layers: Option<&mut Layers>) {
+        let FramePlanes {
+            depth,
+            ids,
+            faces,
+            rgba,
+            linear,
+        } = frame;
+        let linear = linear.unwrap_or_default();
+        let (colors, _) = rgba.as_chunks_mut::<4>();
+        for (pixel, color) in colors.iter_mut().enumerate() {
+            let (hit, rgb, alpha) =
+                if let Some(stack) = layers.as_deref_mut().filter(|s| s.has(pixel)) {
+                    let base = depth[pixel].is_finite().then_some(hits[pixel]);
+                    let result = stack.resolve(pixel, self, base);
+                    depth[pixel] = result.depth;
+                    (result.hit, result.rgb, result.alpha)
+                } else if depth[pixel].is_finite() {
+                    let hit = hits[pixel];
+                    (hit, hit.shade(self), 255)
+                } else {
+                    ids[pixel] = 0;
+                    faces[pixel] = 0;
+                    *color = self.background;
+                    if let Some(output) = linear.get_mut(pixel) {
+                        *output = self.backdrop.unwrap_or(Vec3::ZERO);
+                    }
+                    continue;
+                };
+            let tri = &self.triangles[hit.triangle];
+            let instance = &self.scene.instances[tri.instance];
+            *color = self.scene.lighting.rgba(rgb);
+            color[3] = alpha;
+            ids[pixel] = instance.id;
+            faces[pixel] = instance.mesh.face(tri.source);
+            if let Some(output) = linear.get_mut(pixel) {
+                *output = rgb;
+            }
+        }
+    }
+}
+
+impl Hit {
+    fn shade(self, pass: &Pass<'_>) -> Vec3 {
+        let scene = pass.scene;
+        let tri = &pass.triangles[self.triangle];
+        let instance = &scene.instances[tri.instance];
+        let (normal, view) = tri.surface(self.u, self.v);
+        let lighting = &scene.lighting;
+        let distant = lighting.areas.is_empty() && lighting.punctual.is_empty();
+        if instance.textures.is_none() && distant {
+            return lighting.shade(&instance.material, normal, view);
+        }
+        let w = tri.weights(self);
+        let (mat, n) = instance.surface(tri.source, w, normal);
+        if distant {
+            lighting.shade(&mat, n, view)
+        } else {
+            let points =
+                instance.mesh.indices()[tri.source].map(|j| instance.mesh.positions()[j as usize]);
+            let p = instance
+                .transform
+                .transform_point3(Mat3::from_cols(points[0], points[1], points[2]) * w);
+            lighting.shade_at(&mat, p, n, view)
         }
     }
 }
@@ -291,17 +446,32 @@ impl Triangle {
         })
     }
 
-    fn cover(&self, index: usize, top: usize, width: usize, depth: &mut [f32], hits: &mut [Hit]) {
+    // Later passes can encounter an earlier triangle at equal depth. The
+    // opaque pass is already ordered, so its inner loop only needs a strict
+    // depth test. A false return leaves the depth buffer untouched.
+    fn cover<const TIES: bool>(
+        &self,
+        index: usize,
+        window: Window,
+        depth: &mut [f32],
+        hits: &mut [Hit],
+        mut write: impl FnMut(usize, f32, Hit) -> bool,
+    ) {
         let [left, first] = self.begin;
         let [right, last] = self.end;
         let dz_u = self.z.y - self.z.x;
         let dz_v = self.z.z - self.z.x;
         let start = self.origin + self.step_x * left as i64;
-        for y in first.max(top)..last.min(top + ROWS) {
+        let Window { top, width, rows } = window;
+        for y in first.max(top)..last.min(top + rows) {
             let row = (y - top) * width;
             let range = row + left..row + right;
             let mut edge = start + self.step_y * y as i64;
-            for (z, hit) in depth[range.clone()].iter_mut().zip(&mut hits[range]) {
+            for (x, (z, hit)) in depth[range.clone()]
+                .iter_mut()
+                .zip(&mut hits[range])
+                .enumerate()
+            {
                 let inside = edge + self.bias;
                 if inside.x | inside.y | inside.z >= 0 {
                     let u = edge.y as f32 * self.inv_area;
@@ -309,18 +479,26 @@ impl Triangle {
                     // z/w is affine in screen space. Difference form keeps
                     // coplanar, constant-depth spans exactly constant.
                     let candidate = (self.z.x + u * dz_u + v * dz_v).clamp(0., 1.);
-                    if candidate < *z {
-                        *z = candidate;
-                        *hit = Hit {
+                    if candidate < *z || (TIES && candidate == *z && index < hit.triangle) {
+                        let next = Hit {
                             triangle: index,
                             u,
                             v,
                         };
+                        if write(row + left + x, candidate, next) {
+                            *z = candidate;
+                            *hit = next;
+                        }
                     }
                 }
                 edge += self.step_x;
             }
         }
+    }
+
+    fn weights(&self, hit: Hit) -> Vec3 {
+        let w = self.barycentric * Vec3::new(1. - hit.u - hit.v, hit.u, hit.v);
+        w / w.element_sum()
     }
 
     fn surface(&self, u: f32, v: f32) -> (Vec3, Vec3) {

@@ -27,6 +27,7 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Studio | Change materials, lighting, environment strength, rotation, ground plane and exposure |
 | Save project | Download the current scene and its assets as a single `.ironshot` file |
 | Open project, Open file or drop | Restore a viewer project or open a local model |
+| Studio → Native film JSON | Open or save a command-line film, package its models and change sequence frame rate |
 | Pick part | Select one visible instance to edit its finish |
 | HDR | Load a local Radiance panorama, up to 16 MiB and 4,194,304 pixels |
 | Quality | Choose 32, 128 or 512 paths per pixel, or turn refinement off |
@@ -69,7 +70,32 @@ Sequences use version 2 with the same header. JSON holds the source, edit state,
 
 Choose **Edit source** to load the selected shot into the source editor. This replaces the current source. Change its camera keys, clip or look and press **Replace** to update the shot. Switching to **Source** alone returns to the previous source without loading the selected shot. Closing the panel also returns to Source.
 
-Sequences support 32 shots and up to 72,000 frames at 24 fps before the global speed adjustment. Preview and export evaluate the same absolute frame plan. Overlaps render two scenes consecutively. The Rust compositor mixes opaque sRGB renders in linear light for fades and copies whole columns for a left-to-right wipe. On the GPU, tracing an overlap completes each layer's sample budget separately before displaying the refined result. Preview may skip frames while decoding a new model.
+Sequences support 32 shots and up to 72,000 frames. The default is 24 fps. Change **Studio → Native film JSON → Sequence fps** to set the sequence clock without changing frame numbers. Preview and export evaluate the same absolute frame plan. Overlaps render two scenes consecutively. The Rust compositor mixes opaque sRGB renders in linear light for fades and copies whole columns for a left-to-right wipe. On the GPU, tracing an overlap completes each layer's sample budget separately before displaying the refined result. Preview may skip frames while decoding a new model.
+
+## Exchange films with the native CLI
+
+Open **Studio → Native film JSON** and choose **Open film**. Select the JSON and its local models together. You can also drop those files onto the viewer. Try [showreel.json](../examples/showreel.json) on its own for a three-shot edit with camera motion and a dissolve.
+
+For models in subdirectories, **Open folder** resolves paths relative to the JSON within the selected directory. Select a folder containing one film JSON. In browsers without directory selection, select the JSON and all referenced models together by filename. Duplicate names require a directory selection. The viewer reads only selected local files and never fetches a URL. Embed glTF buffers and textures in each model. A missing file, unsupported edit or model error leaves the current project open.
+
+**Save JSON** writes `film.json` for the [native renderer](film.md). When a sequence exists the whole sequence is exported, even when editing its source. With no sequence the active source becomes one shot. Place the JSON beside the original model files, or choose **Film + assets ZIP** to include them. The ZIP uses a flat directory, shares identical asset references and renames duplicate filenames. Extract the archive before loading it. In the extracted directory, render a frame or animation with these commands.
+
+```sh
+ironshot --project film.json --at 0 --width 1280 --height 720 -o first.png
+ironshot --project film.json --trace 32 --width 1280 --height 720 -o film.mp4
+```
+
+MP4 rendering requires FFmpeg. The JSON records the sequence frame rate multiplied by the transport speed. Use a whole rate from 1 to 240 fps. The browser's own GIF and WebM encoders require a whole output rate from 1 to 50 fps. For higher rates choose every other frame, adjust speed or render from the native CLI.
+
+### What transfers
+
+- Native `start` and `end` form a half-open frame interval. The viewer retains cuts, legacy linear overlaps, explicit dissolves, wipes and dips to black. Overlaps can last up to 240 frames and must leave one frame outside transitions in each shot.
+- Bearing, planetary, OBJ, STL and self-contained GLB or glTF scenes transfer. The viewer respects glTF scene, camera, clip and material variant indices. Set `gltf_variant` to a zero-based `KHR_materials_variants` index per shot. An explicit assembly finish replaces the selected variant. Omit `clip` for the rest pose. Z-up conversion and turntable motion require a static model without an authored camera.
+- A shot's `keys` map local frames to source phase. Holds, reversals, trims and speed changes are baked into the exported mapping. Native `orbit`, `pitch` and `zoom` pairs follow this phase. Explicit `camera_keys` use local output frames, independently of the source animation. The viewer exposes both forms as editable camera keys and exports sampled camera moves. Smooth easing and geometric zoom are evaluated at each output frame. Subframe interpolation in the CLI is linear. Camera angles and roll use degrees in JSON, pan uses frame fractions and the lens uses ratios of the camera-to-target distance.
+- The viewer supports image-relative and world-relative camera angles, orthographic projection, zoom from 0.35 to 4.5, shifts up to 75% of the frame, roll up to 180°, aperture ratios through 0.12 and focus ratios from 0.1 to 2. Each shot supports 2,048 camera keys and 8,192 motion keys. A film can have up to 4 MiB of JSON and 64 MiB of model data.
+- Assembly finishes, ground planes, clip or AgX tone mapping and native strip, softbox and catalog studios transfer. Choose the **Native film** group in the lighting menu for the CLI rigs. Viewer strip lights map to the native strip rig. Viewer softbox and warm presets map to native softbox. Differences in lighting, display transforms and the stage at which layers are blended can change pixel values.
+
+The browser accepts one continuous picture track beginning at zero. Additional layers, gaps, audio, plates, tracking pins, clip opacity and explicit fades need the native renderer. Native JSON export rejects per-part finish overrides, active HDR lighting and nondefault environment strength, rotation or exposure. Use **Save project** to keep all viewer-specific settings, original key timing, assets and the editable source in a portable `.ironshot` file.
 
 ## Part finishes
 
@@ -186,7 +212,7 @@ For video export load [movie.js](../web/movie.js) as a classic script and check 
 ## Verify
 
 ```sh
-node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs
+node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs
 npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 ```
@@ -196,3 +222,5 @@ To test the running Docker viewer, use `node web/tests/browser.mjs http://localh
 The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, glTF scenes, placed cameras, clip selection, exact seeking, failure recovery, camera editing, project and JSON round trips, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page.
 
 The sequence test edits three shots, reverses a clip, reorders shots, scrubs a dissolve, restores the edit from a portable project and decodes the exported GIF. The CPU run verifies pixel equality after reopening both a single scene with an HDR panorama and a sequence paused during a transition. It also compares a decoded GIF frame to the keyed preview.
+
+The native exchange test imports a JSON edit with a local model, exercises missing-file recovery and frame-rate controls, exports JSON and ZIP, then reopens the native JSON and the portable project. The CPU run checks the same pixels appear during a wipe after both round trips. It also renders a model with two material variants, checks the displayed colors and verifies the indices in the exported film.

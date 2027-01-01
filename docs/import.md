@@ -62,6 +62,8 @@ cargo run --release --no-default-features --features import --example gltf_scene
 | Input | Rendering behavior |
 | --- | --- |
 | Metallic-roughness PBR | Base color, roughness, metallic and emission factors. PNG and JPEG color textures are decoded from sRGB before filtering. Scalar and normal data stay linear. |
+| Alpha and vertex color | `OPAQUE`, `MASK` and `BLEND` with linear coverage, textured cutouts and `COLOR_0` modulation. |
+| Material variants | Select a product finish by its zero-based index in `KHR_materials_variants`. |
 | [Texture transform](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_texture_transform) | Scale, rotation, offset and UV set override on base color, metallic-roughness, emission, transmission and normal maps. Each map selects its own `TEXCOORD_n`. |
 | [Clearcoat](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_clearcoat) | The coat factor and roughness drive the second reflection lobe. The coat index defaults to 1.5. |
 | [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy) | Strength controls the GGX stretch. Rotation acts in the first usable triangle’s tangent frame. The loader accounts for tangent handedness, mirrored nodes and animation. Each primitive has one world-space axis, so curved UV islands are approximate. |
@@ -71,6 +73,44 @@ cargo run --release --no-default-features --features import --example gltf_scene
 | Emissive strength | Multiplies linear emission before applying the emissive map. |
 
 The GLB exporter writes clearcoat and dispersive glass using the standard extensions. Ironshot-specific `extras.ironshot` preserve the world-space tangent, signed anisotropy, coat index, subsurface fraction, scattering and phase asymmetry. Standard anisotropy takes precedence when present.
+
+## Cutouts and translucent layers
+
+Coverage uses the product of the base color factor’s fourth component, the sampled base color texture alpha and vertex alpha. A missing factor or channel contributes one. RGB is straight, so the texture color is independent of alpha.
+
+| Mode | Behavior |
+| --- | --- |
+| `OPAQUE` | Default. Coverage is one, even for a zero alpha factor or a fully transparent texel. GLB export keeps the original factor and texture. |
+| `MASK` | Keep samples at or above `alphaCutoff`. The default cutoff is 0.5. A cutoff above one hides every sample. |
+| `BLEND` | Mix the foreground and underlying surfaces according to coverage. Use transmission and IOR for refractive solids. |
+
+Use `Instance::coverage(face, weights)` for the final scalar coverage at a triangle sample. `Rasterizer::render` composites against the scene background. `Rasterizer::render_transparent` returns straight RGBA for compositing over another image.
+
+`COLOR_0` accepts linear RGB or RGBA as floats, normalized unsigned bytes or normalized unsigned shorts. Uniform colors multiply the material factors directly. Flat face colors without textures take one texel per triangle. Other varying colors are interpolated in linear light and combined with the base color texture in a padded RGBA8 atlas, even when the source has no UVs. This conversion can shift mask edges slightly. GLB export preserves the resulting appearance through material factors and textures. It does not retain the source color accessor.
+
+The [cutouts example](../examples/cutouts.rs) generates an animated fan with a masked grille and two overlapping tinted sheets. It reloads the GLB, seeks the rotor and renders a CPU preview. Use camera 0 and clip 0 with a 3:2 frame to reproduce the view.
+
+```sh
+cargo run --release --no-default-features --features import --example cutouts -- cutouts.glb
+```
+
+## Product finishes
+
+`GltfScene::variants` lists the names from `KHR_materials_variants` in source order. Load the default finish with `GltfOptions::load`. To switch finishes, use `load_variant(path, index)` or `from_slice_variant(bytes, index)` on the same options. Only mapped primitives change. The selected finish also applies throughout the chosen animation. GLB export writes the active materials and omits the alternative choices.
+
+```rust
+use ironshot::import::GltfOptions;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = GltfOptions::default();
+    let model = options.load("switch.glb")?;
+    if let Some(i) = model.variants.iter().position(|name| name == "Copper") {
+        let copper = options.load_variant("switch.glb", i)?;
+        copper.scene.validate()?;
+    }
+    Ok(())
+}
+```
 
 ## Multiple UV sets
 
@@ -85,8 +125,8 @@ This conversion is approximate. Sharp edges and fine detail may soften, especial
 ## Compatibility and limits
 
 - Unknown optional extensions fall back to the core material. Unknown required extensions produce `ImportError::UnsupportedExtension`. Required clearcoat, anisotropy, specular and thickness textures are unsupported. Optional versions of these textures retain their scalar factors. Required colored specular reflection or an independent reflection adjustment on refractive glass also returns an error.
-- Mesh primitives must be triangle lists. Vertex colors, occlusion maps, alpha masking and alpha blending are ignored. RGBA8 textures support nearest or bilinear sampling at level zero, with repeat, mirror and clamp wrapping.
+- Mesh primitives must be triangle lists. Occlusion maps and color sets beyond `COLOR_0` are ignored. RGBA8 textures support nearest or bilinear sampling at level zero, with repeat, mirror and clamp wrapping.
 - The importer accepts dense accessors and sparse morph deltas. Each primitive can have up to 1024 morph targets and eight sets of joint influences. The combined geometry and decoded animation budget is 512 MiB on native platforms and 128 MiB in WebAssembly. The separate RGBA8 image budget is 512 MiB on native platforms and 64 MiB in WebAssembly.
 - OBJ and STL supply geometry with a default material. External OBJ material libraries are ignored.
 
-Run the focused integration tests with `cargo test --release --no-default-features --features import --test gltf_materials --test gltf_uv --test gltf_scene`.
+Run the focused integration tests with `cargo test --release --no-default-features --features import --test gltf_materials --test gltf_uv --test gltf_scene --test gltf_alpha`.

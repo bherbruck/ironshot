@@ -3,6 +3,7 @@
 // A mesh-light endpoint is part of the BVH. Ignore exactly that triangle
 // instead of shortening the shadow segment and losing close occluders.
 fn trace_except(ray: Ray, near: f32, far: f32, shadow: bool, skip:u32) -> Hit {
+    if ALPHA {ray_number++;}
     var best = Hit(far, MISS, vec2f(0.));
     let inv = 1. / select(ray.d, vec3f(1e-25), abs(ray.d) < vec3f(1e-25));
     var i = 0u;
@@ -35,6 +36,7 @@ fn trace_except(ray: Ray, near: f32, far: f32, shadow: bool, skip:u32) -> Hit {
             if v < 0. || u + v > 1. { continue; }
             let t = dot(tri.f,q) / det;
             if t >= near && t < best.t {
+                if ALPHA && !covered(tri,vec2f(u,v)) {continue;}
                 best = Hit(t,j,vec2f(u,v));
                 if shadow { return best; }
             }

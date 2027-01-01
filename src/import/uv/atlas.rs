@@ -4,7 +4,7 @@ use super::{
     Binding, Budget, Channels, Coordinates, ImportError, Invalid, Kind, Maps, Mesh, TextureMap,
     TextureSet,
 };
-use crate::texture::{Texture, Wrap};
+use crate::texture::{Filter, Texture, Wrap};
 use glam::{Vec2, Vec3, Vec4};
 use std::sync::Arc;
 
@@ -21,6 +21,7 @@ pub(super) fn bake(
     channels: Channels,
     mut maps: TextureSet,
     coords: &Coordinates<'_>,
+    colors: Option<&[Vec4]>,
     images: &mut Maps<'_>,
     budget: &mut Budget,
 ) -> Result<Binding, ImportError> {
@@ -29,8 +30,8 @@ pub(super) fn bake(
     let cols = faces.isqrt() + usize::from(faces.isqrt().pow(2) < faces);
     let rows = faces.div_ceil(cols);
     let mut span = 16f32;
-    let mut count = 0u64;
-    let mut scratch = 0u64;
+    let paint = colors.is_some() && maps.base_color.is_none();
+    let mut count = u64::from(paint);
     for (set, map, _) in channels.bindings(&mut maps) {
         count += 1;
         let tex = &map.texture;
@@ -44,22 +45,28 @@ pub(super) fn bake(
             }
             span = span.max(extent * 2.);
         }
-        if has_alpha(map) {
-            scratch = scratch.max(tex.rgba().len() as u64);
-        }
     }
 
     // Bound both dimensions and total decoded bytes before allocating.
-    // Keep room for a temporary alpha channel, even on the last map.
-    let available = images.available().saturating_sub(scratch);
+    // Flat CAD face colors need only one texel per triangle.
+    let flat = maps.is_empty()
+        && colors.is_some_and(|colors| {
+            mesh.indices().iter().all(|tri| {
+                let [a, b, c] = tri.map(|i| colors[i as usize]);
+                a == b && b == c
+            })
+        });
+    let available = images.available();
     let fit = (available / (count * 4 * cols as u64 * rows as u64)).isqrt() as usize;
     let edge = 4096;
-    let tile = (span.ceil() as usize)
-        .saturating_add(3)
-        .min(edge / cols)
-        .min(fit);
-    if tile < 5 {
-        return Err(Invalid("mixed glTF UV sets exceed texture atlas budget"));
+    let requested = if flat {
+        1
+    } else {
+        (span.ceil() as usize).saturating_add(3)
+    };
+    let tile = requested.min(edge / cols).min(fit);
+    if tile < if flat { 1 } else { 5 } {
+        return Err(Invalid("glTF texture atlas budget exceeded"));
     }
     let layout = Layout {
         cols,
@@ -69,11 +76,16 @@ pub(super) fn bake(
     };
     images.reserve((layout.width * layout.height * 4) as u64 * count)?;
     for (set, map, kind) in channels.bindings(&mut maps) {
-        *map = layout.resample(mesh, map, kind, &coords[&set])?;
+        let tint = if kind == Kind::Base { colors } else { None };
+        *map = layout.resample(mesh, Some((map, &coords[&set])), kind, tint)?;
+    }
+    if paint {
+        maps.base_color = Some(layout.resample(mesh, None, Kind::Base, colors)?);
     }
     Ok(Binding {
         mesh: Arc::new(layout.expand(mesh)?),
-        maps: Arc::new(maps),
+        maps: Some(Arc::new(maps)),
+        factor: Vec4::ONE,
         layout: Some(layout),
     })
 }
@@ -97,8 +109,9 @@ impl Layout {
             let first = points.len() as u32;
             indices.push([first, first + 1, first + 2]);
             let (x, y) = self.origin(face);
-            let origin = Vec2::new(x as f32 + 1.5, y as f32 + 1.5);
-            let span = (self.tile - 3) as f32;
+            let inset = if self.tile == 1 { 0.5 } else { 1.5 };
+            let origin = Vec2::new(x as f32 + inset, y as f32 + inset);
+            let span = self.tile.saturating_sub(3) as f32;
             let tangent = if mesh.tangents().is_none() {
                 basis(mesh, *tri)
             } else {
@@ -131,16 +144,20 @@ impl Layout {
     fn resample(
         self,
         mesh: &Mesh,
-        map: &TextureMap,
+        source: Option<(&TextureMap, &[Vec2])>,
         kind: Kind,
-        uv: &[Vec2],
+        colors: Option<&[Vec4]>,
     ) -> Result<TextureMap, ImportError> {
-        let alpha = alpha_map(map)?;
         let mut pixels = vec![0u8; self.width * self.height * 4];
-        let step = 1. / (self.tile - 3) as f32;
+        let step = if self.tile == 1 {
+            0.
+        } else {
+            1. / (self.tile - 3) as f32
+        };
         for (face, tri) in mesh.indices().iter().enumerate() {
             let (x0, y0) = self.origin(face);
-            let [a, b, c] = tri.map(|i| uv[i as usize]);
+            let [a, b, c] = source.map_or([Vec2::ZERO; 3], |(_, uv)| tri.map(|i| uv[i as usize]));
+            let tint = colors.map(|colors| tri.map(|i| colors[i as usize]));
             let neutral =
                 kind == Kind::Normal && mesh.tangents().is_none() && basis(mesh, *tri).is_none();
             for y in 0..self.tile {
@@ -151,18 +168,26 @@ impl Layout {
                     // Extend the same affine interpolation into the gutter.
                     // The original map applies the per-use transform and wrap.
                     let p = a + (b - a) * u + (c - a) * v;
-                    let color = if neutral {
-                        Vec3::new(0.5, 0.5, 1.)
-                    } else if kind == Kind::Color {
-                        map.sample_color(p).map(encode)
+                    let srgb = matches!(kind, Kind::Base | Kind::Color);
+                    let mut pixel = if let Some((map, _)) = source {
+                        let color = if neutral {
+                            Vec3::new(0.5, 0.5, 1.)
+                        } else if srgb {
+                            map.sample_color(p)
+                        } else {
+                            map.sample_data(p)
+                        };
+                        color.extend(map.sample_alpha(p))
                     } else {
-                        map.sample_data(p)
+                        Vec4::ONE
                     };
-                    let alpha = alpha.as_ref().map_or(1., |m| m.sample_data(p).x);
-                    let out = color
-                        .extend(alpha)
-                        .to_array()
-                        .map(|s| (255. * s + 0.5) as u8);
+                    if let Some([s, t, r]) = tint {
+                        pixel *= (s + (t - s) * u + (r - s) * v).clamp(Vec4::ZERO, Vec4::ONE);
+                    }
+                    if srgb {
+                        pixel = pixel.truncate().map(encode).extend(pixel.w);
+                    }
+                    let out = pixel.to_array().map(|s| (255. * s + 0.5) as u8);
                     pixels[row + 4 * x..row + 4 * x + 4].copy_from_slice(&out);
                 }
             }
@@ -170,7 +195,11 @@ impl Layout {
         let texture = Texture::from_rgba8(self.width as u32, self.height as u32, pixels)
             .map_err(|_| Invalid("invalid glTF atlas size"))?;
         Ok(TextureMap {
-            filter: map.filter,
+            filter: if self.tile == 1 {
+                Filter::Nearest
+            } else {
+                source.map_or(Filter::Linear, |(m, _)| m.filter)
+            },
             wrap_u: Wrap::Clamp,
             wrap_v: Wrap::Clamp,
             ..TextureMap::new(texture)
@@ -192,34 +221,6 @@ fn basis(mesh: &Mesh, tri: [u32; 3]) -> Option<Vec4> {
     let [p, q, r] = tri.map(|i| mesh.positions()[i as usize]);
     let t = ((q - p) * y.y - (r - p) * x.y) * det.signum();
     Some(t.try_normalize()?.extend(det.signum()))
-}
-
-fn has_alpha(map: &TextureMap) -> bool {
-    map.texture
-        .rgba()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|texel| texel[3] != 255)
-}
-
-// Keep source alpha through an additional linear-data sample without
-// changing the shared renderer's RGB sampling interface.
-fn alpha_map(map: &TextureMap) -> Result<Option<TextureMap>, ImportError> {
-    if !has_alpha(map) {
-        return Ok(None);
-    }
-    let tex = &map.texture;
-    let mut rgba = tex.rgba().to_vec();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel[0] = pixel[3];
-    }
-    let texture = Texture::from_rgba8(tex.width(), tex.height(), rgba)
-        .map_err(|_| Invalid("invalid glTF alpha channel"))?;
-    Ok(Some(TextureMap {
-        texture,
-        ..map.clone()
-    }))
 }
 
 fn encode(x: f32) -> f32 {

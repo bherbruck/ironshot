@@ -30,6 +30,7 @@
     raf = 0;
   let localModel = null;
   let localHdr = null;
+  let sourceFilm = null;
   let importId = 0;
   const cameras = new Map();
   let track,
@@ -58,7 +59,7 @@
       showProjectAssets();
       if (preview) {
         sourceTimeline ??= timeline;
-        timeline = new Timeline(editor.sequence.length, 24);
+        timeline = new Timeline(editor.sequence.length, editor.sequence.fps);
         timeline.seek(editor.frame);
         $("speed").value = editor.speed;
         timeline.setSpeed(Number(editor.speed), performance.now());
@@ -365,7 +366,8 @@
     }
     for (const id of ["saveKeys", "clearKeys", "keyList"]) $(id).disabled = !count;
     $("undoKey").disabled = !undoTrack;
-    $("turntableRow").hidden = current !== "local" || timeline.duration !== null;
+    $("turntableRow").hidden =
+      current !== "local" || Boolean(engine.clip_count()) || engine.camera_index() !== undefined;
     $("turntable").checked = track.turntable;
     $("moveFrame").max = timeline.maxFrame;
     syncKeyActions(timeline.frame);
@@ -526,8 +528,10 @@
     timeline.seek(frame);
     if (sourceTimeline) editor.frame = timeline.frame;
   }
-  function setup(name, restoredTimeline) {
+  function setup(name, restoredTimeline, film = null) {
     editor.sourceMode();
+    sourceFilm = film;
+    document.body.toggleAttribute("data-film", Boolean(film));
     current = name;
     scene.value = name;
     localHdr = null;
@@ -559,7 +563,7 @@
     views.replaceChildren(new Option("Fit model", ""));
     for (let i = 0; i < engine.camera_count(); i++)
       views.add(new Option(engine.camera_name(i) || "Camera " + (i + 1), String(i)));
-    $("gltfCameraRow").hidden = views.length === 1;
+    $("gltfCameraRow").hidden = views.length === 1 || Boolean(sourceFilm?.zUp);
     views.value = String(engine.camera_index() ?? "");
     const clips = document.createDocumentFragment();
     const count = engine.clip_count();
@@ -582,7 +586,9 @@
   }
   function setupTimeline(restoredTimeline) {
     const duration = engine.clip_duration();
-    timeline = restoredTimeline ?? sceneTimeline(current, duration);
+    timeline =
+      restoredTimeline ??
+      (sourceFilm ? new FilmTimeline(sourceFilm) : sceneTimeline(current, duration));
     if (duration !== undefined) {
       timeline.loop = $("loop").checked;
       clip.value = String(engine.clip_index());
@@ -638,6 +644,15 @@
       if (id === importId) notify(e);
     }
   }
+  function openFiles(list, film = false) {
+    const files = Array.from(list);
+    if (!files.length) return;
+    if (film || files.some((file) => /\.json$/i.test(file.name)))
+      return openProject(files[0], files);
+    if (files.length !== 1)
+      return notify("Choose one model or a film JSON together with its models.");
+    return openModel(files[0]);
+  }
   function loadModel(model, sceneIndex) {
     engine.open(model.name, model.bytes, sceneIndex);
     for (const key of cameras.keys()) if (key.startsWith("local-")) cameras.delete(key);
@@ -687,6 +702,8 @@
       clip: engine.clip_index() ?? null,
       gltfScene: engine.scene_index() ?? null,
       gltfCamera: engine.camera_index() ?? null,
+      film: sourceFilm ?? undefined,
+      clipDuration: engine.clip_duration(),
       frame: source.frame,
       seconds: source.duration === null ? null : source.seconds(),
       loop: source.loop,
@@ -740,12 +757,69 @@
       notify("Could not save project. " + error);
     }
   }
+  function saveFilm(bundle) {
+    if (busy) return;
+    try {
+      if (timeline.playing) toggle(false);
+      let sequence = editor.sequence,
+        speed = Number(editor.speed);
+      if (!sequence.length) {
+        if (cameraDraft) throw Error("Record camera changes with K first.");
+        const project = snapshot();
+        sequence = new ShotSequence(
+          [
+            {
+              name: "Source",
+              project,
+              first: 0,
+              last: timeline.length - 1,
+              rate: 1,
+              transition: "cut",
+              overlap: 12,
+            },
+          ],
+          timeline.fps,
+        );
+        speed = timeline.speed;
+      }
+      const film = FilmProject.write(sequence, speed);
+      const blob = bundle
+        ? filmArchive(film)
+        : new Blob([film.bytes], { type: "application/json" });
+      downloadBlob(blob, bundle ? "film.zip" : "film.json");
+      const tip = bundle
+        ? "Extract the ZIP before rendering film.json."
+        : film.assets.size
+          ? "Place film.json beside its model files."
+          : "Saved film.json.";
+      $("studio").open = false;
+      notify([tip, ...film.notices].join(" "));
+    } catch (error) {
+      $("studio").open = false;
+      notify("Cannot save native film. " + (error.message ?? error));
+    }
+  }
   // Stage all fallible imports in a separate player. A corrupt asset or a
   // missing clip cannot replace the current model or its camera keys.
   function prepareProject({ state, model, hdr }) {
     const player = new wasm_bindgen.Player(state.scene === "local" ? "bearing" : state.scene);
     try {
-      if (state.model) player.open(state.model, model, state.gltfScene ?? undefined);
+      if (
+        state.film?.variant != null &&
+        (!Number.isInteger(state.film.variant) ||
+          state.film.variant < 0 ||
+          state.film.variant > 32767)
+      )
+        throw Error("Invalid glTF variant index.");
+      if (state.model && state.film)
+        player.open_film(
+          state.model,
+          model,
+          state.gltfScene ?? undefined,
+          state.clip ?? undefined,
+          state.film.variant ?? undefined,
+        );
+      else if (state.model) player.open(state.model, model, state.gltfScene ?? undefined);
       if (state.gltfCamera != null) player.select_camera(state.gltfCamera);
       if ((state.clip !== null) !== Boolean(player.clip_count()))
         throw Error("Missing or unexpected animation clip.");
@@ -754,7 +828,12 @@
         player.select_clip(state.clip);
       }
       if (state.hdr) player.environment(hdr);
-      const t = sceneTimeline(state.scene, player.clip_duration());
+      const t = state.film
+        ? new FilmTimeline(state.film)
+        : sceneTimeline(state.scene, player.clip_duration());
+      if (state.film) player.film_settings(state.film.world, state.film.zUp, state.film.grade);
+      // Legacy viewer projects did not serialize a clip's exact duration.
+      if (state.clip !== null) state.clipDuration = player.clip_duration();
       if (state.frame > t.maxFrame || (state.seconds === null) !== (t.duration === null))
         throw Error("Frame is outside this timeline.");
       if (state.seconds !== null && state.seconds !== t.seconds(state.frame)) {
@@ -805,18 +884,24 @@
       throw error;
     }
   }
-  async function openProject(file) {
+  async function openProject(file, filmFiles) {
     if (!file) return;
     const id = ++importId;
     $("studio").open = false;
     $("file").value = $("projectFile").value = "";
     try {
-      const project = await ViewerProject.unpack(file);
+      const project = filmFiles
+        ? await FilmProject.read(filmFiles, snapshot().state.output)
+        : await ViewerProject.unpack(file);
       if (id !== importId) return;
       // Check every referenced camera and model before touching the active
       // source. Drop staged players one at a time to bound the live set.
-      for (const { project: shot } of project.sequence?.items ?? []) {
-        prepareProject(shot).player.free();
+      for (const { index, shot } of project.sequence?.entries ?? []) {
+        try {
+          prepareProject(shot.project).player.free();
+        } catch (error) {
+          throw Error("Shot " + (index + 1) + ". " + (error.message ?? error));
+        }
         await new Promise((resolve) => requestAnimationFrame(resolve));
         if (id !== importId) return;
       }
@@ -824,6 +909,10 @@
       editor.sourceMode();
       activateProject(project, ready);
       editor.restore(project);
+      if (filmFiles)
+        notify(
+          "Opened " + project.sequence.items.length + " shots at " + project.sequence.fps + " fps.",
+        );
     } catch (error) {
       if (id === importId) notify("Could not open project. " + error);
     }
@@ -840,7 +929,7 @@
     cameras.set(activeId, ready.activeTrack);
     for (const [index, camera] of ready.others) cameras.set("local-" + index, camera);
     $("speed").value = state.speed;
-    setup(state.scene, ready.timeline);
+    setup(state.scene, ready.timeline, state.film);
     if (state.hdr) {
       localHdr = { name: state.hdr, bytes: hdr };
       $("environment").disabled = false;
@@ -908,16 +997,21 @@
     $("gifSize").parentElement.hidden = movie;
     $("movieSize").parentElement.hidden = !movie;
     if (format !== "png") {
-      const { frames, fps } = animationPlan(timeline, Number($("frameStep").value));
+      const step = Number($("frameStep").value);
+      const frames = Math.ceil(timeline.length / step),
+        fps = (timeline.fps * timeline.speed) / step;
       $("imageSize").hidden = false;
       $("imageSize").textContent =
-        `${animationSize(movie).join(" × ")} px · ${frames} frames · ${fps} fps`;
+        !Number.isInteger(fps) || fps < 1 || fps > 50
+          ? "Choose a speed and frame step giving 1–50 whole fps."
+          : `${animationSize(movie).join(" × ")} px · ${frames} frames · ${fps} fps`;
     } else stillSize();
     if (!busy) exportState(false);
   }
   function exportState(running) {
     busy = running;
     $("saveProject").disabled = busy;
+    $("saveFilm").disabled = $("saveBundle").disabled = busy;
     document.body.toggleAttribute("data-exporting", busy);
     const button = $("export");
     button.classList.toggle("busy", busy);
@@ -1132,7 +1226,20 @@
     setup("bearing");
     backend.disabled = true;
     $("open").onclick = () => $("file").click();
-    $("file").onchange = (event) => openModel(event.target.files[0]);
+    $("file").onchange = (event) => openFiles(event.target.files);
+    for (const [button, input] of [
+      ["openFilm", "filmFiles"],
+      ["openFilmFolder", "filmFolder"],
+    ]) {
+      $(button).onclick = () => $(input).click();
+      $(input).onchange = (event) => {
+        openFiles(event.target.files, true);
+        event.target.value = "";
+      };
+    }
+    $("openFilmFolder").hidden = !("webkitdirectory" in $("filmFolder"));
+    $("saveFilm").onclick = () => saveFilm(false);
+    $("saveBundle").onclick = () => saveFilm(true);
     $("openProject").onclick = () => $("projectFile").click();
     $("projectFile").onchange = (event) => openProject(event.target.files[0]);
     $("saveProject").onclick = saveProject;
@@ -1160,7 +1267,7 @@
         exportOptions();
       };
     }
-    for (const id of ["tune", "motion"]) {
+    for (const id of ["tune", "motion", "filmToggle"]) {
       const button = $(id);
       const panel = $(button.getAttribute("aria-controls"));
       button.onclick = () => {
@@ -1308,6 +1415,7 @@
       const value = event.target.value;
       try {
         engine.select_camera(value === "" ? undefined : Number(value));
+        $("turntableRow").hidden = Boolean(engine.clip_count()) || value !== "";
         queueDraw();
       } catch (error) {
         event.target.value = String(engine.camera_index() ?? "");
@@ -1359,7 +1467,7 @@
       }
     };
     window.addEventListener("keydown", (e) => {
-      if (e.target.closest("#editor input,#editor select")) return;
+      if (e.target.closest("#editor input,#editor select,#filmFps")) return;
       if (
         !sourceTimeline &&
         e.code === "KeyK" &&
@@ -1414,7 +1522,7 @@
     window.addEventListener("drop", (e) => {
       e.preventDefault();
       $("drop").hidden = true;
-      openModel(e.dataTransfer.files[0]);
+      openFiles(e.dataTransfer.files);
     });
     new ResizeObserver(() => {
       exportOptions();

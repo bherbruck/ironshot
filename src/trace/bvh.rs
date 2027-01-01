@@ -1,5 +1,6 @@
 //! Two-level acceleration for animated assemblies. Mesh trees live in
 //! object space. Instance bounds and rays are transformed at the top level.
+mod alpha;
 mod bevel;
 #[cfg(test)]
 mod tests;
@@ -168,6 +169,7 @@ pub struct Bvh {
     top: Tree<usize>,
     stats: BvhStats,
     bevel: Option<Bevel>,
+    pub(super) has_alpha: bool,
 }
 
 impl Bvh {
@@ -196,6 +198,8 @@ impl Bvh {
             self.rebuild(scene);
             return self.stats;
         }
+        // Material and texture edits do not require a geometry rebuild.
+        self.has_alpha = alpha::enabled(scene);
         let mut moved = false;
         for (part, item) in self.placements.iter_mut().zip(&scene.instances) {
             if item.visible && part.model != item.transform {
@@ -212,6 +216,7 @@ impl Bvh {
     }
 
     fn rebuild(&mut self, scene: &Scene) {
+        self.has_alpha = alpha::enabled(scene);
         // Arc pointers identify immutable meshes. The previous placements
         // stay alive while the maps are consulted, preventing address reuse.
         let previous: HashMap<_, _> = self
@@ -308,6 +313,17 @@ impl Bvh {
     }
 
     pub(super) fn intersect(&self, ray: &Ray, min: f32, max: f32, shadow: bool) -> Option<Hit> {
+        self.intersect_if(ray, min, max, shadow, |_| true)
+    }
+
+    fn intersect_if(
+        &self,
+        ray: &Ray,
+        min: f32,
+        max: f32,
+        shadow: bool,
+        accept: impl Fn(&Hit) -> bool,
+    ) -> Option<Hit> {
         let mut hit = self.top.intersect(ray, min, max, shadow, |&index, far| {
             let part = &self.placements[index];
             part.bounds.entry(ray, min, far)?;
@@ -315,7 +331,7 @@ impl Bvh {
             part.geometry
                 .as_ref()?
                 .intersect(&local, min, far, shadow, |tri, limit| {
-                    tri.intersect(index, &local, min, limit)
+                    tri.intersect(index, &local, min, limit).filter(&accept)
                 })
         })?;
         // Compute the normal only for the winning primitive. Front/back

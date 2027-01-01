@@ -213,11 +213,16 @@ fn integrate(@builtin(global_invocation_id) local_id: vec3u) {
     let id = local_id + vec3u(0u,globals.sampling.y,0u);
     if any(id.xy >= globals.image.xy) { return; }
     let i = id.x + id.y * globals.image.x;
+    let transparent=globals.background.w==0.;
+    let matte=i+globals.image.x*globals.image.y;
+    var count=0u;
     var accum = vec4f(0.,0.,0.,1.);
     if globals.image.z == 0u {
         // Center-ray picks stay stable under lens sampling and pixel jitter.
         let center = primary(vec2f(id.xy)+vec2f(0.5),vec2f(0.));
+        if ALPHA {center_test=true;}
         let h = primary_hit(center);
+        if ALPHA {center_test=false;}
         var keys = vec2u(0u);
         if h.index != MISS {
             let tri = triangles[h.index];
@@ -228,16 +233,25 @@ fn integrate(@builtin(global_invocation_id) local_id: vec3u) {
         picks[i] = keys;
     } else {
         accum = sums[i];
+        if transparent {count=picks[matte].x;}
     }
     pixel_seed = scramble(i+globals.counts.w*0x9e3779b9u);
     for (var s=0u; s<globals.image.w; s++) {
         path_index = globals.image.z+s;
         dimension = 0u;
         let pixel = vec2f(id.xy)+film(id.xy);
-        let value = path(primary(pixel,sample_disk()));
+        if ALPHA {ray_number=0u;}
+        let start=primary(pixel,sample_disk());
+        let first=primary_hit(start);
+        if transparent {
+            if first.index==MISS {continue;}
+            count++;
+        }
+        let value = path(start,first);
         accum = vec4f(accum.rgb + clamp(value,vec3f(0.),vec3f(65504.)),accum.w);
     }
     sums[i] = accum;
+    if transparent {picks[matte]=vec2u(count,0u);}
 }
 
 // Resolve through the same grade, color space, depth and CAD ID attachments
@@ -257,6 +271,13 @@ struct Fragment {
 @fragment fn resolve(@builtin(position) pos: vec4f) -> Fragment {
     let index = u32(pos.x) + u32(pos.y)*globals.image.x;
     let value = colors[index];
+    if globals.background.w==0. {
+        let count=keys_in[index+globals.image.x*globals.image.y].x;
+        if count==0u {return Fragment(vec4f(0.),vec4f(0.),keys_in[index],value.w);}
+        let rgb=value.rgb/f32(count);
+        let alpha=f32(count)/f32(globals.image.z+globals.image.w);
+        return Fragment(vec4f(grade(rgb),alpha),vec4f(rgb,alpha),keys_in[index],value.w);
+    }
     let rgb = value.rgb / f32(globals.image.z + globals.image.w);
     return Fragment(vec4f(grade(rgb),1.),vec4f(rgb,1.),keys_in[index],value.w);
 }

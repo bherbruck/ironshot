@@ -1,7 +1,7 @@
 //! CPU PBR texture sampling. Image rows run from top to bottom, as in glTF.
 //! Each map can use a different sampler and UV transform on the same image.
 //! Base color and emission are decoded from sRGB **before** filtering.
-//! Other maps contain linear data. Alpha is retained but not composited.
+//! Other maps and base-color alpha contain linear data.
 //!
 //! Assign a repeating color map using a planar projection of mesh coordinates.
 //!
@@ -164,21 +164,43 @@ impl TextureMap {
         self.sample(uv, true)
     }
 
+    /// Sample straight alpha with the same transform, addressing and
+    /// filter as the color channels. Alpha is always linear.
+    #[inline]
+    pub fn sample_alpha(&self, uv: Vec2) -> f32 {
+        let tex = &self.texture;
+        self.filtered(
+            uv,
+            |x, y| f32::from(tex.bytes[4 * (x + y * tex.width as usize) + 3]) / 255.,
+            |a, b, t| a + (b - a) * t,
+        )
+    }
+
     fn sample(&self, uv: Vec2, srgb: bool) -> Vec3 {
+        self.filtered(uv, |x, y| self.texture.read(x, y, srgb), Vec3::lerp)
+    }
+
+    #[inline]
+    fn filtered<T>(
+        &self,
+        uv: Vec2,
+        read: impl Fn(usize, usize) -> T,
+        lerp: impl Fn(T, T, f32) -> T,
+    ) -> T {
         let uv = self.transform.transform_point2(uv);
         let tex = &self.texture;
         if !uv.is_finite() {
-            return tex.read(0, 0, srgb);
+            return read(0, 0);
         }
         let (x0, x1, u) = self.wrap_u.taps(uv.x, tex.width);
         let (y0, y1, v) = self.wrap_v.taps(uv.y, tex.height);
         if self.filter == Filter::Nearest {
             let x = if u < 0.5 { x0 } else { x1 };
             let y = if v < 0.5 { y0 } else { y1 };
-            return tex.read(x, y, srgb);
+            return read(x, y);
         }
-        let row = |y| tex.read(x0, y, srgb).lerp(tex.read(x1, y, srgb), u);
-        row(y0).lerp(row(y1), v)
+        let row = |y| lerp(read(x0, y), read(x1, y), u);
+        lerp(row(y0), row(y1), v)
     }
 }
 
@@ -211,6 +233,11 @@ impl Default for TextureSet {
 }
 
 impl TextureSet {
+    #[inline]
+    pub fn alpha(&self, uv: Vec2) -> f32 {
+        self.base_color.as_ref().map_or(1., |m| m.sample_alpha(uv))
+    }
+
     fn maps(&self) -> impl Iterator<Item = &TextureMap> {
         [
             &self.base_color,
@@ -231,6 +258,26 @@ impl TextureSet {
 }
 
 impl Instance {
+    /// Coverage at barycentric coordinates on an indexed triangle.
+    #[inline]
+    pub fn coverage(&self, face: usize, weights: Vec3) -> f32 {
+        if self.material.alpha_mode == crate::AlphaMode::Opaque {
+            return 1.;
+        }
+        let alpha = match (
+            self.textures.as_deref(),
+            self.mesh.uvs(),
+            self.mesh.indices().get(face),
+        ) {
+            (Some(maps), Some(uvs), Some(indices)) => {
+                let [a, b, c] = indices.map(|i| uvs[i as usize]);
+                maps.alpha(a * weights.x + b * weights.y + c * weights.z)
+            }
+            _ => 1.,
+        };
+        self.material.coverage(alpha)
+    }
+
     /// Evaluate a triangle at barycentric weights in index order. `face` is
     /// the triangle index, independent of its CAD label. Supply a unit shading
     /// normal in world space. Returns the modulated material and world normal.
@@ -343,6 +390,37 @@ mod tests {
             }),
         );
         assert_eq!(scene.validate(), Err(SceneError::Textures(id)));
+    }
+
+    #[test]
+    fn alpha_uses_linear_filtering_and_mask_thresholds_after_sampling() {
+        use crate::AlphaMode;
+        let tex = Texture::from_rgba8(2, 1, vec![0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
+        let mut map = TextureMap::new(tex);
+        assert_eq!(map.sample_alpha(Vec2::splat(0.5)), 0.5);
+        assert_eq!(map.sample_alpha(Vec2::new(-0.25, 0.)), 1.);
+        map.filter = Filter::Nearest;
+        assert_eq!(map.sample_alpha(Vec2::new(0.49, 0.)), 0.);
+        assert_eq!(map.sample_alpha(Vec2::new(0.50, 0.)), 1.);
+        map.transform = Affine2::from_translation(Vec2::X * 0.5);
+        assert_eq!(map.sample_alpha(Vec2::new(0.49, 0.)), 1.);
+        let mut m = Material {
+            opacity: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(m.coverage(0.), 1.);
+        m.alpha_mode = AlphaMode::Mask { cutoff: 0.25 };
+        assert_eq!(m.coverage(0.5), 1.);
+        assert_eq!(m.coverage(0.49), 0.);
+        m.alpha_mode = AlphaMode::Mask { cutoff: 1.1 };
+        assert!(m.is_valid());
+        assert_eq!(m.coverage(1.), 0.);
+        m.alpha_mode = AlphaMode::Mask { cutoff: f32::NAN };
+        assert!(!m.is_valid());
+        m.alpha_mode = AlphaMode::Blend;
+        assert_eq!(m.coverage(0.5), 0.25);
+        m.opacity = 1.01;
+        assert!(!m.is_valid());
     }
 
     #[test]

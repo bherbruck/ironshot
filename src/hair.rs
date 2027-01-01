@@ -6,10 +6,11 @@
 //! A root-to-tip pass enforces segment lengths. Air drag acts twice as strongly
 //! across a fibre as along it. No random forces or wall-clock sampling.
 //!
-//! Collisions are discrete and act on guide points, including their radii.
-//! Use closely spaced guides and small substeps for thin obstacles. Fibres do
-//! not collide with each other. This preview model has no torsional degree of
-//! freedom. Tube and ribbon frames come from [geometry::strands].
+//! Solid obstacles collide with guide points. Use closely spaced points
+//! and small substeps for thin obstacles. Enable [FiberContacts] for
+//! swept, tapered segment contacts between fibres and within each guide.
+//! [Clump] constraints tether fibres along their rest arc length.
+//! Tube and ribbon frames come from [geometry::strands].
 //!
 //! ```
 //! use ironshot::{geometry::StrandPoint, glam::Vec3, hair::Groom};
@@ -30,7 +31,13 @@ use crate::{
 use glam::{Quat, Vec3};
 use thiserror::Error;
 
+mod clump;
+mod contact;
+mod playback;
 mod solver;
+pub use clump::Clump;
+pub use contact::{ContactStats, FiberContacts};
+pub use playback::Playback;
 use solver::Guide;
 
 #[cfg(test)]
@@ -48,6 +55,14 @@ pub enum HairError {
     Collider,
     #[error("invalid time step, forces, solver counts or material coefficients")]
     Settings,
+    #[error(
+        "clump needs a unique pair of distinct guides, strength in [0, 1] and finite nonnegative compliance"
+    )]
+    Clump,
+    #[error("invalid fibre contact settings")]
+    Contacts,
+    #[error("fibre contact budget exceeded, increase max_pairs or reduce local guide density")]
+    ContactBudget,
     #[error("strand solver lost precision, reset before continuing")]
     Diverged,
 }
@@ -140,13 +155,18 @@ impl Settings {
     }
 }
 
-/// A set of independently simulated guide curves. Storage is reused across
-/// steps. Clone a groom to checkpoint both the pose and velocities.
+/// A set of simulated guide curves. Storage is reused across steps.
+/// Clone a groom to checkpoint both the pose and velocities.
 #[derive(Clone, Debug)]
 pub struct Groom {
     pub settings: Settings,
     pub colliders: Vec<Collider>,
+    /// Off by default. Enable with `Some(FiberContacts::default())`.
+    pub contacts: Option<FiberContacts>,
     guides: Vec<Guide>,
+    clumps: Vec<clump::Bundle>,
+    scratch: contact::Workspace,
+    stats: ContactStats,
 }
 
 impl Groom {
@@ -162,16 +182,26 @@ impl Groom {
         Ok(Self {
             settings: Settings::default(),
             colliders: Vec::new(),
+            contacts: None,
             guides,
+            clumps: Vec::new(),
+            scratch: Default::default(),
+            stats: ContactStats::default(),
         })
     }
 
     /// Restore the original guide coordinates and clear all motion. The
     /// current settings and collider list are preserved.
     pub fn reset(&mut self) {
+        self.stats = ContactStats::default();
         for guide in &mut self.guides {
             guide.reset();
         }
+    }
+
+    /// Aggregate contact work for the last successful animation step.
+    pub fn contact_stats(&self) -> ContactStats {
+        self.stats
     }
 
     /// Current attachment poses in input order.
@@ -218,11 +248,22 @@ impl Groom {
         if self.colliders.iter().any(|c| !c.valid()) {
             return Err(HairError::Collider);
         }
-        let solver = solver::Solver::new(settings, &self.colliders, dt);
-        for (i, guide) in self.guides.iter_mut().enumerate() {
-            let target = roots.map_or(guide.root, |targets| targets[i]);
-            solver.advance(guide, target)?;
+        if self.contacts.is_some_and(|contacts| !contacts.valid()) {
+            return Err(HairError::Contacts);
         }
+        let solver = solver::Solver::new(settings, &self.colliders, dt);
+        self.scratch.save(&self.guides, self.contacts.is_some());
+        let result = solver.advance(
+            &mut self.guides,
+            roots,
+            &mut self.clumps,
+            self.contacts,
+            &mut self.scratch,
+        );
+        if result.is_err() && self.contacts.is_some() {
+            self.scratch.restore(&mut self.guides);
+        }
+        self.stats = result?;
         Ok(())
     }
 }

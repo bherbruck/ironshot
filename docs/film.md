@@ -8,7 +8,23 @@ ironshot --project examples/showreel.json --width 640 --height 360 -o proof.gif
 ironshot --project examples/showreel.json --gpu --trace 96 --bounces 6 --denoise --vignette 0.23 --width 1280 --height 720 -o film.mp4
 ```
 
-Omit `--gpu` for CPU tracing. Add `--cycles` to use the [Blender bridge](cycles.md). The CLI runs this timeline locally. The [browser viewer](browser.md) plays a single model or demo and exports PNGs and GIFs.
+Omit `--gpu` for CPU tracing. Add `--cycles` to use the [Blender bridge](cycles.md). The [browser viewer](browser.md) can open, edit and export a single picture track. Keep audio, plates, tracking and extra layers in the native edit.
+
+## Try the fan assembly
+
+Generate the animated GLB next to [airflow.json](../examples/airflow.json). Open both files together in the browser or render the same five seconds locally. Use 3:2 for the authored framing.
+
+```sh
+cargo run --release --example cutouts -- examples/cutouts.glb
+ironshot --project examples/airflow.json --width 960 --height 640 --scale 2 -o airflow.mp4
+```
+
+The camera moves across the layers while the rotor pauses. The incoming shot owns the `transition`. Overlap the clips for `wipe`, `black` or `dissolve`. Each of N overlap frames takes an interior step from 1/(N+1) through N/(N+1). An omitted transition keeps the original native dissolve timing. Use `cut` for adjacent clips.
+
+- Set top-level `fps` from 1 to 240. An explicit `--fps` overrides the file. See [browser export limits](browser.md#exchange-films-with-the-native-cli) for movie formats.
+- Select `demo` as `bearing` or `planetary`, or supply an `input`. Use `ground` for the floor and `turntable` to orbit a static model. Native glTF shots accept a zero-based `gltf_variant` for a named material set.
+- A nonempty `camera_keys` replaces the orbit, pitch and zoom pairs. Give each key an increasing local output `frame`, starting at zero or later. The camera holds outside the keyed interval. Motion keys still control the source. For a keyed world-axis orbit use `camera_space` set to `world`. The default is `image`, relative to the shot.
+- Every camera key describes a complete view. Angles (`orbit`, `pitch`, `roll`) are degrees. Pan (`pan_x`, `pan_y`) uses fractions of frame width and height, positive right and up. `zoom` defaults to 1. `aperture` is lens diameter divided by target distance and `focus` multiplies that distance. Trace for depth of field. Numeric values interpolate linearly. `ortho` steps on the key.
 
 ## Replace the shots
 
@@ -37,6 +53,8 @@ Save the following as `edit.json` next to your models. The second shot starts ei
 - Tracks composite from back to front in linear light. Set `transparent` to remove a layer's background. The first shot supplies the final display transform. Spatial denoising runs per source. Temporal accumulation and shadow catching are single-shot options. All sources load at startup.
 
 ## Track a subject
+
+For unknown landmarks, use the Rust [multi-view reconstruction workflow](reconstruction.md) first.
 
 Add a `pins` field to a clip. The following single pin pans the camera to move the model origin from left to right while the shot plays.
 

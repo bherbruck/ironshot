@@ -95,7 +95,8 @@ fn wheel(internal: bool) -> Result<Mesh, String> {
     Mesh::new(positions, triangles).map_err(|e| e.to_string())
 }
 
-pub(super) fn scene() -> Result<Scene, String> {
+/// Assemble a gear train in its rest pose with a neutral studio.
+pub fn scene() -> Result<Scene, String> {
     let mut scene = Scene::default();
     scene.lighting.background = vec3(0.009, 0.016, 0.027);
     scene.lighting.ambient = vec3(0.22, 0.26, 0.32);
@@ -158,15 +159,33 @@ pub(super) fn scene() -> Result<Scene, String> {
     Ok(scene)
 }
 
-pub(super) fn animate(scene: &mut Scene, phase: f32) {
+/// Front-facing camera with enough clearance to fit the entire transmission.
+#[must_use]
+pub fn camera(aspect: f32) -> crate::Camera {
+    let height = 8.8 / aspect.min(1.);
+    crate::Camera {
+        eye: Vec3::Z * 16.,
+        projection: crate::Projection::Perspective {
+            fov_y: 2. * (height / 32.).atan(),
+        },
+        near: 1.,
+        far: 64.,
+        ..crate::Camera::default()
+    }
+}
+
+/// Pose a scene returned by [scene] at the given fraction of the motion cycle.
+pub fn animate(scene: &mut Scene, phase: f32) {
     // With a stationary ring, Willis' equation gives sun = 4 * carrier.
     // Each planet counter-rotates by three turns relative to the carrier.
     let carrier = TAU * phase.rem_euclid(1.);
     let axis = Mat4::from_rotation_x(FRAC_PI_2);
-    for (i, parts) in scene.instances[..PARTS * (PLANETS + 1)]
+    for (i, parts) in scene
+        .instances
         .as_chunks_mut::<PARTS>()
         .0
         .iter_mut()
+        .take(PLANETS + 1)
         .enumerate()
     {
         let pose = if i == 0 {

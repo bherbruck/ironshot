@@ -1,6 +1,7 @@
 use super::{ExportError, binary::Buffers};
 use crate::{
     Instance,
+    shading::AlphaMode,
     texture::{Filter, TextureMap, Wrap},
 };
 use glam::{Affine2, Vec2, Vec3};
@@ -79,13 +80,21 @@ impl Materials {
         let strength = m.emission.max_element().max(1.0);
         let mut value = json!({
             "pbrMetallicRoughness":{
-                "baseColorFactor":m.albedo.extend(1.).to_array(),
+                "baseColorFactor":m.albedo.extend(m.opacity).to_array(),
                 "metallicFactor":m.metallic,
                 "roughnessFactor":m.roughness
             },
             "emissiveFactor":(m.emission/strength).to_array(),
             "doubleSided":m.transmission==0.0,
         });
+        match m.alpha_mode {
+            AlphaMode::Opaque => {} // The glTF default. Preserve even an unused alpha factor.
+            AlphaMode::Blend => value["alphaMode"] = json!("BLEND"),
+            AlphaMode::Mask { cutoff } => {
+                value["alphaMode"] = json!("MASK");
+                value["alphaCutoff"] = json!(cutoff);
+            }
+        }
         let mut extensions = serde_json::Map::new();
         if strength > 1.0 {
             extensions.insert(

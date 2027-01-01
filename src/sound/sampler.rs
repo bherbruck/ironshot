@@ -52,6 +52,7 @@ struct Hit {
 pub(super) struct Voice {
     source: usize,
     pan: Pan,
+    fader: ironshot::master::mix::Fader,
     offset: usize,
     hits: Vec<Hit>,
 }
@@ -59,6 +60,7 @@ pub(super) struct Voice {
 impl Voice {
     pub fn compile(strip: &Strip, source: usize, pcm: &[[f32; 2]], fps: u32) -> Result<Self> {
         let pan = Pan::new(strip.pan)?;
+        let fader = routing::strip_fader(strip, fps)?;
         let mut offset = (strip.offset * f64::from(RATE)).round() as usize;
         let Some(events) = &strip.triggers else {
             ensure!(
@@ -68,6 +70,7 @@ impl Voice {
             return Ok(Self {
                 source,
                 pan,
+                fader,
                 offset,
                 hits: vec![],
             });
@@ -128,13 +131,18 @@ impl Voice {
         Ok(Self {
             source,
             pan,
+            fader,
             offset,
             hits,
         })
     }
 
     pub fn read(&self, buffers: &[Vec<[f32; 2]>], index: u64, sample: Sample) -> [f32; 2] {
-        let samples = &buffers[self.source];
+        self.fader
+            .apply(index, self.play(&buffers[self.source], index, sample))
+    }
+
+    fn play(&self, samples: &[[f32; 2]], index: u64, sample: Sample) -> [f32; 2] {
         if self.hits.is_empty() {
             return self.pan.apply(
                 Pcm {

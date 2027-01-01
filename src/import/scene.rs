@@ -41,7 +41,7 @@ pub(super) fn assemble(
     let mut deformers = Vec::new();
     let mut out = Scene::default();
     let mut meshes = HashMap::new();
-    let mut mixed = HashMap::new();
+    let mut bindings = HashMap::new();
     while let Some((node, parent, parent_id)) = queue.pop_front() {
         if worlds[node.index()] != Mat4::ZERO {
             return Err(Invalid("repeated glTF node or cycle"));
@@ -131,31 +131,25 @@ pub(super) fn assemble(
             let mut instance =
                 Instance::new(geometry.clone(), surface.material).with_transform(world);
             let mut layout = None;
-            if let Some(textures) = source.maps {
-                if geometry.uvs().is_none() {
-                    return Err(ImportError::MissingUv(primary));
-                }
-                if source.channels.mixed() {
-                    // Bindings depend on the primitive's attributes, not just its
-                    // material. Repeated instances can share the entire bake.
-                    let binding = match mixed.entry((mesh.index(), primitive.index())) {
-                        Entry::Occupied(slot) => slot.into_mut(),
-                        Entry::Vacant(slot) => slot.insert(uv::resolve(
-                            &primitive,
-                            &geometry,
-                            source.channels,
-                            &textures,
-                            buffers,
-                            &mut maps,
-                            budget,
-                        )?),
-                    };
-                    instance.mesh = binding.mesh.clone();
-                    instance.textures = Some(binding.maps.clone());
-                    layout = binding.layout;
-                } else {
-                    instance.textures = Some(textures);
-                }
+            if source.maps.is_some() && geometry.uvs().is_none() {
+                return Err(ImportError::MissingUv(primary));
+            }
+            if source.channels.mixed() || primitive.get(&Semantic::Colors(0)).is_some() {
+                // UV selections and vertex colors depend on the primitive's
+                // attributes. Instances of that primitive share one bake.
+                let binding = match bindings.entry((mesh.index(), primitive.index())) {
+                    Entry::Occupied(slot) => slot.into_mut(),
+                    Entry::Vacant(slot) => slot.insert(uv::resolve(
+                        &primitive, &geometry, &source, buffers, &mut maps, budget,
+                    )?),
+                };
+                instance.mesh = binding.mesh.clone();
+                instance.textures = binding.maps.clone();
+                instance.material.albedo *= binding.factor.truncate();
+                instance.material.opacity *= binding.factor.w;
+                layout = binding.layout;
+            } else {
+                instance.textures = source.maps;
             }
             if target_count > 0 || node.skin().is_some() {
                 let deformation = Deformation::read(
@@ -194,6 +188,11 @@ pub(super) fn assemble(
         }
     }
     let has_lighting = rig.restore_environment(scene.extras(), &mut out.lighting)?;
+    let mut variants = Vec::new();
+    for variant in document.variants().into_iter().flatten() {
+        budget.bytes(1, size_of::<String>() + variant.name().len())?;
+        variants.push(variant.name().to_owned());
+    }
     Ok(GltfScene {
         index: scene.index(),
         name: scene.name().map(String::from),
@@ -201,6 +200,7 @@ pub(super) fn assemble(
         cameras: rig.finish(motion.as_mut()),
         motion,
         has_lighting,
+        variants,
     })
 }
 

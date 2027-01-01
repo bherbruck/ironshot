@@ -22,6 +22,7 @@ pub(super) struct Animation {
     bytes: Vec<u8>,
     clips: Vec<Clip>,
     scene: usize,
+    variant: Option<usize>,
     pub index: usize,
     pub motion: import::Motion,
 }
@@ -40,11 +41,14 @@ impl Animation {
             .get(index)
             .ok_or("Unknown animation clip.")?
             .valid?;
-        let model = import::GltfOptions {
+        let options = import::GltfOptions {
             scene: Some(self.scene),
             clip: Some(index),
+        };
+        let model = match self.variant {
+            Some(index) => options.from_slice_variant(&self.bytes, index),
+            None => options.from_slice(&self.bytes),
         }
-        .from_slice(&self.bytes)
         .map_err(|e| e.to_string())?;
         Ok((model.scene, model.motion.ok_or("Missing animation clip.")?))
     }
@@ -66,12 +70,27 @@ pub(super) struct Model {
     pub rig: Rig,
 }
 
-#[cfg(test)]
-fn load(name: &str, bytes: &[u8]) -> Result<Scene, String> {
-    open(name, bytes, None).map(|model| model.scene)
+#[derive(Clone, Copy, Default)]
+pub(super) enum Playback {
+    #[default]
+    Preview,
+    Film {
+        clip: Option<usize>,
+        variant: Option<usize>,
+    },
 }
 
-pub(super) fn open(name: &str, bytes: &[u8], selected: Option<usize>) -> Result<Model, String> {
+#[cfg(test)]
+fn load(name: &str, bytes: &[u8]) -> Result<Scene, String> {
+    open(name, bytes, None, Playback::Preview).map(|model| model.scene)
+}
+
+pub(super) fn open(
+    name: &str,
+    bytes: &[u8],
+    selected: Option<usize>,
+    playback: Playback,
+) -> Result<Model, String> {
     let mut motion = None;
     let mut rig = Rig::default();
     if bytes.is_empty() {
@@ -87,21 +106,29 @@ pub(super) fn open(name: &str, bytes: &[u8], selected: Option<usize>) -> Result<
     let mut scene = match extension.as_str() {
         "glb" | "gltf" => {
             let (clips, scenes) = check_gltf(bytes)?;
-            if let Some(first) = clips.first() {
-                first.valid?;
+            let (selection, variant) = match playback {
+                Playback::Preview => ((!clips.is_empty()).then_some(0), None),
+                Playback::Film { clip, variant } => (clip, variant),
+            };
+            if let Some(index) = selection {
+                clips.get(index).ok_or("Unknown animation clip.")?.valid?;
             }
-            let model = import::GltfOptions {
+            let options = import::GltfOptions {
                 scene: selected,
-                clip: (!clips.is_empty()).then_some(0),
+                clip: selection,
+            };
+            let model = match variant {
+                Some(index) => options.from_slice_variant(bytes, index),
+                None => options.from_slice(bytes),
             }
-            .from_slice(bytes)
             .map_err(|e| e.to_string())?;
             if let Some(clip) = model.motion {
                 motion = Some(Animation {
                     bytes: bytes.to_vec(),
                     clips,
                     scene: model.index,
-                    index: 0,
+                    variant,
+                    index: selection.unwrap_or_default(),
                     motion: clip,
                 });
             }
@@ -115,6 +142,11 @@ pub(super) fn open(name: &str, bytes: &[u8], selected: Option<usize>) -> Result<
             model.scene
         }
         "obj" | "stl" => {
+            if let Playback::Film { clip, variant } = playback
+                && (clip.is_some() || variant.is_some())
+            {
+                return Err("Only glTF files have clips and material variants.".into());
+            }
             if selected.is_some() {
                 return Err("Only glTF files have scene indices.".into());
             }
@@ -141,12 +173,21 @@ pub(super) fn open(name: &str, bytes: &[u8], selected: Option<usize>) -> Result<
                 roughness: 0.29,
                 ..Default::default()
             };
-            scene.push(Instance::new(mesh, steel));
+            let material = match playback {
+                Playback::Preview => steel,
+                Playback::Film { .. } => Material::default(),
+            };
+            scene.push(Instance::new(mesh, material));
             scene
         }
         _ => return Err("Choose a GLB, self-contained glTF, OBJ or STL file.".into()),
     };
-    if !rig.has_lighting {
+    if !rig.has_lighting && matches!(playback, Playback::Film { .. }) {
+        scene.lighting.studio = Some(Studio {
+            intensity: 0.35,
+            rotation: 0.,
+        });
+    } else if !rig.has_lighting {
         scene.lighting.background = Vec3::new(0.009, 0.015, 0.027);
         scene.lighting.ambient = Vec3::new(0.055, 0.064, 0.083);
         scene.lighting.studio = Some(Studio {

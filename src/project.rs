@@ -1,4 +1,5 @@
 //! Frame-indexed assembly edits with camera and lens motion per layer.
+mod motion;
 use super::{Args, Backend, Finish, Set, Shot, plate, setup};
 use anyhow::{Context, Result, ensure};
 use ironshot::{
@@ -8,6 +9,7 @@ use ironshot::{
     denoise::Denoiser,
     edit::{Clip, Fades, Timeline, Track},
 };
+use motion::{CameraKey, CameraSpace, Demo, Transition};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -17,8 +19,10 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
+    fps: Option<u32>,
     #[serde(default)]
     sound: Vec<Vec<super::sound::Strip>>,
+    mix: Option<super::sound::Mix>,
     tracks: Vec<Vec<Spec>>,
     tone_map: Option<Grade>,
 }
@@ -41,6 +45,16 @@ struct Landmark {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
+    demo: Option<Demo>,
+    transition: Option<Transition>,
+    #[serde(default)]
+    camera_keys: Vec<CameraKey>,
+    #[serde(default)]
+    camera_space: CameraSpace,
+    #[serde(default)]
+    turntable: bool,
+    #[serde(default)]
+    ground: bool,
     #[serde(default)]
     pins: Vec<Landmark>,
     start: u32,
@@ -56,6 +70,7 @@ struct Spec {
     position: Option<[f32; 2]>,
     clip: Option<usize>,
     gltf_scene: Option<usize>,
+    gltf_variant: Option<usize>,
     gltf_camera: Option<usize>,
     studio: Option<Set>,
     material: Option<Finish>,
@@ -91,7 +106,9 @@ struct SceneSource {
 }
 
 pub(super) struct Edit {
+    pub fps: u32,
     pub sound: Vec<Vec<super::sound::Strip>>,
+    pub mix: Option<super::sound::Mix>,
     timeline: Timeline,
     sources: Vec<Source>,
     active_plates: Vec<usize>,
@@ -101,19 +118,32 @@ pub(super) struct Edit {
 }
 
 impl Edit {
-    pub fn load(path: &Path, args: &Args, aspect: f32) -> Result<Self> {
+    pub fn load(path: &Path, args: &Args, aspect: f32, explicit_fps: bool) -> Result<Self> {
         let file: Project = if args.overrides.is_empty() {
             serde_json::from_slice(&std::fs::read(path)?)
         } else {
             serde_json::from_value(super::batch::project(path, &args.overrides)?)
         }
         .with_context(|| format!("parsing project {}", path.display()))?;
-        let rate = FrameRate::new(args.fps, 1)?;
+        ensure!(
+            file.fps.is_none_or(|fps| (1..=240).contains(&fps)),
+            "project fps must be between 1 and 240"
+        );
+        let fps = if explicit_fps {
+            args.fps
+        } else {
+            file.fps.unwrap_or(args.fps)
+        };
+        let rate = FrameRate::new(fps, 1)?;
+        let mut settings = args.clone();
+        settings.fps = fps;
+        let args = &settings;
         let mut timeline = Timeline::default();
         let mut sources = Vec::new();
         let mut end = 0;
         for clips in file.tracks {
             let mut track = Track::default();
+            let mut previous_end = 0;
             for s in clips {
                 ensure!(
                     s.start < s.end && s.end <= 1_000_000,
@@ -144,9 +174,17 @@ impl Edit {
                     let offset = rate.time((s.start + i).into()) - clip.span.start;
                     clip.remap.push((offset, duration.mul_f64(phase)));
                 }
-                track
-                    .push(clip)
-                    .with_context(|| format!("shot {}", sources.len()))?;
+                if let Some(effect) = s.transition {
+                    ensure!(
+                        matches!(effect, Transition::Cut) == (s.start >= previous_end),
+                        "use cut for separate shots and overlap for wipe, dissolve or black"
+                    );
+                    track.push_with_transition(clip, effect.into(), rate)
+                } else {
+                    track.push(clip)
+                }
+                .with_context(|| format!("shot {}", sources.len()))?;
+                previous_end = s.end;
                 let base = path.parent().unwrap_or(Path::new("."));
                 sources.push(
                     Source::new(s, base, args, aspect, duration)
@@ -176,7 +214,9 @@ impl Edit {
         };
         ensure!(args.at < end, "requested frame is outside the project");
         Ok(Self {
+            fps,
             sound: file.sound,
+            mix: file.mix,
             timeline,
             sources,
             active_plates: vec![],
@@ -203,6 +243,7 @@ impl Edit {
                     Source::Scene(scene) => scene.render(
                         renderer,
                         position,
+                        time.as_secs_f64() * f64::from(self.fps),
                         [width, height],
                         seed,
                         self.denoiser.as_mut(),
@@ -241,9 +282,14 @@ impl Source {
         if let Some(path) = &s.plate {
             ensure!(
                 s.input.is_none()
+                    && s.camera_keys.is_empty()
+                    && !s.ground
+                    && !s.turntable
+                    && s.demo.is_none()
                     && s.clip.is_none()
                     && s.gltf_camera.is_none()
                     && s.gltf_scene.is_none()
+                    && s.gltf_variant.is_none()
                     && s.material.is_none()
                     && s.studio.is_none()
                     && s.pins.is_empty()
@@ -279,12 +325,20 @@ impl Source {
             "plate controls require a plate path"
         );
         let mut local = args.clone();
+        ensure!(
+            s.demo.is_none() || s.input.is_none(),
+            "choose either a built-in demo or a model"
+        );
+        motion::validate(&s.camera_keys, s.end - s.start)?;
+        local.ground |= s.ground;
         local.input = s.input.as_ref().map(|p| base.join(p));
         local.clip = s.clip;
         local.gltf_camera = s.gltf_camera;
         local.gltf_scene = s.gltf_scene;
+        local.gltf_variant = s.gltf_variant;
         ensure!(
-            (s.gltf_camera.is_none() && s.gltf_scene.is_none()) || local.input.is_some(),
+            (s.gltf_camera.is_none() && s.gltf_scene.is_none() && s.gltf_variant.is_none())
+                || local.input.is_some(),
             "glTF selection requires a model path"
         );
         ensure!(
@@ -305,7 +359,13 @@ impl Source {
         );
         s.transparent |= args.transparent;
 
-        let shot = setup(&local, aspect)?;
+        let mut shot = setup(&local, aspect, matches!(s.demo, Some(Demo::Planetary)))?;
+        if !s.camera_keys.is_empty()
+            && s.input.is_none()
+            && !matches!(s.demo, Some(Demo::Planetary))
+        {
+            shot.base = ironshot::camera::bearing_view(aspect);
+        }
         Ok(Self::Scene(Box::new(SceneSource {
             shot,
             spec: s,
@@ -316,11 +376,13 @@ impl Source {
 }
 
 impl SceneSource {
-    fn pose(&mut self, position: Duration, size: [u32; 2]) -> Result<Camera> {
+    fn pose(&mut self, position: Duration, output_frame: f64, size: [u32; 2]) -> Result<Camera> {
         let t = position.div_duration_f32(self.duration).clamp(0., 1.);
         let interp = |[a, b]: [f32; 2]| a + (b - a) * t;
         if let Some(clip) = &self.shot.motion {
             clip.try_pose(&mut self.shot.scene, t * clip.duration())?;
+        } else if matches!(self.spec.demo, Some(Demo::Planetary)) {
+            ironshot::planetary::animate(&mut self.shot.scene, t);
         } else if self.spec.input.is_none() {
             demo::animate(&mut self.shot.scene, t);
         }
@@ -330,13 +392,31 @@ impl SceneSource {
             camera.lens_radius = self.shot.base.lens_radius;
             camera.focus_distance = self.shot.base.focus_distance;
         }
-        let yaw = interp(self.spec.orbit);
-        let pitch = interp(self.spec.pitch);
-        if self.spec.gltf_camera.is_none() || yaw != 0. || pitch != 0. {
-            camera = camera.orbit(yaw.to_radians(), pitch.to_radians());
+        if self.spec.turntable {
+            camera = camera.orbit(std::f32::consts::TAU * t.rem_euclid(1.), 0.);
         }
-        let zoom = interp(self.zoom);
-        camera.projection = camera.projection.zoomed(zoom);
+        // FrameRate truncates to whole nanoseconds. Snap exact frame seeks
+        // before looking up held projection changes, without rounding shutter taps.
+        let frame = output_frame - f64::from(self.spec.start);
+        let frame = if (frame - frame.round()).abs() < 1e-6 {
+            frame.round()
+        } else {
+            frame
+        };
+        if let Some(key) = motion::sample(&self.spec.camera_keys, frame) {
+            camera = key.apply(
+                camera,
+                size[0] as f32 / size[1] as f32,
+                self.spec.camera_space,
+            );
+        } else {
+            let yaw = interp(self.spec.orbit);
+            let pitch = interp(self.spec.pitch);
+            if self.spec.gltf_camera.is_none() || yaw != 0. || pitch != 0. {
+                camera = camera.orbit(yaw.to_radians(), pitch.to_radians());
+            }
+            camera.projection = camera.projection.zoomed(interp(self.zoom));
+        }
         if !self.spec.pins.is_empty() {
             use ironshot::{
                 glam::Vec2,
@@ -367,22 +447,24 @@ impl SceneSource {
         &mut self,
         renderer: &mut Backend,
         position: Duration,
+        output_frame: f64,
         [w, h]: [u32; 2],
         seed: u32,
         denoiser: Option<&mut Denoiser>,
     ) -> Result<Frame> {
         let mut frame = Frame::new(w, h)?;
         frame.enable_linear();
-        let camera = self.pose(position, [w, h])?;
+        let camera = self.pose(position, output_frame, [w, h])?;
         let scene = &self.shot.scene;
         scene.validate()?;
-        if let Backend::Cycles(worker) = renderer {
-            worker.settings.transparent = self.spec.transparent;
-        }
-        renderer.draw(scene, &camera, &mut frame, seed)?;
-        if self.spec.transparent && !matches!(renderer, Backend::Cycles(_)) {
-            frame.holdout(|id| id == 0);
-        }
+        renderer.render(
+            scene,
+            &camera,
+            &mut frame,
+            seed,
+            false,
+            self.spec.transparent,
+        )?;
         if let Some(filter) = denoiser {
             filter.spatial(&mut frame, scene, &camera)?
         }

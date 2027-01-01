@@ -6,6 +6,9 @@
 //! For a sequence, track consecutive **unmodified** plates and pass the
 //! resulting corners to the next call, compositing onto a separate copy.
 //! Refresh the reference periodically to limit accumulated drift.
+//!
+//! For a rigid 3D scene filmed with a moving camera, [Reconstructor]
+//! recovers both camera poses and landmarks from pixel [FeatureTrack]s.
 
 use crate::Frame;
 use glam::{DMat3, Vec2};
@@ -15,11 +18,14 @@ mod composite;
 mod features;
 mod fit;
 mod pose;
+mod reconstruction;
 #[cfg(test)]
 mod tests;
 
 pub use composite::corner_pin;
+pub use features::FeatureDetector;
 pub use pose::{Pin, Solution, solve, track};
+pub use reconstruction::{FeatureTrack, Reconstruction, ReconstructionError, Reconstructor};
 
 /// Boundary points corresponding to the overlay's TL, TR, BR, BL, in order.
 pub type Quad = [Vec2; 4];

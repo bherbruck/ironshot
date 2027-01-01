@@ -152,6 +152,27 @@ impl Shot {
         };
         match studio {
             "original" => {}
+            "strip" | "catalog" | "film-softbox" => {
+                use crate::product::Rig;
+                let rig = match studio {
+                    "strip" => Rig::Strip,
+                    "catalog" => Rig::Catalog,
+                    _ => Rig::Softbox,
+                };
+                let mut staging = self.original.clone();
+                if let Some(clip) = self.animation() {
+                    clip.motion.pose(&mut staging, 0.);
+                }
+                if !rig.apply(&mut staging) {
+                    return Err("Studio requires nondegenerate bounds.".into());
+                }
+                light = staging.lighting;
+                for card in &mut light.areas {
+                    card.center = center + rotate * (card.center - center);
+                    card.u = rotate * card.u;
+                    card.v = rotate * card.v;
+                }
+            }
             "hdri" => {
                 let image = self.environment.clone().ok_or("Open an HDR file first.")?;
                 light.hdri = Some(
@@ -228,7 +249,26 @@ impl Shot {
         }
 
         let parts = self.original.instances.len();
-        if floor && self.scene.instances.len() == parts {
+        if self.film {
+            self.scene.instances.truncate(parts);
+            if floor {
+                let mut staging = self.original.clone();
+                if let Some(clip) = self.animation() {
+                    clip.motion.pose(&mut staging, 0.);
+                }
+                let mut receiver = Material::srgb(if studio == "catalog" {
+                    [232; 3]
+                } else {
+                    [86, 91, 101]
+                });
+                receiver.roughness = 0.75;
+                crate::product::ground(&mut staging, receiver)
+                    .ok_or("Failed to place the film ground plane.")?;
+                self.scene
+                    .instances
+                    .push(staging.instances.pop().expect("ground appended"));
+            }
+        } else if floor && self.scene.instances.len() == parts {
             let position = vec3(center.x, lo.y - radius * 0.001, center.z);
             let span = radius * 30.;
             let transform =

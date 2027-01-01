@@ -6,12 +6,10 @@ mod lens;
 mod look;
 mod model;
 mod montage;
-mod planetary;
 #[cfg(target_arch = "wasm32")]
 mod surface;
-mod view;
 
-use crate::{Camera, Projection, Scene, demo};
+use crate::{Camera, Scene, camera::view, demo, planetary};
 use glam::Vec3;
 use view::View;
 
@@ -30,6 +28,8 @@ struct Shot {
     framing: view::Framing,
     source: Source,
     rig: model::Rig,
+    film: bool,
+    world: bool,
 }
 
 impl Shot {
@@ -43,14 +43,40 @@ impl Shot {
             framing: Default::default(),
             source,
             rig: Default::default(),
+            film: false,
+            world: false,
         }
     }
     fn sample(&mut self, phase: f32, view: View) -> Camera {
+        let adjust = |mut camera: Camera| {
+            if self.world {
+                camera = camera.orbit(view.yaw, view.pitch);
+                if view.ortho {
+                    camera = camera.orthographic();
+                }
+                camera.projection = camera.projection.zoomed(view.zoom);
+                camera
+            } else {
+                view.adjust(camera)
+            }
+        };
         let mut camera = match &self.source {
+            Source::Bearing if self.world => {
+                demo::animate(&mut self.scene, phase);
+                adjust(demo::camera(view.aspect))
+            }
             Source::Bearing => view::pose(&mut self.scene, true, phase, view),
             Source::Model => {
                 if let Some(index) = self.rig.camera {
-                    view::adjust(self.rig.cameras[index].camera, view)
+                    adjust(self.rig.cameras[index].camera)
+                } else if self.world {
+                    let (lo, hi) = self.original.bounds().expect("imported model has bounds");
+                    let yaw = if self.framing.fixed {
+                        0.
+                    } else {
+                        std::f32::consts::TAU * phase
+                    };
+                    adjust(Camera::fit(lo, hi, view.aspect).orbit(yaw, 0.))
                 } else {
                     let rotation = if self.framing.fixed { 0. } else { phase };
                     view::pose(&mut self.original, false, rotation, view)
@@ -68,25 +94,17 @@ impl Shot {
                             .unwrap_or(self.rig.cameras[index].camera)
                     })
                     .unwrap_or_else(|| Camera::fit(*lo, *hi, view.aspect));
-                view::adjust(camera, view)
+                adjust(camera)
             }
             Source::Planetary => {
                 planetary::animate(&mut self.scene, phase);
-                let height = 8.8 / view.aspect.min(1.);
-                let camera = Camera {
-                    eye: Vec3::Z * 16.,
-                    projection: Projection::Perspective {
-                        fov_y: 2. * (height / 32.).atan(),
-                    },
-                    near: 1.,
-                    far: 64.,
-                    ..Camera::default()
-                };
-                view::adjust(camera, view)
+                adjust(planetary::camera(view.aspect))
             }
         };
         self.framing.apply(&mut camera, view.aspect);
-        if let Some(floor) = self.scene.instances.get_mut(self.original.instances.len()) {
+        if !self.film
+            && let Some(floor) = self.scene.instances.get_mut(self.original.instances.len())
+        {
             floor.visible = if camera.is_orthographic() {
                 camera.forward().y < 0.
             } else {
@@ -115,7 +133,15 @@ impl Shot {
         Self::open_scene(name, bytes, None)
     }
     fn open_scene(name: &str, bytes: &[u8], selected: Option<usize>) -> Result<Self, String> {
-        let model::Model { scene, motion, rig } = model::open(name, bytes, selected)?;
+        Self::from_model(model::open(
+            name,
+            bytes,
+            selected,
+            model::Playback::Preview,
+        )?)
+    }
+    fn from_model(model: model::Model) -> Result<Self, String> {
+        let model::Model { scene, motion, rig } = model;
         let source = if let Some(clip) = motion {
             let (lo, hi) = clip
                 .motion
@@ -128,6 +154,46 @@ impl Shot {
         let mut shot = Self::new(scene, source);
         shot.rig = rig;
         Ok(shot)
+    }
+    // A native project can select a rest pose even when the file has
+    // animation clips. Axis conversion applies before bounds and lights.
+    fn film_settings(&mut self, world: bool, z_up: bool, grade: &str) -> Result<(), String> {
+        use crate::shading::ToneMap;
+        if self.film {
+            return Err("Film settings already applied.".into());
+        }
+        self.original.lighting.tone_map = match grade {
+            "" => self.original.lighting.tone_map,
+            "agx" => ToneMap::AgX,
+            "clip" => ToneMap::Clip,
+            _ => return Err("Unknown film display transform.".into()),
+        };
+        if z_up {
+            if !matches!(self.source, Source::Model) || self.rig.camera.is_some() {
+                return Err(
+                    "Z-up requires a static imported model without an authored camera.".into(),
+                );
+            }
+            let rotation = crate::cad::UpAxis::Z.matrix();
+            for part in &mut self.original.instances {
+                part.transform = rotation * part.transform;
+            }
+            if self.rig.has_lighting {
+                for sun in &mut self.original.lighting.lights {
+                    sun.direction = rotation.transform_vector3(sun.direction);
+                }
+                for lamp in &mut self.original.lighting.punctual {
+                    lamp.position = rotation.transform_point3(lamp.position);
+                    if let Some(spot) = &mut lamp.spot {
+                        spot.direction = rotation.transform_vector3(spot.direction);
+                    }
+                }
+            }
+        }
+        self.world = world;
+        self.film = true;
+        self.scene = self.original.clone();
+        Ok(())
     }
     fn select_camera(&mut self, index: Option<usize>) -> Result<(), String> {
         if index.is_some_and(|i| i >= self.rig.cameras.len()) {
@@ -166,6 +232,38 @@ impl Shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_film_converts_z_up_and_fits_before_placing_ground() {
+        let bytes = b"v 0 0 0\nv 0 2 0\nv 0 0 1\nf 1 2 3";
+        let model = model::open(
+            "item.obj",
+            bytes,
+            None,
+            model::Playback::Film {
+                clip: None,
+                variant: None,
+            },
+        )
+        .unwrap();
+        let mut shot = Shot::from_model(model).unwrap();
+        shot.film_settings(true, true, "clip").unwrap();
+        let (lo, hi) = shot.scene.bounds().unwrap();
+        assert!((hi.y - 1.).abs() < 1e-5 && (lo.z + 2.).abs() < 1e-5);
+        let view = View {
+            aspect: 1.5,
+            yaw: 0.2,
+            pitch: 0.1,
+            zoom: 1.,
+            ortho: false,
+        };
+        shot.framing.fixed = true;
+        let camera = shot.sample(0., view);
+        assert_eq!(camera, Camera::fit(lo, hi, 1.5).orbit(0.2, 0.1));
+        shot.look("copper", "catalog", 0., 0., true, 1.).unwrap();
+        assert_eq!(shot.scene.instances.len(), 2);
+        assert_eq!(shot.scene.lighting.areas.len(), 3);
+        assert_eq!(camera, shot.sample(0.5, view));
+    }
     #[test]
     fn fixed_import_camera_ignores_the_default_turntable() {
         let mut shot = Shot::open("part.obj", b"v 0 0 0\nv 2 0 0\nv 0 0 1\nf 1 2 3").unwrap();

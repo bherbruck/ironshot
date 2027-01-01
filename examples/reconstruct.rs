@@ -1,0 +1,225 @@
+//! Recover a moving camera from tracked pixels on a rigid fixture.
+//! Run without arguments for a synthetic shot. Pass --fixture to emit those
+//! inputs, or tracks.csv width height vertical_fov_degrees for your own clip.
+
+use ironshot::{
+    Camera, Projection,
+    glam::{Vec2, Vec3, vec2, vec3},
+    tracking::{FeatureTrack, Reconstructor},
+};
+use std::{collections::BTreeMap, error::Error, time::Instant};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[cfg(feature = "import")]
+fn detect(paths: &[String]) -> Result<Vec<FeatureTrack>> {
+    if !(2..=96).contains(&paths.len()) {
+        return Err("provide 2 to 96 ordered image paths".into());
+    }
+    let (w, h) = image::image_dimensions(&paths[0])?;
+    let mut frame = ironshot::Frame::new(w, h)?;
+    let mut detector = ironshot::tracking::FeatureDetector::new([w, h], 384)?;
+    for path in paths {
+        let image = image::open(path)?.into_rgba8();
+        if image.dimensions() != (w, h) {
+            return Err(format!("{path} does not match the first image size").into());
+        }
+        frame.replace_rgba(image.as_raw())?;
+        detector.push(&frame)?;
+    }
+    let tracks = detector.finish()?;
+    for i in 0..paths.len() {
+        if !tracks.iter().any(|track| track.pixels[i].is_some()) {
+            return Err(format!("no matches in frame {i}").into());
+        }
+    }
+    eprintln!(
+        "{} tracks from {} frames at {w} x {h}",
+        tracks.len(),
+        paths.len()
+    );
+    Ok(tracks)
+}
+
+fn write_tracks(tracks: &[FeatureTrack]) {
+    println!("track,frame,x,y,X,Y,Z");
+    for (id, track) in tracks.iter().enumerate() {
+        for (i, pixel) in track.pixels.iter().enumerate() {
+            if let Some(p) = pixel {
+                let control = track
+                    .anchor
+                    .map_or_else(|| ",,,".into(), |a| format!(",{},{},{}", a.x, a.y, a.z));
+                println!("{id},{i},{},{}{control}", p.x, p.y);
+            }
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (lens, tracks, reference) = match &args[..] {
+        [] => fixture(),
+        [option] if option == "--fixture" => {
+            let (_, tracks, _) = fixture();
+            write_tracks(&tracks);
+            return Ok(());
+        }
+        #[cfg(feature = "import")]
+        [option, paths @ ..] if option == "--detect" => {
+            write_tracks(&detect(paths)?);
+            return Ok(());
+        }
+        #[cfg(not(feature = "import"))]
+        [option, ..] if option == "--detect" => {
+            return Err("rebuild with --features import for image detection".into());
+        }
+        [path, w, h, fov] => (
+            Reconstructor::new([w.parse()?, h.parse()?], fov.parse::<f32>()?.to_radians()),
+            parse(&std::fs::read_to_string(path)?)?,
+            vec![],
+        ),
+        _ => {
+            return Err(
+                "usage: reconstruct [--fixture | tracks.csv width height fov_y_degrees]".into(),
+            );
+        }
+    };
+
+    let start = Instant::now();
+    let result = lens.solve(&tracks)?;
+    eprintln!(
+        "{} views, {} landmarks, {}/{} measurements, RMS {:.3} -> {:.3} px, {} updates in {:.1} ms",
+        result.cameras.len(),
+        result.points.iter().flatten().count(),
+        result.accepted,
+        result.observations,
+        result.initial_rms,
+        result.rms,
+        result.updates,
+        start.elapsed().as_secs_f64() * 1e3,
+    );
+    if !reference.is_empty() {
+        // The hole center is deliberately absent from the measured features.
+        let hole = vec3(30., 15., -24.);
+        let mut eye_error = 0f32;
+        let mut hole_error = 0f32;
+        for (&camera, actual) in result.cameras.iter().zip(reference) {
+            eye_error = eye_error.max(camera.eye.distance(actual.eye));
+            let marker = camera
+                .rays(4. / 3.)
+                .project(hole)
+                .ok_or("hole behind camera")?;
+            let overlay = marker.uv * vec2(1280., 960.);
+            hole_error = hole_error.max(overlay.distance(pixel(actual, hole)));
+        }
+        eprintln!("Peak camera error {eye_error:.3} mm, held-out hole error {hole_error:.3} px");
+    }
+    println!("frame,eye_x,eye_y,eye_z,target_x,target_y,target_z,up_x,up_y,up_z,near,far");
+    for (i, c) in result.cameras.iter().enumerate() {
+        let [x, y, z] = c.eye.to_array();
+        let [tx, ty, tz] = c.target.to_array();
+        let [ux, uy, uz] = c.up.to_array();
+        println!(
+            "{i},{x},{y},{z},{tx},{ty},{tz},{ux},{uy},{uz},{},{}",
+            c.near, c.far
+        );
+    }
+    Ok(())
+}
+
+fn parse(text: &str) -> Result<Vec<FeatureTrack>> {
+    let mut tracks = BTreeMap::new();
+    let mut count = 0;
+    for (n, line) in text.lines().enumerate() {
+        let fields: Vec<_> = line.split(',').map(str::trim).collect();
+        if line.trim().is_empty() || (n == 0 && fields.starts_with(&["track", "frame"])) {
+            continue;
+        }
+        if !matches!(fields.len(), 4 | 7) || fields[0].is_empty() {
+            return Err(format!("expected track,frame,x,y[,X,Y,Z] at line {}", n + 1).into());
+        }
+        let i = fields[1].parse::<usize>()?;
+        if i >= 96 {
+            return Err("frame index must be in 0..96".into());
+        }
+        let track = tracks.entry(fields[0]).or_insert_with(|| FeatureTrack {
+            pixels: vec![None; 96],
+            anchor: None,
+        });
+        let point = vec2(fields[2].parse()?, fields[3].parse()?);
+        if track.pixels[i].replace(point).is_some() {
+            return Err(format!("duplicate measurement at line {}", n + 1).into());
+        }
+        if fields[4..].iter().any(|s| !s.is_empty()) {
+            let p = vec3(fields[4].parse()?, fields[5].parse()?, fields[6].parse()?);
+            if track.anchor.replace(p).is_some_and(|old| old != p) {
+                return Err(format!("conflicting control at line {}", n + 1).into());
+            }
+        }
+        count = count.max(i + 1);
+    }
+    Ok(tracks
+        .into_values()
+        .map(|mut track| {
+            track.pixels.truncate(count);
+            track
+        })
+        .collect())
+}
+
+fn pixel(c: Camera, p: Vec3) -> Vec2 {
+    let q = c.view_projection(4. / 3.).project_point3(p);
+    vec2((1. + q.x) * 640., (1. - q.y) * 480.)
+}
+
+fn fixture() -> (Reconstructor, Vec<FeatureTrack>, Vec<Camera>) {
+    let lens = Reconstructor::new([1280, 960], 44f32.to_radians());
+    let cameras: Vec<_> = (0..9)
+        .map(|i| {
+            let t = i as f32 / 8.;
+            Camera {
+                eye: vec3(
+                    -220. + 440. * t,
+                    80. + 40. * (4. * t).sin(),
+                    650. - 30. * (5. * t).cos(),
+                ),
+                target: Vec3::ZERO,
+                projection: Projection::Perspective { fov_y: lens.fov_y },
+                far: 2000.,
+                ..Default::default()
+            }
+        })
+        .collect();
+    let mut seed = 123u32;
+    let mut jitter = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / 16777216. - 0.5
+    };
+    // Machined bosses at five heights, measured in millimeters.
+    let tracks = (0..72)
+        .map(|k| {
+            let p = vec3(
+                (k % 9) as f32 * 35. - 140.,
+                (k / 9) as f32 * 26. - 91.,
+                ((k * k + k / 4) % 5) as f32 * 46. - 92.,
+            );
+            let anchor = [0, 8, 63, 71].contains(&k).then_some(p);
+            let pixels = cameras
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    if anchor.is_none() && (11 * i + k) % 13 == 0 {
+                        return None;
+                    }
+                    let mut q = pixel(c, p) + vec2(jitter(), jitter());
+                    if anchor.is_none() && (k + i * 3) % 17 == 0 {
+                        q += vec2(80., 20.);
+                    }
+                    Some(q)
+                })
+                .collect();
+            FeatureTrack { anchor, pixels }
+        })
+        .collect();
+    (lens, tracks, cameras)
+}

@@ -63,7 +63,10 @@ impl Globals {
                 profile,
                 settings.glossy_filter,
             ],
-            background: light.background.extend(1.).into(),
+            background: light
+                .background
+                .extend(f32::from(!settings.transparent))
+                .into(),
             counts: [
                 (light.lights.len() + light.punctual.len() + light.areas.len()) as u32,
                 world.node_count,
@@ -91,6 +94,7 @@ pub(super) struct Pipelines {
     module: wgpu::ShaderModule,
     integrate: wgpu::ComputePipeline,
     spectral: OnceLock<wgpu::ComputePipeline>,
+    alpha: [OnceLock<wgpu::ComputePipeline>; 2],
     resolve: wgpu::RenderPipeline,
     sobol: wgpu::TextureView,
 }
@@ -100,6 +104,7 @@ impl Pipelines {
         device: &Device,
         module: &wgpu::ShaderModule,
         dispersive: bool,
+        alpha: bool,
     ) -> wgpu::ComputePipeline {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(if dispersive {
@@ -111,7 +116,10 @@ impl Pipelines {
             module,
             entry_point: Some("integrate"),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[("DISPERSION", f64::from(dispersive))],
+                constants: &[
+                    ("DISPERSION", f64::from(dispersive)),
+                    ("ALPHA", f64::from(alpha)),
+                ],
                 ..Default::default()
             },
             cache: None,
@@ -140,6 +148,8 @@ impl Pipelines {
                         "\n",
                         include_str!("scatter.wgsl"),
                         "\n",
+                        include_str!("alpha.wgsl"),
+                        "\n",
                         include_str!("dispersion.wgsl"),
                         "\n",
                         include_str!("bsdf.wgsl"),
@@ -159,7 +169,7 @@ impl Pipelines {
                 .into(),
             ),
         });
-        let integrate = Self::compute(device, &module, false);
+        let integrate = Self::compute(device, &module, false, false);
         let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Resolve accumulated radiance"),
             layout: None,
@@ -222,6 +232,7 @@ impl Pipelines {
             module,
             integrate,
             spectral: OnceLock::new(),
+            alpha: Default::default(),
             resolve,
             sobol,
         }
@@ -242,9 +253,12 @@ impl Pipelines {
         let mut globals = Globals::new(scene, settings, world, image);
         // Specialize away the wavelength loop for ordinary scenes. Do not
         // compile its variant until a visible glass material needs it.
-        let integrate = if world.dispersive {
+        let integrate = if world.alpha {
+            self.alpha[usize::from(world.dispersive)]
+                .get_or_init(|| Self::compute(device, &self.module, world.dispersive, true))
+        } else if world.dispersive {
             self.spectral
-                .get_or_init(|| Self::compute(device, &self.module, true))
+                .get_or_init(|| Self::compute(device, &self.module, true, false))
         } else {
             &self.integrate
         };

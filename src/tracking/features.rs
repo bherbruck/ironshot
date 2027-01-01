@@ -1,4 +1,7 @@
-use super::{PlanarTracker, Quad, Track, TrackingError, fit};
+use super::{
+    FeatureTrack, PlanarTracker, Quad, ReconstructionError, Reconstructor, Track, TrackingError,
+    fit,
+};
 use crate::Frame;
 use glam::{Vec2, Vec3, vec2, vec3};
 
@@ -228,14 +231,7 @@ pub(super) fn estimate(
     search(settings, &features, &gray, quad, bounds)
 }
 
-fn search(
-    settings: PlanarTracker,
-    features: &[Feature],
-    gray: &Gray,
-    quad: Quad,
-    bounds: Quad,
-) -> Result<Track, TrackingError> {
-    let target = gray.corners(bounds, settings.max_features * 2);
+fn mutual_matches(features: &[Feature], target: &[Feature]) -> Vec<(usize, usize)> {
     let mut reverse = vec![(0., usize::MAX); target.len()];
     let mut candidates = Vec::new();
     for (i, f) in features.iter().enumerate() {
@@ -258,9 +254,108 @@ fn search(
             candidates.push((i, winner.1));
         }
     }
-    let pairs: Vec<_> = candidates
+    candidates.retain(|&(i, j)| reverse[j].1 == i);
+    candidates
+}
+
+impl Reconstructor {
+    /// Match distinctive corner patches on consecutive decoded frames. All
+    /// plates must match the lens resolution. A feature budget of 256 to 512
+    /// per frame is a good starting point. Use 10..=1024.
+    ///
+    /// A missed match starts a fresh track. Supply external [FeatureTrack]s
+    /// instead for large rotations, changes in scale or long occlusions.
+    pub fn detect(
+        self,
+        frames: &[Frame],
+        limit: usize,
+    ) -> Result<Vec<FeatureTrack>, ReconstructionError> {
+        let mut detector = FeatureDetector::new(self.size, limit)?;
+        for frame in frames {
+            detector.push(frame)?;
+        }
+        detector.finish()
+    }
+}
+
+/// Incremental version of [Reconstructor::detect]. Feed a reusable [Frame]
+/// one image at a time. Only the last set of descriptors and the tracked
+/// coordinates are retained between calls.
+pub struct FeatureDetector {
+    size: [u32; 2],
+    limit: usize,
+    count: usize,
+    previous: Vec<Feature>,
+    ids: Vec<Option<usize>>,
+    tracks: Vec<FeatureTrack>,
+}
+
+impl FeatureDetector {
+    /// Start a sequence at a fixed image size, with 10..=1024 corners per view.
+    pub fn new(size: [u32; 2], limit: usize) -> Result<Self, ReconstructionError> {
+        if !(10..=1024).contains(&limit) || size.contains(&0) {
+            return Err(ReconstructionError::Input);
+        }
+        Ok(Self {
+            size,
+            limit,
+            count: 0,
+            previous: Vec::new(),
+            ids: Vec::new(),
+            tracks: Vec::new(),
+        })
+    }
+
+    /// Match a decoded image to its predecessor. Maximum 96 views.
+    pub fn push(&mut self, frame: &Frame) -> Result<(), ReconstructionError> {
+        if self.count >= 96 || [frame.width(), frame.height()] != self.size {
+            return Err(ReconstructionError::Input);
+        }
+        let [w, h] = self.size.map(|n| n as f32);
+        let bounds = [Vec2::ZERO, vec2(w, 0.), vec2(w, h), vec2(0., h)];
+        let target = Gray::new(frame).corners(bounds, self.limit);
+        let mut next = vec![None; target.len()];
+        for (a, b) in mutual_matches(&self.previous, &target) {
+            let id = self.ids[a].unwrap_or_else(|| {
+                let mut pixels = vec![None; self.count];
+                pixels[self.count - 1] = Some(self.previous[a].center);
+                self.tracks.push(FeatureTrack {
+                    pixels,
+                    anchor: None,
+                });
+                self.tracks.len() - 1
+            });
+            self.tracks[id].pixels.push(Some(target[b].center));
+            next[b] = Some(id);
+        }
+        self.previous = target;
+        self.ids = next;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Emit tracks observed in at least two frames, padding missing views with None.
+    pub fn finish(mut self) -> Result<Vec<FeatureTrack>, ReconstructionError> {
+        if self.count < 2 {
+            return Err(ReconstructionError::Input);
+        }
+        for track in &mut self.tracks {
+            track.pixels.resize(self.count, None);
+        }
+        Ok(self.tracks)
+    }
+}
+
+fn search(
+    settings: PlanarTracker,
+    features: &[Feature],
+    gray: &Gray,
+    quad: Quad,
+    bounds: Quad,
+) -> Result<Track, TrackingError> {
+    let target = gray.corners(bounds, settings.max_features * 2);
+    let pairs: Vec<_> = mutual_matches(features, &target)
         .into_iter()
-        .filter(|&(i, j)| reverse[j].1 == i)
         .map(|(i, j)| (features[i].center, target[j].center))
         .collect();
     let coarse = PlanarTracker {

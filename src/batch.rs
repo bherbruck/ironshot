@@ -158,10 +158,16 @@ fn key(args: &Args, matches: &ArgMatches) -> Result<String> {
         files.extend(super::composite::dependencies(path)?);
     }
     files.extend(
-        [&args.font, &args.lut, &args.hdri, &args.composite]
-            .into_iter()
-            .flatten()
-            .cloned(),
+        [
+            &args.font,
+            &args.lut,
+            &args.hdri,
+            &args.composite,
+            &args.mix,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned(),
     );
     if let Some(path) = &args.input {
         model(&mut files, path)?;

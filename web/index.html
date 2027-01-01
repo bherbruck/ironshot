@@ -53,6 +53,17 @@
         <button id="saveProject" type="button" title="Save the complete scene as an Ironshot viewer project"><svg><use href="#save"/></svg>Save project</button>
       </div>
       <p id="projectAssets" hidden></p>
+      <button type="button" id="filmToggle" aria-controls="filmIO" aria-expanded="false">Native film JSON<svg><use href="#down"/></svg></button>
+      <div id="filmIO" hidden>
+        <p>Select the JSON with its models or open their folder. Export the sequence, or the source if no shots were added.</p>
+        <label id="filmRate" hidden>Sequence fps<input type="number" id="filmFps" min="1" max="240" step="1" value="24"></label>
+        <div class="key-actions">
+          <button type="button" id="openFilm">Open film</button>
+          <button type="button" id="openFilmFolder">Open folder</button>
+          <button type="button" id="saveFilm">Save JSON</button>
+          <button type="button" id="saveBundle">Film + assets ZIP</button>
+        </div>
+      </div>
       <label>Path tracing
         <select id="quality" disabled>
           <option value="0">Off</option><option value="32">32 samples</option><option value="128" selected>128 samples</option><option value="512">512 samples</option>
@@ -130,7 +141,8 @@
         </label>
         <button type="button" id="clearParts" hidden>Clear part finishes</button>
         <label>Lighting
-          <select id="light"><option value="original">As modeled</option><option value="softbox">Softbox</option><option value="warm">Warm studio</option><option value="strips">Strip lights</option><option id="environment" value="hdri" disabled>HDR panorama</option></select>
+          <select id="light"><option value="original">As modeled</option><option value="softbox">Softbox</option><option value="warm">Warm studio</option><option value="strips">Strip lights</option><option id="environment" value="hdri" disabled>HDR panorama</option>
+          <optgroup label="Native film"><option value="strip">Strip</option><option value="film-softbox">Film softbox</option><option value="catalog">Catalog</option></optgroup></select>
         </label>
         <button id="loadHdr" type="button" title="Open a local Radiance HDR panorama">Load HDR lighting…</button>
         <label>Environment<input type="range" id="strength" min="0" max="4" step=".05" value="1"><output for="strength" id="gain">1.00×</output></label>
@@ -143,7 +155,9 @@
   </details>
   <input type="file" id="hdrFile" accept=".hdr" hidden>
   <input id="projectFile" type="file" hidden accept=".ironshot">
-  <input id="file" type="file" hidden accept=".stl,.obj,.glb,.gltf,.ironshot">
+  <input id="file" type="file" hidden multiple accept=".stl,.obj,.glb,.gltf,.ironshot,.json">
+  <input id="filmFiles" type="file" hidden multiple accept=".json,.glb,.gltf,.obj,.stl">
+  <input id="filmFolder" type="file" hidden webkitdirectory multiple>
   <button id="open" aria-label="Open model or project" title="Open a local GLB, glTF, OBJ, STL or Ironshot project"><svg><use href="#folder"/></svg><span>Open file</span></button>
   <button id="export" aria-label="Export PNG" title="Save current frame as PNG"><svg><use href="#save"/></svg><span>Export PNG</span></button>
 </header>

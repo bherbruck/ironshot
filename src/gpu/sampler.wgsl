@@ -13,16 +13,17 @@ fn index(i:i32,size:u32,mode:u32)->u32 {
     return u32(clamp(i,0,i32(size)-1));
 }
 
-fn texel(i:u32,srgb:bool)->vec3f {
-    let rgb=unpack4x8unorm(atlas[i]).rgb;
-    if !srgb { return rgb; }
-    return select(pow((rgb+vec3f(0.055))/1.055,vec3f(2.4)),rgb/12.92,rgb<=vec3f(0.04045));
+fn texel(i:u32,srgb:bool)->vec4f {
+    let value=unpack4x8unorm(atlas[i]);
+    if !srgb { return value; }
+    let rgb=value.rgb;
+    return vec4f(select(pow((rgb+vec3f(0.055))/1.055,vec3f(2.4)),rgb/12.92,rgb<=vec3f(0.04045)),value.a);
 }
 
 // Each map has its own affine transform, wrap modes and filter. Interpolate
 // after sRGB decoding. Scalar maps and tangent normals are already linear.
-fn sample_map(offset:u32, uv:vec2f, srgb:bool)->vec3f {
-    if offset==0u { return vec3f(1.); }
+fn sample_rgba(offset:u32, uv:vec2f, srgb:bool)->vec4f {
+    if offset==0u { return vec4f(1.); }
     let base=atlas[offset];
     let w=atlas[offset+1u];
     let h=atlas[offset+2u];
@@ -42,4 +43,14 @@ fn sample_map(offset:u32, uv:vec2f, srgb:bool)->vec3f {
     }
     return mix(mix(texel(y0+x0,srgb),texel(y0+x1,srgb),t.x),
                mix(texel(y1+x0,srgb),texel(y1+x1,srgb),t.x),t.y);
+}
+
+fn sample_map(offset:u32, uv:vec2f, srgb:bool)->vec3f {
+    return sample_rgba(offset,uv,srgb).rgb;
+}
+
+// Encoded by gpu::coverage. Alpha is linear even in an sRGB texture.
+fn coverage(params:vec2f, alpha:f32)->f32 {
+    let a=params.x*alpha;
+    return select(a,select(0.,1.,a>=params.y),params.y>=0.);
 }

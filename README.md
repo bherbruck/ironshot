@@ -12,6 +12,10 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 
 [Parity checklist](docs/parity.md) · [Render a Blender file](docs/blend.md) · [Check frames](docs/verification.md) · [Character animation](examples/character.rs)
 
+[Watch Airflow](https://github.com/bherbruck/ironshot/releases/download/coverage-preview/airflow.mp4) or [download the editable project](https://github.com/bherbruck/ironshot/releases/download/coverage-preview/airflow.zip). Extract it and open both files together in the browser. The camera moves across a cutout grille and overlapping translucent filters while the rotor pauses. The [film guide](docs/film.md) shows how to rebuild the model and render the same edit from the CLI.
+
+[CPU transparency](docs/transparency.md) · [Tracing through layers](docs/trace-alpha.md) · [GPU coverage](docs/gpu-alpha.md) · [Strand dynamics](docs/hair.md) · [3D reconstruction](docs/reconstruction.md)
+
 Try [hardware ray queries](docs/ray-query.md) on supported Vulkan devices. Use the [offline catalog](docs/catalog.md) to search by Rust name or workflow, such as `ironshot catalog Camera::fit`. For models with their own cameras, choose a [glTF scene and lens](docs/import.md) or follow an animation clip.
 
 ## Animation and lighting
@@ -36,7 +40,7 @@ Download [the single-file viewer](dist/ironshot.html) and open it locally. Play 
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/sequence-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/coverage-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 

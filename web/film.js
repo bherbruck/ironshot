@@ -1,0 +1,605 @@
+// Translation between native film JSON (half-open output frame ranges)
+// and editable viewer snapshots (inclusive source trims). Camera keys use
+// local output time. Motion keys independently retime scene evaluation.
+class FilmTimeline extends Timeline {
+  constructor({ length, fps, keys, world, zUp, grade, variant }) {
+    super(length, fps);
+    if (
+      length > 72000 ||
+      !Number.isInteger(fps) ||
+      fps < 1 ||
+      fps > 240 ||
+      typeof world !== "boolean" ||
+      typeof zUp !== "boolean" ||
+      (variant != null && (!Number.isInteger(variant) || variant < 0 || variant > 32767)) ||
+      !["", "agx", "clip"].includes(grade)
+    )
+      throw Error("Invalid native shot timing, camera space or grade.");
+    if (!Array.isArray(keys) || keys.length > 8192)
+      throw Error("Use at most 8,192 motion keys per shot.");
+    let last = -1;
+    for (const key of keys) {
+      if (
+        !Array.isArray(key) ||
+        key.length !== 2 ||
+        !Number.isInteger(key[0]) ||
+        key[0] <= last ||
+        !Number.isFinite(key[1]) ||
+        key[1] < 0 ||
+        key[1] > 1
+      )
+        throw Error("Motion keys need increasing local frames and phases from zero to one.");
+      last = key[0];
+    }
+    if (keys.length && (keys[0][0] !== 0 || last !== length))
+      throw Error("Motion keys must span local frames 0 to " + length + ".");
+    this.keys = keys;
+  }
+  phase(frame = this.frame) {
+    if (!this.keys.length) return frame / this.length;
+    if (frame >= this.length) return this.keys.at(-1)[1];
+    let lo = 0,
+      hi = this.keys.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (this.keys[mid][0] <= frame) lo = mid;
+      else hi = mid;
+    }
+    const [i, a] = this.keys[lo],
+      [j, b] = this.keys[hi];
+    return a + ((b - a) * (frame - i)) / (j - i);
+  }
+}
+
+class FilmFiles {
+  #cache = new Map();
+  #total = 0;
+  constructor(files) {
+    this.files = Array.from(files);
+    if (this.files.length > 4096) throw Error("Select a smaller folder with up to 4,096 files.");
+    const projects = this.files.filter((f) => /\.json$/i.test(f.name));
+    if (projects.length !== 1)
+      throw Error("Select one film JSON file together with its model files.");
+    this.project = projects[0];
+    this.directory = this.project.webkitRelativePath?.split("/").slice(0, -1) ?? [];
+  }
+  async manifest() {
+    if (this.project.size > 4 << 20) throw Error("Film JSON exceeds 4 MiB.");
+    try {
+      return JSON.parse(await this.project.text());
+    } catch {
+      throw Error("The film must be valid JSON.");
+    }
+  }
+  async model(input) {
+    if (input == null) return {};
+    if (typeof input !== "string" || input.length > 1024 || /^[\\/]|[:\x00-\x1f]/.test(input))
+      throw Error("Use a relative model path within the selected files.");
+    if (!/\.(glb|gltf|obj|stl)$/i.test(input))
+      throw Error("Only GLB, embedded glTF, OBJ and STL models can be opened in a browser film.");
+    const path = this.directory.slice();
+    for (const part of input.split(/[\\/]/)) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (path.length <= 1)
+          throw Error("Choose a folder containing both the film and " + input + ".");
+        path.pop();
+      } else path.push(part);
+    }
+    // Directory selection resolves exact relative paths. A manual
+    // multi-selection has no paths, so require a unique basename.
+    const matches = this.files.filter((file) =>
+      file.webkitRelativePath
+        ? file.webkitRelativePath === path.join("/")
+        : file.name === path.at(-1),
+    );
+    if (matches.length !== 1)
+      throw Error(
+        matches.length
+          ? "Ambiguous model " + input + ". Open its folder to resolve duplicate names."
+          : "Missing model " +
+              input +
+              ". Select the JSON and its models together, or open their folder.",
+      );
+    const file = matches[0];
+    if (file.size > 32 << 20) throw Error(file.name + " exceeds 32 MiB.");
+    if (!this.#cache.has(file)) {
+      this.#total += file.size;
+      if (this.#total > 64 << 20) throw Error("Film models exceed 64 MiB in total.");
+      this.#cache.set(file, new Uint8Array(await file.arrayBuffer()));
+    }
+    return { name: file.name, bytes: this.#cache.get(file) };
+  }
+}
+
+class FilmProject {
+  static #fields(object, allowed, kind) {
+    if (!object || typeof object !== "object" || Array.isArray(object))
+      throw Error("Invalid " + kind + ".");
+    const unknown = Object.keys(object).find((name) => !allowed.includes(name));
+    if (unknown) throw Error("Unsupported " + kind + " field “" + unknown + "”.");
+  }
+
+  static async read(files, output) {
+    const pool = new FilmFiles(files);
+    const film = await pool.manifest();
+    this.#fields(film, ["tracks", "sound", "fps", "tone_map"], "film");
+    if (
+      film.sound !== undefined &&
+      (!Array.isArray(film.sound) || film.sound.some((t) => !Array.isArray(t) || t.length))
+    )
+      throw Error(
+        "Audio tracks require the native renderer. Remove sound to open the picture edit.",
+      );
+    if (!Array.isArray(film.tracks) || film.tracks.length !== 1 || !Array.isArray(film.tracks[0]))
+      throw Error(
+        "The viewer supports one picture track. Composite additional tracks with the native renderer.",
+      );
+    const [shots] = film.tracks;
+    if (!shots.length || shots.length > 32) throw Error("Choose a film with 1 to 32 shots.");
+    const fps = film.fps ?? 24;
+    const items = [];
+    let previousEnd = 0;
+    for (const [index, spec] of shots.entries()) {
+      try {
+        const item = await this.#shot(spec, pool, previousEnd, fps, film.tone_map ?? "", output);
+        items.push(item);
+        previousEnd = spec.end;
+        if (new ShotSequence(items, fps).length !== previousEnd)
+          throw Error(
+            "Shots cannot nest or overlap twice. Leave one clean frame between transitions.",
+          );
+      } catch (error) {
+        throw Error("Shot " + (index + 1) + ". " + (error.message ?? error));
+      }
+    }
+    const sequence = new ShotSequence(items, fps);
+    return {
+      ...items[0].project,
+      sequence,
+      edit: { selected: 0, frame: 0, preview: true, speed: "1", open: true, fps },
+    };
+  }
+
+  static async #shot(spec, pool, previousEnd, fps, grade, output) {
+    if (spec?.plate != null) throw Error("Video and image plates require the native renderer.");
+    if (spec?.pins !== undefined && (!Array.isArray(spec.pins) || spec.pins.length))
+      throw Error("Tracked camera pins require the native renderer.");
+    this.#fields(
+      spec,
+      [
+        "start",
+        "end",
+        "input",
+        "clip",
+        "demo",
+        "gltf_scene",
+        "gltf_variant",
+        "gltf_camera",
+        "studio",
+        "material",
+        "orbit",
+        "pitch",
+        "zoom",
+        "z_up",
+        "keys",
+        "ground",
+        "camera_keys",
+        "camera_space",
+        "transition",
+        "turntable",
+        "pins",
+        "opacity",
+        "fade_in",
+        "fade_out",
+        "transparent",
+      ],
+      "shot",
+    );
+    const {
+      start,
+      end,
+      input,
+      clip = null,
+      material = "original",
+      z_up: zUp = false,
+      turntable = false,
+      ground = false,
+    } = spec;
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      end <= start ||
+      end > 72000
+    )
+      throw Error("Use a nonempty frame range between 0 and 72,000.");
+    if (start > previousEnd)
+      throw Error(
+        "Gap before frame " + start + ". Start this shot at frame " + previousEnd + " or earlier.",
+      );
+    if (end <= previousEnd) throw Error("Shot ends must increase.");
+    if (
+      (spec.transparent ?? false) !== false ||
+      (spec.opacity ?? 1) !== 1 ||
+      (spec.fade_in ?? 0) !== 0 ||
+      (spec.fade_out ?? 0) !== 0
+    )
+      throw Error("Layer opacity, transparency and explicit fades require the native renderer.");
+    const overlap = previousEnd - start;
+    const transition = spec.transition ?? (overlap ? "dissolve" : "cut");
+    if ((transition === "cut") !== !overlap)
+      throw Error("Use a cut for adjacent shots and overlap frames for a transition.");
+    if (overlap > 240) throw Error("Transitions can overlap up to 240 frames.");
+    const scene = input != null ? "local" : (spec.demo ?? "bearing");
+    if (
+      (input != null && spec.demo != null) ||
+      !["local", "planetary", "bearing"].includes(scene) ||
+      (!input && scene === "local")
+    )
+      throw Error("Use input or one of the bearing and planetary demos.");
+    const gltfScene = spec.gltf_scene ?? null,
+      gltfCamera = spec.gltf_camera ?? null;
+    const variant = spec.gltf_variant ?? null;
+    for (const [name, id] of Object.entries({ clip, gltfScene, gltfCamera, variant }))
+      if (
+        id !== null &&
+        (!Number.isSafeInteger(id) || id < 0 || id >= 32768 || !/\.gl(tf|b)$/i.test(input))
+      )
+        throw Error("Invalid " + name + ". Use a zero-based glTF index.");
+    if ([zUp, turntable, ground].some((flag) => typeof flag !== "boolean"))
+      throw Error("Use boolean z_up, turntable and ground settings.");
+    if ((turntable || zUp) && (scene !== "local" || clip !== null || gltfCamera !== null))
+      throw Error("Turntable and Z-up require a static model without an authored camera.");
+    const studio = spec.studio ?? "original";
+    if (!["original", "softbox", "strip", "catalog"].includes(studio))
+      throw Error("Choose a strip, softbox or catalog studio.");
+    if (
+      ![
+        "original",
+        "steel",
+        "aluminum",
+        "copper",
+        "anodized",
+        "glass",
+        "rubber",
+        "plastic",
+      ].includes(material)
+    )
+      throw Error("Unsupported material “" + material + "”.");
+    const authored = spec.camera_keys ?? [];
+    if (!Array.isArray(authored) || authored.length > 2048)
+      throw Error("Use up to 2,048 camera keys.");
+    if (spec.camera_space !== undefined && !["world", "image"].includes(spec.camera_space))
+      throw Error("Choose world or image camera space.");
+    const film = {
+      variant,
+      length: end - start,
+      fps,
+      grade,
+      zUp,
+      world: spec.camera_space === "world" || !authored.length,
+      keys: spec.keys ?? [],
+    };
+    const timeline = new FilmTimeline(film);
+    const track = this.#camera(spec, authored, timeline);
+    track.turntable = turntable;
+    const model = await pool.model(input);
+    const state = {
+      scene,
+      model: model.name ?? null,
+      hdr: null,
+      clip,
+      gltfScene,
+      gltfCamera,
+      film,
+      frame: 0,
+      seconds: null,
+      speed: "1",
+      loop: true,
+      draft: false,
+      track: track.toJSON(),
+      camera: track.sample(0),
+      otherTracks: [],
+      studio: {
+        light: studio === "softbox" ? "film-softbox" : studio,
+        strength: 1,
+        angle: 0,
+        ev: 0,
+        floor: ground,
+        bounces: 2,
+        finish: material,
+        part: 0,
+        parts: [],
+      },
+      output,
+    };
+    return {
+      project: { state, model: model.bytes },
+      name: (model.name ?? (scene === "bearing" ? "Thrust bearing" : "Planetary gears")).slice(
+        0,
+        80,
+      ),
+      first: 0,
+      last: timeline.maxFrame,
+      rate: 1,
+      transition,
+      overlap: overlap || 12,
+      nativeDissolve: overlap > 0 && spec.transition == null,
+    };
+  }
+
+  static #camera(spec, authored, timeline) {
+    const angle = Math.PI / 180;
+    const track = new CameraTrack(timeline.maxFrame);
+    track.linearZoom = true;
+    const convert = (k) => {
+      this.#fields(
+        k,
+        ["frame", "orbit", "pitch", "zoom", "pan_x", "pan_y", "roll", "aperture", "focus", "ortho"],
+        "camera key",
+      );
+      for (const [name, value] of Object.entries(k))
+        if (name === "ortho" ? typeof value !== "boolean" : !Number.isFinite(value))
+          throw Error("Invalid camera " + name + " at frame " + k.frame + ".");
+      for (const [name, lo, hi] of [
+        ["pitch", -2 / angle, 1.1 / angle],
+        ["zoom", 0.35, 4.5],
+        ["pan_x", -0.75, 0.75],
+        ["pan_y", -0.75, 0.75],
+        ["roll", -180, 180],
+        ["aperture", 0, 0.12],
+        ["focus", 0.1, 2],
+      ]) {
+        if (k[name] < lo || k[name] > hi)
+          throw Error(
+            "Camera " +
+              name +
+              " exceeds the viewer range of " +
+              Number(lo.toFixed(3)) +
+              " to " +
+              Number(hi.toFixed(3)) +
+              ".",
+          );
+      }
+      return {
+        yaw: (k.orbit ?? 0) * angle,
+        pitch: (k.pitch ?? 0) * angle,
+        zoom: k.zoom ?? 1,
+        panX: (k.pan_x ?? 0) * 100,
+        panY: (k.pan_y ?? 0) * 100,
+        roll: k.roll ?? 0,
+        aperture: (k.aperture ?? 0) * 100,
+        focus: (k.focus ?? 1) * 100,
+        ortho: k.ortho ?? false,
+      };
+    };
+    if (authored.length) {
+      const source = new CameraTrack(timeline.length);
+      source.linearZoom = true;
+      for (const k of authored) {
+        const view = convert(k);
+        if (k.frame <= (source.keys.at(-1)?.frame ?? -1))
+          throw Error("Camera frames must increase.");
+        source.set(k.frame, view, "linear");
+      }
+      for (const k of source.keys) {
+        // Native files may include a camera key on the exclusive end.
+        // Evaluate the final visible frame before dropping that endpoint.
+        const frame = Math.min(k.frame, timeline.maxFrame);
+        track.set(frame, source.sample(frame), "linear");
+      }
+    } else {
+      const pairs = {
+        orbit: spec.orbit ?? [0, 0],
+        pitch: spec.pitch ?? [0, 0],
+        zoom: spec.zoom ?? [1, 1],
+      };
+      for (const [name, pair] of Object.entries(pairs))
+        if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(Number.isFinite))
+          throw Error("Expected two finite values for " + name + ".");
+      const stops = new Set([
+        0,
+        ...timeline.keys.map(([f]) => Math.min(f, timeline.maxFrame)),
+        timeline.maxFrame,
+      ]);
+      for (const frame of stops) {
+        const t = timeline.phase(frame);
+        const key = Object.fromEntries(
+          Object.entries(pairs).map(([name, [a, b]]) => [name, a + (b - a) * t]),
+        );
+        track.set(frame, convert(key), "linear");
+      }
+    }
+    return track;
+  }
+
+  static write(sequence, speed = 1) {
+    if (!sequence.length) throw Error("Add a shot first.");
+    const fps = sequence.fps * speed;
+    if (!Number.isInteger(fps) || fps < 1 || fps > 240)
+      throw Error("Choose a speed that gives a whole number from 1 to 240 fps.");
+    const assets = new Map(),
+      byBytes = new Map(),
+      notices = new Set();
+    const input = (name, bytes) => {
+      if (byBytes.has(bytes)) return byBytes.get(bytes);
+      if (!name || !bytes?.length || /[\\/<>:"|?*\x00-\x1f]/.test(name) || name.length > 240)
+        throw Error("Use a portable model filename without directories or reserved characters.");
+      let chosen = name;
+      for (
+        let n = 2;
+        [...assets.keys()].some((key) => key.toLowerCase() === chosen.toLowerCase());
+        n++
+      ) {
+        chosen = n + "-" + name;
+        notices.add("Duplicate names were numbered. Use the asset ZIP.");
+      }
+      assets.set(chosen, bytes);
+      byBytes.set(bytes, chosen);
+      return chosen;
+    };
+    const grades = new Set();
+    const shots = sequence.entries.map((entry) => {
+      try {
+        const { shot, start, length, mix } = entry;
+        const { state, model } = shot.project;
+        const { studio, film } = state;
+        const spec = { start, end: start + length };
+        if (state.scene === "local") {
+          spec.input = input(state.model, model);
+          if (state.clip !== null) spec.clip = state.clip;
+          if (state.gltfScene != null) spec.gltf_scene = state.gltfScene;
+          if (film?.variant != null) spec.gltf_variant = film.variant;
+          if (state.gltfCamera != null) spec.gltf_camera = state.gltfCamera;
+          if (state.track.turntable && state.clip == null && state.gltfCamera == null)
+            spec.turntable = true;
+          if (film?.zUp) spec.z_up = true;
+        } else if (state.scene === "planetary") spec.demo = "planetary";
+        if (film?.world) spec.camera_space = "world";
+        if (film?.grade) grades.add(film.grade);
+        if (mix && !(shot.nativeDissolve && shot.transition === "dissolve"))
+          spec.transition = shot.transition;
+        if (studio.floor) spec.ground = true;
+        if (studio.finish !== "original") spec.material = studio.finish;
+        if (studio.parts.some(([, value]) => value !== "inherit"))
+          throw Error(
+            "Clear per-part finishes or save a viewer project. JSON supports assembly finishes.",
+          );
+        if (studio.light === "hdri")
+          throw Error("Switch from HDR to studio lighting or save a viewer project.");
+        if (studio.angle !== 0 || studio.strength !== 1 || studio.ev !== 0)
+          throw Error(
+            "Reset rotation, environment strength and exposure before exporting native JSON.",
+          );
+        if (studio.light !== "original") {
+          spec.studio =
+            { strips: "strip", warm: "softbox", "film-softbox": "softbox" }[studio.light] ??
+            studio.light;
+          if (["warm", "softbox", "strips"].includes(studio.light))
+            notices.add("Viewer lights were mapped to native studio presets.");
+        }
+        Object.assign(spec, this.#motion(entry));
+        return spec;
+      } catch (error) {
+        throw Error("Shot " + (entry.index + 1) + ". " + (error.message ?? error));
+      }
+    });
+    if (grades.size > 1) throw Error("Use one tone map for the film.");
+    if (Array.from(assets.values()).reduce((sum, bytes) => sum + bytes.length, 0) > 64 << 20)
+      throw Error("Film models exceed 64 MiB in total.");
+    const document = { fps, tracks: [shots] };
+    if (grades.size) document.tone_map = [...grades][0];
+    const bytes = new TextEncoder().encode(JSON.stringify(document, null, 2) + "\n");
+    if (bytes.length > 4 << 20) throw Error("Film JSON exceeds 4 MiB. Trim long animated shots.");
+    return { bytes, assets, notices: [...notices] };
+  }
+
+  static #motion({ shot, length }) {
+    const { state } = shot.project;
+    const timeline = state.film
+      ? new FilmTimeline(state.film)
+      : state.seconds === null
+        ? new Timeline(state.track.lastFrame + 1, 24)
+        : Timeline.clip(state.clipDuration ?? state.track.lastFrame / 24);
+    const track = CameraTrack.fromObject(state.track, timeline.maxFrame);
+    const keys = [],
+      camera_keys = [];
+    // Keep only extrema and slope changes on linear runs. Bézier and
+    // geometric zoom segments are sampled at each requested output frame.
+    const push = (list, value, channels, time) => {
+      if (list.length >= 2) {
+        const a = list.at(-2),
+          b = list.at(-1);
+        const t = (b[time] - a[time]) / (value[time] - a[time]);
+        if (
+          a.ortho === b.ortho &&
+          channels.every((id) => Math.abs(a[id] + (value[id] - a[id]) * t - b[id]) < 1e-8)
+        )
+          list.pop();
+      }
+      list.push(value);
+    };
+    const channels = ["orbit", "pitch", "zoom", "pan_x", "pan_y", "roll", "aperture", "focus"];
+    const round = (x) => Number(x.toFixed(10));
+    for (let i = 0; i <= length; i++) {
+      const last = shot.last + (i === length ? 1 : 0);
+      const frame = Math.max(
+        shot.first,
+        Math.min(last, (shot.rate < 0 ? shot.last : shot.first) + i * shot.rate),
+      );
+      push(keys, [i, round(timeline.phase(frame))], [1], 0);
+      if (i === length) break;
+      const view = track.sample(frame) ?? state.camera;
+      push(
+        camera_keys,
+        {
+          frame: i,
+          orbit: round((view.yaw * 180) / Math.PI),
+          pitch: round((view.pitch * 180) / Math.PI),
+          zoom: round(view.zoom),
+          pan_x: round(view.panX / 100),
+          pan_y: round(view.panY / 100),
+          roll: round(view.roll),
+          ortho: view.ortho,
+          aperture: round(view.aperture / 100),
+          focus: round(view.focus / 100),
+        },
+        channels,
+        "frame",
+      );
+    }
+    if (
+      camera_keys.length === 2 &&
+      channels.every((id) => camera_keys[0][id] === camera_keys[1][id]) &&
+      camera_keys[0].ortho === camera_keys[1].ortho
+    )
+      camera_keys.pop();
+    if (camera_keys.length > 2048 || keys.length > 8192)
+      throw Error("Split this shot before export. It exceeds the camera or motion key limit.");
+    if (keys.length === 2 && keys[0][1] === 0 && keys[1][1] === 1) return { camera_keys };
+    return { camera_keys, keys };
+  }
+}
+
+// ZIP "store" keeps models byte-for-byte identical. Entries are flat,
+// unique portable names from FilmProject.write. CRCs cover each file.
+function filmArchive({ bytes, assets }) {
+  const files = [["film.json", bytes], ...assets];
+  const contents = [],
+    directory = [];
+  let offset = 0,
+    directorySize = 0;
+  for (const [name, data] of files) {
+    const path = new TextEncoder().encode(name);
+    const header = new Uint8Array(30 + path.length);
+    const local = new DataView(header.buffer);
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x800, true);
+    local.setUint16(12, 33, true);
+    local.setUint32(14, ViewerProject.checksum([data]), true);
+    local.setUint32(18, data.length, true);
+    local.setUint32(22, data.length, true);
+    local.setUint16(26, path.length, true);
+    header.set(path, 30);
+    contents.push(header, data);
+    const entry = new Uint8Array(46 + path.length);
+    const record = new DataView(entry.buffer);
+    record.setUint32(0, 0x02014b50, true);
+    record.setUint16(4, 20, true);
+    entry.set(header.subarray(4, 30), 6);
+    record.setUint32(42, offset, true);
+    entry.set(path, 46);
+    directory.push(entry);
+    directorySize += entry.length;
+    offset += header.length + data.length;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, directorySize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...contents, ...directory, end], { type: "application/zip" });
+}

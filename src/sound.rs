@@ -1,4 +1,5 @@
 //! Frame-timed project audio backed by the Rust timeline mixer.
+mod routing;
 mod sampler;
 mod sidechain;
 
@@ -8,6 +9,7 @@ use ironshot::{
     animation::FrameRate,
     edit::{Clip, Fades, Pcm, Timeline, Track},
 };
+pub use routing::Mix;
 use sampler::{Trigger, Voice};
 use serde::Deserialize;
 use sidechain::{Duck, Sidechain};
@@ -30,7 +32,7 @@ fn gain(db: f32) -> Result<f32> {
     Ok(10_f32.powf(db / 20.))
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Strip {
     input: PathBuf,
@@ -40,6 +42,11 @@ pub struct Strip {
     offset: f64,
     #[serde(default)]
     gain_db: f32,
+    bus: Option<String>,
+    #[serde(default)]
+    gain_keys: Vec<(u32, f32)>,
+    #[serde(default)]
+    pan_keys: Vec<(u32, f32)>,
     pan: Option<f32>,
     bpm: Option<f64>,
     triggers: Option<Vec<Trigger>>,
@@ -124,11 +131,17 @@ struct Mixer {
     timeline: Timeline,
     voices: Vec<Voice>,
     buffers: Vec<Vec<[f32; 2]>>,
+    destinations: Vec<usize>,
 }
 
 impl Mixer {
-    fn sample(&self, index: u64, duck: &mut [Option<Sidechain>]) -> Result<[f32; 2]> {
-        let mut output = [0.; 2];
+    fn sample(
+        &self,
+        index: u64,
+        duck: &mut [Option<Sidechain>],
+        inputs: &mut [[f32; 2]],
+    ) -> Result<()> {
+        inputs.fill([0.; 2]);
         for track in &self.timeline.tracks {
             for sample in track.audio_samples(index, RATE)? {
                 let value = self.voices[sample.source].read(&self.buffers, index, sample);
@@ -136,34 +149,58 @@ impl Mixer {
                     Some(sidechain) => sidechain.gain(index, self)?,
                     None => 1.,
                 };
+                let output = &mut inputs[self.destinations[sample.source]];
                 output[0] += value[0] * level;
                 output[1] += value[1] * level;
             }
         }
-        ensure!(
-            output.iter().all(|v| v.is_finite()),
-            "nonfinite mix at sample {index}"
-        );
-        Ok(output)
+        Ok(())
     }
 }
 
 pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> Result<()> {
     let rate = FrameRate::new(args.fps, 1)?;
-    let root = args
-        .project
-        .as_deref()
-        .and_then(Path::parent)
-        .context("project location")?;
+    let direct;
+    let (root, tracks) = if args.sound.is_empty() {
+        let end = args
+            .at
+            .checked_add(args.frames)
+            .context("audio range overflow")?;
+        direct = args
+            .audio
+            .iter()
+            .map(|input| {
+                vec![Strip {
+                    input: input.clone(),
+                    end,
+                    ..Default::default()
+                }]
+            })
+            .collect::<Vec<_>>();
+        (Path::new(""), &direct)
+    } else {
+        let base = args
+            .project
+            .as_deref()
+            .and_then(Path::parent)
+            .context("project location")?;
+        (base, &args.sound)
+    };
+    let passthrough = Mix::default();
+    let spec = args.sound_mix.as_ref().unwrap_or(&passthrough);
+    let begin = spec.begin(start, tracks, args.fps);
+    let mut routing = spec.compile(args.fps, tracks.len(), begin)?;
     let mut buffers = Vec::new();
+    let mut destinations = Vec::new();
     let mut timeline = Timeline::default();
     let mut voices = Vec::new();
     let mut duck = Vec::new();
     let mut ids = HashMap::new();
     let mut budget = 512 * 1024 * 1024 / 8;
-    for (track_id, playlist) in args.sound.iter().enumerate() {
+    for (track_id, playlist) in tracks.iter().enumerate() {
         let mut track = Track::default();
         for strip in playlist {
+            destinations.push(routing.destination(track_id, strip)?);
             let path = root.join(&strip.input);
             let key = path
                 .canonicalize()
@@ -223,11 +260,19 @@ pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> 
         timeline,
         voices,
         buffers,
+        destinations,
     };
     let mut writer = BufWriter::new(File::create(dest)?);
-    for index in start..start + count {
-        for value in mixer.sample(index, &mut duck)? {
-            writer.write_all(&value.to_le_bytes())?;
+    // Reconstruct envelopes and feedback tails before an extracted range.
+    for index in begin..start + count {
+        mixer.sample(index, &mut duck, &mut routing.inputs)?;
+        let output = routing
+            .output()
+            .with_context(|| format!("mixing sample {index}"))?;
+        if index >= start {
+            for value in output {
+                writer.write_all(&value.to_le_bytes())?;
+            }
         }
     }
     writer.flush()?;

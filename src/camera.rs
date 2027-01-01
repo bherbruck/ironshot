@@ -3,11 +3,13 @@
 
 use std::f32::consts::PI;
 
-use glam::camera::rh::{proj::directx, view};
+use glam::camera::rh::{proj::directx, view as rh_view};
 use glam::{Mat4, Quat, Vec2, Vec3};
 
 mod crane;
+pub(crate) mod view;
 pub use crane::{Crane, crane_spring, crane_travel};
+pub use view::{Framing, View, bearing_view};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Projection {
@@ -259,7 +261,7 @@ impl Camera {
                 directx::orthographic(-x, x, -y, y, self.near, self.far)
             }
         };
-        projection * view::look_at_mat4(self.eye, self.target, self.up.normalize())
+        projection * rh_view::look_at_mat4(self.eye, self.target, self.up.normalize())
     }
 
     /// Precompute the basis once per frame for primary rays and object picking.

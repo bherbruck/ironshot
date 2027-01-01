@@ -58,6 +58,7 @@ pub mod import;
 pub mod master;
 pub mod nature;
 pub mod nodes;
+pub mod planetary;
 pub mod post;
 pub mod product;
 #[cfg(feature = "cli")]
@@ -81,7 +82,7 @@ pub use glam;
 pub use raster::Rasterizer;
 pub use renderer::{FramePlanes, RenderError, Renderer};
 pub use scene::{Instance, Mesh, MeshError, Scene, SceneError, Transform};
-pub use shading::{DirectionalLight, Lighting, Material, Studio, ToneMap};
+pub use shading::{AlphaMode, DirectionalLight, Lighting, Material, Studio, ToneMap};
 pub use trace::PathTracer;
 
 #[cfg(all(feature = "browser", any(target_arch = "wasm32", test)))]

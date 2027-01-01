@@ -2,6 +2,7 @@
 //! Common affine relations preserve source images and sampler semantics.
 //! Independent layouts need a new parameterization (see atlas).
 mod atlas;
+mod colors;
 
 use super::{
     ImportError::{self, Invalid},
@@ -11,7 +12,7 @@ use super::{
     scene,
 };
 use crate::texture::{TextureMap, TextureSet};
-use glam::{Affine2, DMat2, Mat2, Vec2};
+use glam::{Affine2, DMat2, Mat2, Vec2, Vec4};
 use gltf::{Primitive, Semantic, accessor::Dimensions};
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
@@ -34,6 +35,7 @@ pub(super) struct Channels {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    Base,
     Color,
     Data,
     Normal,
@@ -63,7 +65,7 @@ impl Channels {
     fn bindings(self, maps: &mut TextureSet) -> impl Iterator<Item = (u32, &mut TextureMap, Kind)> {
         [
             (self.normal, &mut maps.normal, Kind::Normal),
-            (self.base, &mut maps.base_color, Kind::Color),
+            (self.base, &mut maps.base_color, Kind::Base),
             (self.metal, &mut maps.metallic_roughness, Kind::Data),
             (self.emission, &mut maps.emission, Kind::Color),
             (self.transmission, &mut maps.transmission, Kind::Data),
@@ -75,7 +77,8 @@ impl Channels {
 
 pub(super) struct Binding {
     pub mesh: Arc<Mesh>,
-    pub maps: Arc<TextureSet>,
+    pub maps: Option<Arc<TextureSet>>,
+    pub factor: Vec4,
     pub layout: Option<Layout>,
 }
 
@@ -84,15 +87,30 @@ type Coordinates<'a> = BTreeMap<u32, Cow<'a, [Vec2]>>;
 pub(super) fn resolve(
     primitive: &Primitive<'_>,
     mesh: &Arc<Mesh>,
-    channels: Channels,
-    textures: &TextureSet,
+    source: &SourceMaps,
     buffers: &[Vec<u8>],
     images: &mut Maps<'_>,
     budget: &mut Budget,
 ) -> Result<Binding, ImportError> {
+    let channels = source.channels;
+    let count = mesh.positions().len();
+    let (factor, colors) = match colors::read(primitive, count, buffers, budget)? {
+        colors::Colors::Uniform(factor) if !channels.mixed() => {
+            return Ok(Binding {
+                mesh: mesh.clone(),
+                maps: source.maps.clone(),
+                factor,
+                layout: None,
+            });
+        }
+        colors::Colors::Uniform(factor) => (factor, None),
+        colors::Colors::Varying(values) => (Vec4::ONE, Some(values)),
+    };
     let primary = channels.primary();
-    let base = mesh.uvs().ok_or(ImportError::MissingUv(primary))?;
-    let mut coords = Coordinates::from([(primary, Cow::Borrowed(base))]);
+    let mut coords = Coordinates::new();
+    if let Some(base) = mesh.uvs() {
+        coords.insert(primary, Cow::Borrowed(base));
+    }
     let reader = primitive.reader(|buffer| Some(buffers[buffer.index()].as_slice()));
     for set in channels.indices() {
         if coords.contains_key(&set) {
@@ -102,10 +120,10 @@ pub(super) fn resolve(
             .get(&Semantic::TexCoords(set))
             .ok_or(ImportError::MissingUv(set))?;
         scene::stream(&accessor, Dimensions::Vec2)?;
-        if accessor.count() != base.len() {
+        if accessor.count() != count {
             return Err(Invalid("glTF UV and vertex counts disagree"));
         }
-        budget.bytes(base.len(), size_of::<Vec2>())?;
+        budget.bytes(count, size_of::<Vec2>())?;
         let uv: Vec<_> = reader
             .read_tex_coords(set)
             .ok_or(ImportError::MissingUv(set))?
@@ -118,6 +136,19 @@ pub(super) fn resolve(
         coords.insert(set, Cow::Owned(uv));
     }
 
+    let textures = source.maps.as_deref().cloned().unwrap_or_default();
+    if let Some(colors) = colors {
+        return atlas::bake(
+            mesh,
+            channels,
+            textures,
+            &coords,
+            Some(&colors),
+            images,
+            budget,
+        );
+    }
+    let base = mesh.uvs().ok_or(ImportError::MissingUv(primary))?;
     let mut maps = textures.clone();
     let exact = channels.bindings(&mut maps).all(|(set, map, _)| {
         if set == primary {
@@ -145,11 +176,14 @@ pub(super) fn resolve(
     if exact {
         return Ok(Binding {
             mesh: mesh.clone(),
-            maps: Arc::new(maps),
+            maps: Some(Arc::new(maps)),
+            factor,
             layout: None,
         });
     }
-    atlas::bake(mesh, channels, textures.clone(), &coords, images, budget)
+    let mut binding = atlas::bake(mesh, channels, textures, &coords, None, images, budget)?;
+    binding.factor = factor;
+    Ok(binding)
 }
 
 // Construct a well-conditioned reference triangle spanning the UV stream,

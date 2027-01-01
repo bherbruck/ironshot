@@ -5,12 +5,28 @@ use super::{dielectric, radiance_valid, slope, srgb};
 use glam::{Vec2, Vec3};
 use std::f32::consts::FRAC_1_PI;
 
+/// How the product of base-color alpha and material opacity covers a surface.
+/// Refraction through the covered portion is controlled by transmission.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AlphaMode {
+    /// Ignore the alpha channel, including zero texels.
+    #[default]
+    Opaque,
+    /// Keep a fragment exactly when its opacity reaches the cutoff.
+    Mask { cutoff: f32 },
+    /// Fractional coverage, independent of the dielectric model.
+    Blend,
+}
+
 /// Surface parameters shared by the preview and path tracer.
 /// Colors are linear RGB. Set `tangent` in world coordinates for brushed finishes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     /// RGB reflectance in [0, 1]. For a metal, the normal-incidence tint.
     pub albedo: Vec3,
+    /// Linear base-color alpha multiplier, in [0, 1].
+    pub opacity: f32,
+    pub alpha_mode: AlphaMode,
     /// Perceptual roughness in [0, 1].
     pub roughness: f32,
     pub metallic: f32,
@@ -52,6 +68,8 @@ impl Default for Material {
     fn default() -> Self {
         Self {
             albedo: Vec3::splat(0.5),
+            opacity: 1.0,
+            alpha_mode: AlphaMode::Opaque,
             roughness: 0.55,
             metallic: 0.0,
             emission: Vec3::ZERO,
@@ -72,6 +90,16 @@ impl Default for Material {
 }
 
 impl Material {
+    /// Effective coverage for a sampled linear alpha. Pass 1 without a map.
+    #[inline]
+    pub fn coverage(&self, texture_alpha: f32) -> f32 {
+        match self.alpha_mode {
+            AlphaMode::Opaque => 1.,
+            AlphaMode::Mask { cutoff } => f32::from(self.opacity * texture_alpha >= cutoff),
+            AlphaMode::Blend => (self.opacity * texture_alpha).clamp(0., 1.),
+        }
+    }
+
     /// Make a default dielectric from an 8-bit sRGB swatch.
     pub fn srgb(rgb: [u8; 3]) -> Self {
         Self {
@@ -157,6 +185,8 @@ impl Material {
 
     pub fn is_valid(&self) -> bool {
         radiance_valid(self.albedo)
+            && (0.0..=1.0).contains(&self.opacity)
+            && !matches!(self.alpha_mode, AlphaMode::Mask { cutoff } if !cutoff.is_finite() || cutoff < 0.)
             && self.albedo.max_element() <= 1.0
             && radiance_valid(self.emission)
             && radiance_valid(self.absorption)

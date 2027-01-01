@@ -37,6 +37,27 @@ impl Player {
         Ok(())
     }
 
+    pub fn open_film(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        scene: Option<usize>,
+        clip: Option<usize>,
+        variant: Option<usize>,
+    ) -> Result<(), JsValue> {
+        let model = super::model::open(
+            name,
+            bytes,
+            scene,
+            super::model::Playback::Film { clip, variant },
+        )?;
+        self.shot = Shot::from_model(model)?;
+        Ok(())
+    }
+    pub fn film_settings(&mut self, world: bool, z_up: bool, grade: &str) -> Result<(), JsValue> {
+        self.shot.film_settings(world, z_up, grade)?;
+        Ok(())
+    }
     pub fn scene_index(&self) -> Option<usize> {
         self.shot.rig.scene
     }

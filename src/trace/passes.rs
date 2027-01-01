@@ -41,12 +41,15 @@ pub struct Surface {
     /// Displacement to the previous and next poses in pixels, positive Y down.
     pub previous: Vec2,
     pub next: Vec2,
-    /// Whether each corresponding point projects in front of its camera.
+    /// Whether the corresponding point has positive coverage and projects
+    /// in front of its camera. Does not test occlusion by other objects.
     pub valid: [bool; 2],
 }
 
 /// The six largest object contributions. IDs remain exact, including when
-/// multiple objects share a pixel. Unused entries and the backdrop are zero.
+/// multiple objects share a pixel. A translucent layer contributes its
+/// opacity times the transmittance of all earlier layers. Unused entries
+/// and the backdrop are zero.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Coverage(pub [(u32, f32); 6]);
 
@@ -108,6 +111,9 @@ impl<'a> Neighbor<'a> {
     }
     fn project(&self, hit: &Hit) -> Option<Vec2> {
         let part = self.instances[hit.instance]?;
+        if part.coverage(hit.face, hit.weights) <= 0.0 {
+            return None;
+        }
         let [a, b, c] = part.mesh.indices()[hit.face].map(|i| part.mesh.positions()[i as usize]);
         let w = hit.weights;
         let p = part.transform.transform_point3(a * w.x + b * w.y + c * w.z);
@@ -143,7 +149,7 @@ impl<'a> Visibility<'a> {
         let camera = self.view.camera;
         let hit = self
             .bvh
-            .intersect(&ray, camera.near / f, camera.far / f, false)?;
+            .front(self.view.scene, &ray, camera.near / f, camera.far / f)?;
         Some((ray, hit))
     }
 
@@ -277,7 +283,7 @@ impl Passes {
                     *surface = view
                         .surface(corner + scale * 0.5, dimensions, &neighbors)
                         .unwrap_or_default();
-                    if samples == 1 && taps.is_empty() {
+                    if samples == 1 && taps.is_empty() && !view.bvh.has_alpha {
                         if surface.part != 0 {
                             coverage.0[0] = (surface.part, 1.);
                         }
@@ -297,14 +303,30 @@ impl Passes {
                             } else {
                                 Vec2::ZERO
                             };
-                            let Some((_, hit)) = pose.hit(corner + offset * scale, disk) else {
+                            let Some((ray, hit)) = pose.hit(corner + offset * scale, disk) else {
                                 continue;
                             };
-                            let part = pose.view.scene.instances[hit.instance].id;
-                            if let Some(entry) = counts.iter_mut().find(|e| e.0 == part) {
-                                entry.1 += weight;
-                            } else {
-                                counts.push((part, weight));
+                            let scene = pose.view.scene;
+                            let mut add = |h: &Hit, amount: f32| {
+                                let part = scene.instances[h.instance].id;
+                                if let Some(entry) = counts.iter_mut().find(|e| e.0 == part) {
+                                    entry.1 += amount;
+                                } else {
+                                    counts.push((part, amount));
+                                }
+                            };
+                            if !pose.bvh.has_alpha {
+                                add(&hit, weight);
+                                continue;
+                            }
+                            let far = pose.view.camera.far / ray.direction.dot(pose.forward);
+                            let mut remaining = weight;
+                            for (h, alpha) in pose.bvh.layers(scene, &ray, Some(hit), far) {
+                                add(&h, remaining * alpha);
+                                remaining *= 1.0 - alpha;
+                                if remaining <= 0.0 {
+                                    break;
+                                }
                             }
                         }
                     }

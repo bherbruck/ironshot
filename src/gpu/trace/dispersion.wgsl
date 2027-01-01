@@ -26,14 +26,14 @@ fn index_at(m:Material,delta:f32)->f32 {
     return max(1.,m.surface.x+m.medium.w*delta);
 }
 
-fn path(start:Ray)->vec3f {
-    let first=primary_hit(start);
+fn path(start:Ray,first:Hit)->vec3f {
     let cursor=dimension;
     var rgb=vec3f(0.);
     for (var band=0u;band<3u;band++) {
         // Reuse the same camera ray, first intersection and random choices.
         // Replay green and blue only if red found a dispersive interface.
         dimension=cursor;
+        if ALPHA {ray_number=1u;}
         let sample=trace_band(start,first,band);
         if !DISPERSION || !sample.dispersed {return sample.color;}
         rgb[band]=sample.color[band];

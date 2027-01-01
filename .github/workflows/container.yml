@@ -3,10 +3,10 @@ name: Publish container
 on:
   push:
     branches: [main]
-    # Documentation and comparison images are outside the Docker build context.
+    # The CLI embeds the guides from docs/*.md.
     paths-ignore:
       - README.md
-      - 'docs/**'
+      - 'docs/compare/**'
     tags: ['v*']
   workflow_dispatch:
 

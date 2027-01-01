@@ -226,9 +226,20 @@ pub struct Sample {
     sub_ns: f64,
 }
 
+/// Picture transition on the incoming clip. Audio continues to use the
+/// overlap and gain envelope, independently of the picture effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    Cut,
+    Dissolve,
+    Wipe,
+    Black,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Track {
     clips: Vec<Clip>,
+    transitions: Vec<Option<(Transition, Duration)>>,
 }
 
 impl Track {
@@ -238,6 +249,25 @@ impl Track {
 
     /// Append a clip in timeline order. At most two sources may overlap.
     pub fn push(&mut self, clip: Clip) -> Result<(), EditError> {
+        self.insert(clip, None)
+    }
+
+    /// Give each of N overlapping output frames an interior transition
+    /// weight, 1/(N+1) through N/(N+1). Adjacent clips remain a cut.
+    pub fn push_with_transition(
+        &mut self,
+        clip: Clip,
+        transition: Transition,
+        rate: crate::animation::FrameRate,
+    ) -> Result<(), EditError> {
+        self.insert(clip, Some((transition, rate.time(1))))
+    }
+
+    fn insert(
+        &mut self,
+        clip: Clip,
+        transition: Option<(Transition, Duration)>,
+    ) -> Result<(), EditError> {
         clip.validate()?;
         let n = self.clips.len();
         if self.clips.last().is_some_and(|last| {
@@ -247,7 +277,31 @@ impl Track {
             return Err(EditError::Overlap);
         }
         self.clips.push(clip);
+        self.transitions.push(transition);
         Ok(())
+    }
+
+    // A spatial wipe cannot be represented by a scalar opacity. Supply
+    // unfaded overlap weights and apply the effect during compositing.
+    fn picture(&self, time: Duration) -> ([Option<Sample>; 2], Option<(Transition, f32)>) {
+        let next = self.clips.partition_point(|clip| clip.span.start <= time);
+        if next >= 2
+            && let Some((effect, step)) = self.transitions[next - 1]
+        {
+            let a = &self.clips[next - 2];
+            let b = &self.clips[next - 1];
+            if time < a.span.end {
+                let second = Some(b.sample(time, 0., 1.));
+                if effect == Transition::Cut {
+                    return ([second, None], None);
+                }
+                let t = ((time - b.span.start) + step)
+                    .div_duration_f64((a.span.end - b.span.start) + step)
+                    as f32;
+                return ([Some(a.sample(time, 0., 1.)), second], Some((effect, t)));
+            }
+        }
+        (self.active(time, 0.), None)
     }
 
     /// Resolve a gap, one clip, or a dissolving pair in logarithmic time.
@@ -388,7 +442,11 @@ impl Timeline {
         out.faces.fill(0);
         out.depth.fill(f32::INFINITY);
         for track in &self.tracks {
-            let mut visible = track.samples(time).filter(|s| s.opacity > 0.0);
+            let (pair, transition) = track.picture(time);
+            let mut visible = pair
+                .into_iter()
+                .flatten()
+                .filter(|s| transition.is_some() || s.opacity > 0.0);
             let mut load = |s: Sample| {
                 let f = source(s.source, s.time).ok_or(EditError::Source(s.source))?;
                 if f.width != out.width || f.height != out.height {
@@ -405,7 +463,7 @@ impl Timeline {
             let (mut layer, opacity) = load(first)?;
             if let Some(other) = visible.next() {
                 let (next, weight) = load(other)?;
-                dissolve(&mut layer, opacity, &next, weight);
+                dissolve(&mut layer, opacity, &next, weight, transition);
             } else if opacity < 1.0 {
                 for a in layer.rgba.iter_mut().skip(3).step_by(4) {
                     *a = (f32::from(*a) * opacity).round() as u8;
@@ -419,17 +477,33 @@ impl Timeline {
 
 // Crossfade in premultiplied linear RGB before compositing this track over
 // lower tracks. A dissolve between two opaque shots remains opaque.
-fn dissolve(a: &mut Frame, wa: f32, b: &Frame, wb: f32) {
+fn dissolve(a: &mut Frame, wa: f32, b: &Frame, wb: f32, transition: Option<(Transition, f32)>) {
+    let edge = transition.map_or(0, |(_, t)| (a.width as f32 * t).round() as usize);
     for i in 0..a.linear.len() {
         let channel = 4 * i + 3;
-        let x = f32::from(a.rgba[channel]) * wa;
-        let y = f32::from(b.rgba[channel]) * wb;
-        let alpha = x + y;
+        let (p, q, black) = match transition {
+            Some((Transition::Dissolve, t)) => (1. - t, t, 0.),
+            Some((Transition::Wipe, _)) if i % a.width < edge => (0., 1., 0.),
+            Some((Transition::Wipe, _)) => (1., 0., 0.),
+            Some((Transition::Black, t)) => (
+                (1. - 2. * t).max(0.),
+                (2. * t - 1.).max(0.),
+                1. - (2. * t - 1.).abs(),
+            ),
+            _ => (1., 1., 0.),
+        };
+        let x = f32::from(a.rgba[channel]) * wa * p;
+        let y = f32::from(b.rgba[channel]) * wb * q;
+        let alpha = x + y + 255. * black;
         if alpha > 0.0 {
             a.linear[i] = a.linear[i] * (x / alpha) + b.linear[i] * (y / alpha);
         }
         a.rgba[channel] = alpha.round() as u8;
-        if y >= x {
+        if black >= 1. {
+            a.ids[i] = 0;
+            a.faces[i] = 0;
+            a.depth[i] = f32::INFINITY;
+        } else if y >= x {
             a.ids[i] = b.ids[i];
             a.faces[i] = b.faces[i];
             a.depth[i] = b.depth[i];
@@ -467,6 +541,52 @@ mod tests {
         f.faces[0] = id as u32 + 10;
         f.depth[0] = (id + 1) as f32 * 0.1;
         Some(f)
+    }
+
+    #[test]
+    fn explicit_transitions_follow_output_frames_and_carry_picking() {
+        let frame = |i: u64| ms(40 * i);
+        let rate = crate::animation::FrameRate::new(25, 1).unwrap();
+        let render = |effect, now| {
+            let mut track = Track::default();
+            track.push(Clip::new(0, ZERO..frame(6))).unwrap();
+            track
+                .push_with_transition(Clip::new(1, frame(3)..frame(10)), effect, rate)
+                .unwrap();
+            let edit = Timeline {
+                tracks: vec![track],
+            };
+            let mut out = Frame::new(4, 2).unwrap();
+            edit.composite(frame(now), &mut out, &Lighting::default(), |idx, _| {
+                let mut f = Frame::new(4, 2).ok()?;
+                f.enable_linear();
+                f.linear.fill([Vec3::X, Vec3::Y][idx]);
+                f.rgba.fill(255);
+                f.ids.fill(idx as u32 + 1);
+                f.faces.fill(idx as u32 + 5);
+                f.depth.fill((idx + 1) as f32 / 4.);
+                Some(f)
+            })
+            .unwrap();
+            out
+        };
+        let wiped = render(Transition::Wipe, 3);
+        assert_eq!(wiped.ids(), &[2, 1, 1, 1, 2, 1, 1, 1]);
+        assert_eq!(wiped.faces()[0..2], [6, 5]);
+        assert_eq!(wiped.depth()[0..2], [0.50, 0.25]);
+        let dip = render(Transition::Black, 4);
+        assert_eq!(dip.rgba[3], 255);
+        assert_eq!(dip.linear[0], Vec3::ZERO);
+        assert_eq!(dip.ids[0], 0);
+        assert_eq!(
+            render(Transition::Dissolve, 3).linear[0],
+            Vec3::new(0.75, 0.25, 0.)
+        );
+        assert_eq!(
+            render(Transition::Dissolve, 5).linear[0],
+            Vec3::new(0.25, 0.75, 0.)
+        );
+        assert_eq!(render(Transition::Cut, 3).linear[0], Vec3::Y);
     }
 
     #[test]

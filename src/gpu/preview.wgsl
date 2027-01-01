@@ -79,6 +79,7 @@ struct Fragment {
     @location(1) linear: vec4f,
     @location(2) keys: vec2u,
 }
+override ALPHA:bool=false;
 @fragment
 fn fragment(v: Vertex) -> Fragment {
     let obj = objects[v.index];
@@ -94,9 +95,12 @@ fn fragment(v: Vertex) -> Fragment {
     if dot(v.normal,v.normal) == 0. || dot(n,view) <= 0. { n = geom; }
     var m = obj.material;
     var transmission = bitcast<f32>(obj.keys.w);
+    var texture_alpha=1.;
     let maps = obj.keys.y;
     if maps != 0u {
-        let albedo = sample_map(atlas[maps], v.uv, true);
+        let base=sample_rgba(atlas[maps],v.uv,true);
+        let albedo=base.rgb;
+        texture_alpha=base.a;
         let mr = sample_map(atlas[maps+1u], v.uv, false);
         let emission = sample_map(atlas[maps+2u], v.uv, true);
         m.albedo *= vec4f(albedo, mr.b);
@@ -107,6 +111,27 @@ fn fragment(v: Vertex) -> Fragment {
             n = surface_normal(n, v, dx, dy, du, dv, normal_map, bitcast<f32>(atlas[maps+5u]));
         }
     }
+    if ALPHA {
+        let opacity=coverage(obj.normal[3].xy,texture_alpha);
+        if opacity<=0. {discard;}
+        let rgb=shade(m,n,view,transmission,v.world);
+        return Fragment(vec4f(0.),vec4f(rgb,opacity),vec2u(obj.keys.x,v.face));
+    }
     let rgb = shade(m,n,view,transmission,v.world);
     return Fragment(vec4f(grade(rgb),1.), vec4f(rgb,1.), vec2u(obj.keys.x, v.face));
+}
+
+// Fixed-function blending produces premultiplied scene-linear color.
+// Convert to straight RGB and apply exposure and tone mapping just once.
+@group(0) @binding(4) var layers:texture_2d<f32>;
+@vertex fn fullscreen(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+    let uv=vec2f(f32((i<<1u)&2u),f32(i&2u));
+    return vec4f(uv*2.-vec2f(1.),0.,1.);
+}
+struct Display { @location(0) color:vec4f, @location(1) linear:vec4f }
+@fragment fn composite(@builtin(position) p:vec4f)->Display {
+    let value=textureLoad(layers,vec2i(p.xy),0);
+    if value.a==0. {return Display(vec4f(0.),vec4f(0.));}
+    let rgb=value.rgb/value.a;
+    return Display(vec4f(grade(rgb),value.a),vec4f(rgb,value.a));
 }

@@ -1,11 +1,12 @@
 use super::{Collider, HairError, Quat, Root, Settings, StrandPoint, Vec3};
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Particle {
-    rest: Vec3,
-    previous: Vec3,
-    velocity: Vec3,
-    length: f32,
+pub(super) struct Particle {
+    pub(super) rest: Vec3,
+    pub(super) previous: Vec3,
+    pub(super) velocity: Vec3,
+    pub(super) length: f32,
+    pub(super) repair: Vec3,
     ratio: f32,
     bend: Vec3,
     lambda: Vec3,
@@ -26,7 +27,7 @@ impl Particle {
 pub(super) struct Guide {
     pub(super) points: Vec<StrandPoint>,
     pub(super) root: Root,
-    particles: Vec<Particle>,
+    pub(super) particles: Vec<Particle>,
 }
 
 impl Guide {
@@ -213,58 +214,113 @@ impl<'a> Solver<'a> {
         }
     }
 
-    pub(super) fn advance(&self, guide: &mut Guide, target: Root) -> Result<(), HairError> {
+    pub(super) fn advance(
+        &self,
+        guides: &mut [Guide],
+        targets: Option<&[Root]>,
+        clumps: &mut [super::clump::Bundle],
+        contacts: Option<super::FiberContacts>,
+        scratch: &mut super::contact::Workspace,
+    ) -> Result<super::ContactStats, HairError> {
         let s = self.settings;
-        let start = guide.root;
-        let dt = self.dt;
+        let dt2 = self.dt * self.dt;
+        let mut stats = super::ContactStats::default();
+        // All fibres must reach the same time before projecting a pair.
         for step in 1..=s.substeps {
-            let t = f32::from(step) / f32::from(s.substeps);
-            guide.root = if step == s.substeps || target == start {
-                target
-            } else {
-                Root {
-                    position: start.position.lerp(target.position, t),
-                    rotation: start.rotation.slerp(target.rotation, t),
-                }
-            };
-            // Read old tangents tip first so all forces use the same pose.
-            for i in (1..guide.points.len()).rev() {
-                let point = &mut guide.points[i];
-                let particle = &mut guide.particles[i];
-                particle.previous = point.position;
-                particle.lambda = Vec3::ZERO;
-                particle.contact = Vec3::ZERO;
-                let tangent =
-                    (particle.previous - guide.points[i - 1].position).normalize_or_zero();
-                let relative = particle.velocity - s.wind;
-                let axial = tangent * relative.dot(tangent);
-                let velocity =
-                    s.wind + relative * self.transverse + axial * (self.axial - self.transverse);
-                guide.points[i].position += (velocity * self.damping + s.gravity * dt) * dt;
+            for (i, guide) in guides.iter_mut().enumerate() {
+                let start = scratch.roots[i];
+                self.predict(guide, step, start, targets.map_or(start, |roots| roots[i]));
             }
-            guide.points[0].position = guide.root.position;
+            for clump in clumps.iter_mut() {
+                clump.reset();
+            }
+            if contacts.is_some() {
+                scratch.build(guides)?;
+            }
             for j in 0..s.iterations {
-                guide.bend(
-                    guide.root.rotation,
-                    s.root_compliance / (dt * dt),
-                    s.bend_compliance / (dt * dt),
-                );
-                guide.constrain(self.colliders, j + 1 == s.iterations);
-            }
-            for (i, particle) in guide.particles.iter_mut().enumerate().skip(1) {
-                let mut v = (guide.points[i].position - particle.previous) / dt;
-                if let Some(n) = particle.contact.try_normalize() {
-                    let speed = n.dot(v);
-                    let tangent = v - n * speed;
-                    let slip = tangent.length();
-                    let friction = s.friction * particle.contact.length() / dt;
-                    v = n * speed.max(0.) + tangent.normalize_or_zero() * (slip - friction).max(0.);
+                let last = j + 1 == s.iterations;
+                for guide in guides.iter_mut() {
+                    guide.bend(
+                        guide.root.rotation,
+                        s.root_compliance / dt2,
+                        s.bend_compliance / dt2,
+                    );
                 }
-                if !v.is_finite() || guide.points[i].position == guide.points[i - 1].position {
-                    return Err(HairError::Diverged);
+                for clump in clumps.iter_mut() {
+                    clump.project(guides, dt2, contacts.map_or(0., |c| c.gap));
                 }
-                particle.velocity = v;
+                for guide in guides.iter_mut() {
+                    guide.constrain(self.colliders, last && contacts.is_none());
+                }
+                if let Some(options) = contacts {
+                    scratch.project(guides, options, &mut stats)?;
+                }
             }
+            if let Some(options) = contacts {
+                // Keep the final span lengths exact. Revisit contacts after
+                // the first root-to-tip projection changes neighbouring spans.
+                for guide in guides.iter_mut() {
+                    guide.constrain(self.colliders, true);
+                }
+                scratch.project(guides, options, &mut stats)?;
+                for guide in guides.iter_mut() {
+                    guide.constrain(self.colliders, true);
+                }
+            }
+            for guide in guides.iter_mut() {
+                self.finish(guide)?;
+            }
+        }
+        Ok(stats)
+    }
+
+    fn predict(&self, guide: &mut Guide, step: u16, start: Root, target: Root) {
+        let s = self.settings;
+        let dt = self.dt;
+        let t = f32::from(step) / f32::from(s.substeps);
+        guide.root = if step == s.substeps || target == start {
+            target
+        } else {
+            Root {
+                position: start.position.lerp(target.position, t),
+                rotation: start.rotation.slerp(target.rotation, t),
+            }
+        };
+        // Read old tangents tip first so all forces use the same pose.
+        for i in (1..guide.points.len()).rev() {
+            let point = &mut guide.points[i];
+            let particle = &mut guide.particles[i];
+            particle.previous = point.position;
+            particle.lambda = Vec3::ZERO;
+            particle.repair = Vec3::ZERO;
+            particle.contact = Vec3::ZERO;
+            let tangent = (particle.previous - guide.points[i - 1].position).normalize_or_zero();
+            let relative = particle.velocity - s.wind;
+            let axial = tangent * relative.dot(tangent);
+            let velocity =
+                s.wind + relative * self.transverse + axial * (self.axial - self.transverse);
+            guide.points[i].position += (velocity * self.damping + s.gravity * dt) * dt;
+        }
+        guide.particles[0].previous = guide.points[0].position;
+        guide.points[0].position = guide.root.position;
+    }
+
+    fn finish(&self, guide: &mut Guide) -> Result<(), HairError> {
+        let s = self.settings;
+        let dt = self.dt;
+        for (i, particle) in guide.particles.iter_mut().enumerate().skip(1) {
+            let mut v = (guide.points[i].position - particle.previous - particle.repair) / dt;
+            if let Some(n) = particle.contact.try_normalize() {
+                let speed = n.dot(v);
+                let tangent = v - n * speed;
+                let slip = tangent.length();
+                let friction = s.friction * particle.contact.length() / dt;
+                v = n * speed.max(0.) + tangent.normalize_or_zero() * (slip - friction).max(0.);
+            }
+            if !v.is_finite() || guide.points[i].position == guide.points[i - 1].position {
+                return Err(HairError::Diverged);
+            }
+            particle.velocity = v;
         }
         Ok(())
     }

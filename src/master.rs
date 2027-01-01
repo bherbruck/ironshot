@@ -1,8 +1,9 @@
-//! Offline stereo mastering for supplied 48 kHz PCM.
+//! Stereo mixing and mastering for supplied 48 kHz PCM.
 //!
 //! Each frame contains left and right floating-point samples. A magnitude
 //! of 1.0 is full scale. Decode and resample before calling this module.
-//! No operation changes the number of frames, adds latency, or synthesizes audio.
+//! Mastering preserves frame count and alignment. For automation, routing,
+//! dynamics and time-based effects, process the inputs through [`mix`] first.
 //!
 //! ```
 //! use ironshot::master::{normalize, MasterError};
@@ -14,6 +15,7 @@
 //! ```
 
 mod meter;
+pub mod mix;
 #[cfg(test)]
 mod tests;
 

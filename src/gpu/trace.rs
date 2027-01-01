@@ -16,6 +16,9 @@
 //! accounts for the solid angle of each texel, including at the poles.
 //! Visible emissive meshes are two-sided lights. Direct samples favor
 //! bright, large triangles and bright regions of their emission maps.
+//! Camera, bounce and shadow rays reject cutouts and sample fractional
+//! surface coverage. Picking always uses the nearest positive coverage.
+//! Enable [GpuPathTracer::transparent] for straight-alpha image output.
 
 mod atlas;
 mod emitters;
@@ -40,6 +43,7 @@ use world::World;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Settings {
+    transparent: bool,
     camera: Camera,
     bounces: u32,
     seed: u32,
@@ -53,7 +57,7 @@ struct Image {
 }
 
 impl Image {
-    fn new(device: &Device, size: wgpu::Extent3d) -> Result<Self, GpuError> {
+    fn new(device: &Device, size: wgpu::Extent3d, transparent: bool) -> Result<Self, GpuError> {
         let pixels = u64::from(size.width) * u64::from(size.height);
         if pixels * 16 > device.limits().max_storage_buffer_binding_size {
             return Err(GpuError::Limit("trace accumulation buffer"));
@@ -69,13 +73,21 @@ impl Image {
         Ok(Self {
             attachments: Attachments::new(device, size),
             sum: storage("Path radiance and center depth", 16),
-            picks: storage("Path center keys", 8),
+            // A transparent pass also tracks covered camera samples.
+            // Both planes share one binding to stay within WebGPU limits.
+            picks: storage(
+                "Path center keys and coverage",
+                if transparent { 16 } else { 8 },
+            ),
         })
     }
 }
 
 /// One progressive accumulator and BVH cache per viewport.
 pub struct GpuPathTracer {
+    /// Return straight-alpha color. Camera misses contribute zero coverage,
+    /// while reflections and illumination still see the environment.
+    pub transparent: bool,
     /// New paths per pixel per encode, from 1 through 4096.
     pub samples: u32,
     /// Maximum number of secondary rays per path, from 0 through 32.
@@ -218,6 +230,7 @@ impl GpuPathTracer {
             device,
             queue,
             pipelines,
+            transparent: false,
             samples,
             bounces,
             seed: 0,
@@ -301,6 +314,7 @@ impl GpuPathTracer {
             return Err(GpuError::Target.into());
         }
         let settings = Settings {
+            transparent: self.transparent,
             camera: *camera,
             seed: self.seed,
             bounces: self.bounces,
@@ -320,12 +334,11 @@ impl GpuPathTracer {
             )?);
             self.reset();
         }
-        if self
-            .image
-            .as_ref()
-            .is_none_or(|i| i.attachments.depth.size() != size)
-        {
-            self.image = Some(Image::new(&self.device, size)?);
+        if self.image.as_ref().is_none_or(|i| {
+            i.attachments.depth.size() != size
+                || (self.transparent && i.picks.size() < i.sum.size())
+        }) {
+            self.image = Some(Image::new(&self.device, size, self.transparent)?);
             self.reset();
         }
         let total = self

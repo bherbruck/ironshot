@@ -4,6 +4,7 @@ use super::{
     ImportError::{self, Invalid, Property, UnsupportedExtension},
     Instance, Material,
 };
+use crate::shading::AlphaMode;
 use glam::{Affine2, Mat3, Vec2, Vec3};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -14,6 +15,7 @@ const SPECULAR: &str = "KHR_materials_specular";
 const DISPERSION: &str = "KHR_materials_dispersion";
 const VOLUME: &str = "KHR_materials_volume";
 const TRANSFORM: &str = "KHR_texture_transform";
+const VARIANTS: &str = "KHR_materials_variants";
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct NormalTransform {
@@ -53,6 +55,7 @@ pub(super) fn requirements(names: Vec<String>) -> Result<HashSet<String>, Import
                 | DISPERSION
                 | VOLUME
                 | TRANSFORM
+                | VARIANTS
                 | "KHR_lights_punctual"
                 | "KHR_materials_transmission"
                 | "KHR_materials_ior"
@@ -63,6 +66,64 @@ pub(super) fn requirements(names: Vec<String>) -> Result<HashSet<String>, Import
         required.insert(extension);
     }
     Ok(required)
+}
+
+// Resolve the chosen material before loading any resources. Unmapped
+// primitives retain their own defaults. Each variant index may occur at
+// most once on a primitive, independently of the other primitives.
+pub(super) fn select_variant(
+    root: &mut gltf::json::Root,
+    selected: Option<usize>,
+    required: &HashSet<String>,
+) -> Result<(), ImportError> {
+    let variants = root
+        .extensions
+        .as_ref()
+        .and_then(|e| e.khr_materials_variants.as_ref());
+    let available = variants.map_or(0, |v| v.variants.len());
+    if available == 0 && (variants.is_some() || required.contains(VARIANTS)) {
+        return Err(Invalid("missing glTF material variants"));
+    }
+    if let Some(requested) = selected
+        && requested >= available
+    {
+        return Err(ImportError::Variant {
+            requested,
+            available,
+        });
+    }
+    let mut seen = HashSet::new();
+    for primitive in root.meshes.iter_mut().flat_map(|m| &mut m.primitives) {
+        let Some(extension) = primitive
+            .extensions
+            .as_ref()
+            .and_then(|e| e.khr_materials_variants.as_ref())
+        else {
+            continue;
+        };
+        if extension.mappings.is_empty()
+            || primitive
+                .material
+                .is_some_and(|m| m.value() >= root.materials.len())
+        {
+            return Err(Invalid("invalid glTF variant mapping"));
+        }
+        seen.clear();
+        for mapping in &extension.mappings {
+            if mapping.material as usize >= root.materials.len() || mapping.variants.is_empty() {
+                return Err(Invalid("invalid glTF variant material"));
+            }
+            for &index in &mapping.variants {
+                if index as usize >= available || !seen.insert(index) {
+                    return Err(Invalid("invalid or repeated glTF variant index"));
+                }
+                if Some(index as usize) == selected {
+                    primitive.material = Some(gltf::json::Index::new(mapping.material));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn read(
@@ -137,9 +198,18 @@ fn decode(
     textures: usize,
 ) -> Result<Surface, ImportError> {
     let pbr = mat.pbr_metallic_roughness();
-    let [r, g, b, _] = pbr.base_color_factor();
+    let [r, g, b, opacity] = pbr.base_color_factor();
+    let alpha_mode = match mat.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+        gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+        gltf::material::AlphaMode::Mask => AlphaMode::Mask {
+            cutoff: mat.alpha_cutoff().unwrap_or(0.5),
+        },
+    };
     let mut material = Material {
         albedo: Vec3::new(r, g, b),
+        opacity,
+        alpha_mode,
         metallic: pbr.metallic_factor(),
         roughness: pbr.roughness_factor(),
         emission: Vec3::from_array(mat.emissive_factor()) * mat.emissive_strength().unwrap_or(1.),

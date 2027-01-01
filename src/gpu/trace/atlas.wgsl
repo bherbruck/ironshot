@@ -10,7 +10,7 @@ fn mapped_normal(tri:Triangle, obj:Object, weights:vec3f, uv:vec2f, n:vec3f)->ve
     let a=tri.attributes;
     var t:vec3f;
     var b:vec3f;
-    if obj.keys.w!=0u {
+    if (obj.keys.w&1u)!=0u {
         let tangent=read_tangent(a+6u)*weights.x + read_tangent(a+10u)*weights.y + read_tangent(a+14u)*weights.z;
         t=tangent.xyz;
         b=cross(n,t)*sign(tangent.w);

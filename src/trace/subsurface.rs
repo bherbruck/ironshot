@@ -69,6 +69,11 @@ impl PreparedScene<'_> {
                 }
                 let p = ray.origin + ray.direction * hit.distance;
                 let geometric = -hit.normal;
+                // A hole in the exit coating cannot contribute a diffuse
+                // exit vertex. Integrate its coverage rather than resampling.
+                if self.bvh.has_alpha {
+                    gain *= self.scene.instances[instance].coverage(hit.face, hit.weights);
+                }
                 let smooth = -self.bvh.smooth_normal(self.scene, &hit, -ray.direction);
                 let (_, mapped) =
                     self.scene.instances[instance].surface(hit.face, hit.weights, smooth);

@@ -120,15 +120,23 @@ impl MeshCache {
         Ok(())
     }
 
+    pub(super) fn buffer(&self, mesh: &Arc<Mesh>) -> &wgpu::Buffer {
+        &self.buffers[&key(mesh)].buffer
+    }
+
     pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene) {
         // Preserve scene order and first-instance indexing, including gaps for
         // hidden parts. Only contiguous equal meshes may share a draw call.
         let mut first = 0;
-        for run in scene.instances.chunk_by(|a, b| {
-            a.visible == b.visible && (!a.visible || Arc::ptr_eq(&a.mesh, &b.mesh))
-        }) {
+        let draw = |i: &crate::Instance| {
+            i.visible && i.material.alpha_mode != crate::shading::AlphaMode::Blend
+        };
+        for run in scene
+            .instances
+            .chunk_by(|a, b| draw(a) == draw(b) && (!draw(a) || Arc::ptr_eq(&a.mesh, &b.mesh)))
+        {
             let end = first + run.len() as u32;
-            if run[0].visible {
+            if draw(&run[0]) {
                 let resident = &self.buffers[&key(&run[0].mesh)];
                 pass.set_vertex_buffer(0, resident.buffer.slice(..));
                 pass.draw(0..resident.count, first..end);

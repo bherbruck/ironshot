@@ -92,7 +92,7 @@ pub struct Body {
     pub angular_velocity: Vec3,
     /// Coefficient of Coulomb friction. Pairs use the geometric mean.
     pub friction: f32,
-    /// In [0,1]. Pairs use the larger value.
+    /// In `[0,1]`. Pairs use the larger value.
     pub restitution: f32,
     /// Hold this part fixed until the first tick at or after this time.
     pub release: Duration,

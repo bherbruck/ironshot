@@ -4,7 +4,10 @@ class ShotSequence {
   length = 0;
   entries = [];
 
-  constructor(items = []) {
+  constructor(items = [], fps = 24) {
+    if (!Number.isInteger(fps) || fps < 1 || fps > 240)
+      throw RangeError("Choose a sequence frame rate from 1 to 240 fps.");
+    this.fps = fps;
     if (!Array.isArray(items) || items.length > 32) throw RangeError("Use up to 32 shots.");
     this.items = items;
     for (const [index, shot] of items.entries()) {
@@ -58,7 +61,10 @@ class ShotSequence {
     return {
       layers: [layer(this.entries[last.index - 1]), incoming],
       transition: last.shot.transition,
-      mix: (frame - last.start + 1) / (last.mix + 1),
+      mix:
+        last.shot.nativeDissolve && last.shot.transition === "dissolve"
+          ? (frame - last.start) / last.mix
+          : (frame - last.start + 1) / (last.mix + 1),
     };
   }
 }
@@ -202,6 +208,12 @@ class SequenceEditor {
     this.$ = $;
     this.switchView = switchView;
     this.notify = notify;
+    $("filmFps").onchange = () => {
+      this.#commit(this.sequence.items, this.selected, $("filmFps").valueAsNumber, this.frame);
+    };
+    $("filmFps").onkeydown = (event) => {
+      if (event.key === "Enter") $("filmFps").blur();
+    };
     $("editSequence").onclick = () => {
       const open = $("editor").hidden;
       this.#open(open);
@@ -281,7 +293,10 @@ class SequenceEditor {
           : input.type === "number"
             ? input.valueAsNumber
             : Number(input.value);
-        this.#change({ [field]: value });
+        this.#change({
+          [field]: value,
+          ...(field === "transition" ? { nativeDissolve: false } : {}),
+        });
       };
       if (input.tagName === "INPUT")
         input.onkeydown = (event) => {
@@ -308,7 +323,14 @@ class SequenceEditor {
 
   state() {
     const { selected, frame, speed, preview } = this;
-    return { selected, frame, speed, preview, open: !this.$("editor").hidden };
+    return {
+      selected,
+      frame,
+      speed,
+      preview,
+      open: !this.$("editor").hidden,
+      fps: this.sequence.fps,
+    };
   }
 
   sourceMode() {
@@ -337,13 +359,13 @@ class SequenceEditor {
     this.#commit(items, this.selected);
   }
 
-  #commit(items, selected) {
+  #commit(items, selected, fps = this.sequence.fps, frame) {
     try {
-      const next = new ShotSequence(items);
+      const next = new ShotSequence(items, fps);
       this.#previous = { sequence: this.sequence, selected: this.selected, frame: this.frame };
       this.sequence = next;
       this.selected = selected;
-      this.frame = next.entries[selected]?.start ?? 0;
+      this.frame = frame ?? next.entries[selected]?.start ?? 0;
       this.#mode(this.preview);
     } catch (error) {
       this.notify(error);
@@ -354,6 +376,8 @@ class SequenceEditor {
   #paint() {
     const $ = this.$;
     const entry = this.sequence.entries[this.selected];
+    $("filmRate").hidden = !entry;
+    $("filmFps").value = this.sequence.fps;
     $("sourceMode").setAttribute("aria-pressed", String(!this.preview));
     $("programMode").setAttribute("aria-pressed", String(this.preview));
     $("programMode").disabled = !entry;
@@ -362,7 +386,7 @@ class SequenceEditor {
     $("loadShot").hidden = !entry || !this.preview;
     $("undoShot").disabled = !this.#previous;
     $("sequenceTime").value = entry
-      ? (this.sequence.length / 24 / Number(this.speed)).toFixed(2) + " s"
+      ? (this.sequence.length / this.sequence.fps / Number(this.speed)).toFixed(2) + " s"
       : "";
     const strip = $("strip");
     strip.replaceChildren();
@@ -409,8 +433,9 @@ class SequenceEditor {
     const layers = this.sequence.sample(frame).layers;
     const $ = this.$;
     const labels = layers.map(({ index, shot }) => index + 1 + "  " + shot.name);
-    $("programName").value = (frame / 24 / speed).toFixed(2) + " s   ·   " + labels.join("  →  ");
-    $("sequenceTime").value = (this.sequence.length / 24 / speed).toFixed(2) + " s";
+    $("programName").value =
+      (frame / this.sequence.fps / speed).toFixed(2) + " s   ·   " + labels.join("  →  ");
+    $("sequenceTime").value = (this.sequence.length / this.sequence.fps / speed).toFixed(2) + " s";
     for (const { index, start, length } of this.sequence.entries) {
       const button = $("strip").children[index];
       const active = frame >= start && frame < start + length;

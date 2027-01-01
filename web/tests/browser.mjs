@@ -751,6 +751,184 @@ try {
     await page.selectOption("#scene", "bearing");
     await page.selectOption("#scene", "local");
     assert.equal(await page.inputValue("#gltfScene"), "1");
+    const film = {
+      fps: 30,
+      tracks: [
+        [
+          {
+            start: 0,
+            end: 16,
+            orbit: [-20, 20],
+            pitch: [8, -12],
+            zoom: [1, 1.2],
+            studio: "strip",
+            keys: [
+              [0, 0],
+              [8, 0.6],
+              [16, 1],
+            ],
+          },
+          {
+            start: 12,
+            end: 28,
+            input: "gear.glb",
+            clip: 1,
+            material: "steel",
+            ground: true,
+            studio: "catalog",
+            transition: "wipe",
+            keys: [
+              [0, 1],
+              [16, 0],
+            ],
+            camera_keys: [
+              { frame: 0, zoom: 1, pan_x: -0.15 },
+              { frame: 15, zoom: 1.5, roll: 15 },
+            ],
+          },
+        ],
+      ],
+    };
+    const asset = {
+      name: "gear.glb",
+      mimeType: "model/gltf-binary",
+      buffer: animationFixture(true),
+    };
+    const filmInput = (buffer) => ({ name: "film.json", mimeType: "application/json", buffer });
+    const sourceFilm = filmInput(Buffer.from(JSON.stringify(film)));
+    await page.setInputFiles("#filmFiles", sourceFilm);
+    await page.waitForFunction(() =>
+      document.getElementById("notice").textContent.includes("Missing model gear.glb"),
+    );
+    assert.equal(await page.inputValue("#gltfScene"), "1");
+    await page.setInputFiles("#filmFiles", [sourceFilm, asset]);
+    await page.waitForFunction(() => document.getElementById("total").textContent === " / 027");
+    assert.equal(await page.locator("#strip button").count(), 2);
+    await page.locator("#seek").fill("14");
+    await page.waitForFunction(() => document.getElementById("frame").value === "014");
+    assert.equal(await page.locator("#strip [data-live]").count(), 2);
+    const cutFrame = mode === "cpu" ? await programPixels() : null;
+    await page.click("#studio summary");
+    await page.click("#filmToggle");
+    assert.equal(await page.inputValue("#filmFps"), "30");
+    await setField("#filmFps", 24);
+    assert.match(await page.textContent("#imageSize"), /24 fps/);
+    await setField("#filmFps", 30);
+    const portable = page.waitForEvent("download");
+    await page.click("#saveProject");
+    const restoredBytes = await readFile(await (await portable).path());
+    assert.ok(restoredBytes.includes(asset.buffer));
+    const nativeDownload = page.waitForEvent("download");
+    await page.click("#saveFilm");
+    const nativeBytes = await readFile(await (await nativeDownload).path());
+    const nativeDoc = JSON.parse(nativeBytes);
+    assert.equal(nativeDoc.fps, 30);
+    assert.equal(nativeDoc.tracks[0][1].input, asset.name);
+    assert.equal(nativeDoc.tracks[0][1].transition, "wipe");
+    assert.equal(nativeDoc.tracks[0][1].clip, 1);
+    assert.equal(nativeDoc.tracks[0][0].camera_space, "world");
+    await page.setInputFiles("#file", [filmInput(nativeBytes), asset]);
+    await page.waitForFunction(() => document.getElementById("frame").value === "000");
+    await page.locator("#seek").fill("14");
+    await page.waitForFunction(() => document.getElementById("frame").value === "014");
+    if (mode === "cpu")
+      assert.ok(cutFrame === (await programPixels()), "Film JSON must reproduce the imported wipe");
+    await page.click("#studio summary");
+    const zipDownload = page.waitForEvent("download");
+    await page.click("#saveBundle");
+    const zip = await readFile(await (await zipDownload).path());
+    assert.equal(zip.readUInt32LE(0), 0x04034b50);
+    assert.ok(zip.includes(asset.buffer));
+    await page.click("#deleteShot");
+    await model("portable.ironshot", restoredBytes);
+    await page.waitForFunction(() => document.getElementById("frame").value === "014");
+    if (mode === "cpu")
+      assert.ok(cutFrame === (await programPixels()), "Portable film must restore the entire edit");
+    await page.click("#strip button:last-child");
+    await page.click("#loadShot");
+    assert.equal(await page.inputValue("#clip"), "1");
+    assert.equal(await page.inputValue("#light"), "catalog");
+    assert.equal(await page.getAttribute("#seek", "max"), "15");
+    console.log("Native film", mode, nativeBytes.length, "JSON bytes", zip.length, "ZIP bytes");
+    if (mode === "cpu") {
+      // Same geometry and time. Only the selected material variant changes.
+      const model = JSON.parse(animationFixture(false));
+      model.extensionsUsed = ["KHR_materials_variants"];
+      model.extensions = {
+        KHR_materials_variants: { variants: [{ name: "Red" }, { name: "Blue" }] },
+      };
+      model.materials = [
+        [1, 0, 0],
+        [0, 0, 1],
+      ].map((color) => ({
+        emissiveFactor: color,
+        doubleSided: true,
+        pbrMetallicRoughness: { baseColorFactor: [...color, 1], metallicFactor: 0 },
+      }));
+      model.meshes[0].primitives[0].extensions = {
+        KHR_materials_variants: {
+          mappings: [
+            { material: 0, variants: [0] },
+            { material: 1, variants: [1] },
+          ],
+        },
+      };
+      const variantFilm = {
+        tracks: [
+          [0, 1].map((index) => ({
+            input: "paint.gltf",
+            gltf_variant: index,
+            start: index * 2,
+            end: index * 2 + 2,
+            clip: 0,
+            keys: [
+              [0, 0],
+              [2, 0],
+            ],
+            zoom: [1.5, 1.5],
+          })),
+        ],
+      };
+      await page.setInputFiles("#filmFiles", [
+        filmInput(Buffer.from(JSON.stringify(variantFilm))),
+        {
+          name: "paint.gltf",
+          mimeType: "model/gltf+json",
+          buffer: Buffer.from(JSON.stringify(model)),
+        },
+      ]);
+      await page.waitForFunction(() => document.getElementById("total").textContent === " / 003");
+      const dominant = async (frame) => {
+        await page.locator("#seek").fill(String(frame));
+        await page.waitForFunction(
+          (f) => Number(document.getElementById("frame").value) === f,
+          frame,
+        );
+        return page.evaluate(async () => {
+          await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+          const canvas = document.getElementById("program");
+          const data = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+          let balance = 0;
+          for (let i = 0; i < data.length; i += 16) {
+            const delta = data[i] - data[i + 2];
+            if (Math.abs(delta) > 60) balance += Math.sign(delta);
+          }
+          return balance;
+        });
+      };
+      assert.ok((await dominant(0)) > 50, "First shot uses the red variant");
+      assert.ok((await dominant(2)) < -50, "Second shot uses the blue variant");
+      await page.click("#studio summary");
+      if (await page.isHidden("#filmIO")) await page.click("#filmToggle");
+      const saveVariants = page.waitForEvent("download");
+      await page.click("#saveFilm");
+      const exported = JSON.parse(await readFile(await (await saveVariants).path()));
+      assert.deepEqual(
+        exported.tracks[0].map((shot) => shot.gltf_variant),
+        [0, 1],
+      );
+      console.log("Variant colors and native indices restored");
+    }
     assert.deepEqual(errors, []);
     await page.close();
   }

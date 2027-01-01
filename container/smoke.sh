@@ -24,6 +24,9 @@ render --at 19 --multilayer --trace 3 --lighting-passes -o layers.exr
 printf '%s\n' '{"tracks":[[{"plate":"layers.exr","exr_pass":"ViewLayer.DiffCol","start":0,"end":1}]]}' > "$tmp/grade.json"
 render --project grade.json -o composite.png
 test -s "$tmp/composite.png"
+printf '%s\n' '{"fps":25,"tracks":[[{"start":0,"end":4},{"start":2,"end":6,"demo":"planetary","transition":"wipe","camera_keys":[{"frame":0},{"frame":3,"zoom":1.3}]}]]}' > "$tmp/film.json"
+render --project film.json --at 2 --limit 3 -o edit
+test "$(find "$tmp/edit" -name '*.png' | wc -l)" -eq 3
 render --trace 4 --guide 512 -o guided.png
 test -s "$tmp/guided.png"
 render --frames 3 --exr-sequence -o passes

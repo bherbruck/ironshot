@@ -112,6 +112,11 @@ struct Args {
     /// Mix a supplied local audio track into MP4, MOV or WAV. Repeat for layers.
     #[arg(long)]
     audio: Vec<PathBuf>,
+    /// Route and process supplied audio using a JSON bus graph.
+    #[arg(long)]
+    mix: Option<PathBuf>,
+    #[arg(skip)]
+    sound_mix: Option<sound::Mix>,
     #[arg(skip)]
     sound: Vec<Vec<sound::Strip>>,
     /// Normalize supplied audio to this LUFS target with a -1 dBTP ceiling.
@@ -147,6 +152,9 @@ struct Args {
     /// Select a zero-based scene within glTF or GLB.
     #[arg(long, requires = "input")]
     gltf_scene: Option<usize>,
+    /// Select a zero-based KHR_materials_variants finish.
+    #[arg(long, requires = "input")]
+    gltf_variant: Option<usize>,
     /// Use the indexed camera in the selected glTF scene, following its animation.
     #[arg(long, requires="input", conflicts_with_all=["z_up","ortho","zoom","pitch","bake_motion"])]
     gltf_camera: Option<usize>,
@@ -280,7 +288,9 @@ fn cycles_renderer(args: &Args) -> Cycles {
 
 enum Backend {
     Cycles(Box<Cycles>),
-    Preview(Box<dyn Renderer>),
+    Preview(Rasterizer),
+    #[cfg(feature = "gpu")]
+    Gpu(Box<ironshot::gpu::GpuRenderer>),
     Cpu {
         bvh: Box<Bvh>,
         adaptive: bool,
@@ -333,7 +343,7 @@ impl Backend {
                 }
                 let gpu = GpuRenderer::headless()?;
                 eprintln!("GPU adapter: {}", gpu.adapter_name().unwrap_or("unknown"));
-                return Ok(Self::Preview(Box::new(gpu)));
+                return Ok(Self::Gpu(Box::new(gpu)));
             }
             #[cfg(not(feature = "gpu"))]
             anyhow::bail!("--gpu requires GPU support. Rebuild with --features gpu or omit --gpu");
@@ -363,11 +373,7 @@ impl Backend {
                 },
             });
         }
-        Ok(Self::Preview(Box::new(Rasterizer::default())))
-    }
-
-    fn draw(&mut self, scene: &Scene, cam: &Camera, target: &mut Frame, seed: u32) -> Result<()> {
-        self.render(scene, cam, target, seed, false).map(drop)
+        Ok(Self::Preview(Rasterizer::default()))
     }
 
     fn render(
@@ -377,15 +383,26 @@ impl Backend {
         target: &mut Frame,
         seed: u32,
         split: bool,
+        transparent: bool,
     ) -> Result<Option<LightPasses>> {
         match self {
             Self::Cycles(renderer) => {
                 renderer.settings.seed = seed;
+                renderer.settings.transparent = transparent;
                 renderer.render_frame(scene, cam, target)?;
+            }
+            Self::Preview(renderer) if transparent => {
+                renderer.render_transparent(scene, cam, target)
             }
             Self::Preview(renderer) => renderer.render_frame(scene, cam, target)?,
             #[cfg(feature = "gpu")]
+            Self::Gpu(renderer) => {
+                renderer.transparent = transparent;
+                renderer.render_frame(scene, cam, target)?;
+            }
+            #[cfg(feature = "gpu")]
             Self::Compute(renderer) => {
+                renderer.transparent = transparent;
                 renderer.seed = seed;
                 // Bound the work of each submission on desktop GPUs.
                 let requested = renderer.samples;
@@ -406,6 +423,9 @@ impl Backend {
             } => {
                 tracer.seed = seed;
                 let mut prepared = tracer.prepare_cached(scene, bvh);
+                if transparent {
+                    prepared = prepared.with_transparent_background();
+                }
                 if let Some(options) = *caustics {
                     prepared = prepared.with_caustics(options);
                 }
@@ -444,7 +464,7 @@ struct Shot {
     motion: Option<import::Motion>,
 }
 
-fn setup(args: &Args, aspect: f32) -> Result<Shot> {
+fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
     ensure!(
         args.trace > 0
             || !(args.adaptive
@@ -464,16 +484,20 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
     let (mut scene, mut motion) = match (&args.input, args.clip) {
         (Some(path), clip)
             if args.gltf_scene.is_some()
+                || args.gltf_variant.is_some()
                 || args.gltf_camera.is_some()
                 || path.extension().is_some_and(|e| {
                     e.eq_ignore_ascii_case("glb") || e.eq_ignore_ascii_case("gltf")
                 }) =>
         {
-            let loaded = import::GltfOptions {
+            let options = import::GltfOptions {
                 scene: args.gltf_scene,
                 clip,
-            }
-            .load(path)?;
+            };
+            let loaded = match args.gltf_variant {
+                Some(index) => options.load_variant(path, index)?,
+                None => options.load(path)?,
+            };
             has_lighting = loaded.has_lighting;
             if let Some(index) = args.gltf_camera {
                 let lens = loaded.cameras.get(index).with_context(|| {
@@ -499,6 +523,10 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
         }
         (Some(path), None) => (
             import::load(path).with_context(|| format!("opening {}", path.display()))?,
+            None,
+        ),
+        _ if planetary => (
+            ironshot::planetary::scene().map_err(anyhow::Error::msg)?,
             None,
         ),
         _ => (demo::scene()?, None),
@@ -557,6 +585,8 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
     .context("no visible geometry")?;
     let mut camera = if let Some(lens) = authored {
         lens
+    } else if planetary {
+        ironshot::planetary::camera(aspect)
     } else if args.input.is_some() {
         Camera::fit(lo, hi, aspect)
     } else {
@@ -736,17 +766,43 @@ fn main() -> Result<()> {
     let mut project = args
         .project
         .as_ref()
-        .map(|path| project::Edit::load(path, &args, frame.aspect()))
+        .map(|path| {
+            project::Edit::load(
+                path,
+                &args,
+                frame.aspect(),
+                matches.value_source("fps") == Some(clap::parser::ValueSource::CommandLine),
+            )
+        })
         .transpose()?;
     if let Some(edit) = &mut project {
+        args.fps = edit.fps;
         args.frames = (edit.end - args.at).min(args.limit.unwrap_or(u32::MAX));
         args.sound = std::mem::take(&mut edit.sound);
+        args.sound_mix = edit.mix.take();
     }
     ensure!(
         args.sound.is_empty() || args.audio.is_empty(),
         "use project sound tracks or --audio"
     );
     let wav = ext.eq_ignore_ascii_case("wav");
+    if let Some(path) = args.mix.as_deref() {
+        ensure!(
+            args.sound_mix.is_none(),
+            "specify project mix or --mix, not both"
+        );
+        ensure!(
+            (!args.sound.is_empty() || !args.audio.is_empty())
+                && (wav || ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov"))
+                && !args.bench,
+            "--mix requires supplied audio and WAV, MP4 or MOV output"
+        );
+        args.sound_mix = Some(sound::Mix::read(path, &args.output)?);
+    }
+    ensure!(
+        args.sound_mix.is_none() || !args.sound.is_empty() || !args.audio.is_empty(),
+        "mix requires sound tracks or --audio"
+    );
     ensure!(
         args.composite.is_none() || !(save_blend || save_glb || wav),
         "a compositing graph requires rendered output"
@@ -786,7 +842,7 @@ fn main() -> Result<()> {
         base,
         receiver,
         motion,
-    } = setup(&args, frame.aspect())?;
+    } = setup(&args, frame.aspect(), false)?;
     let pose = |scene: &mut Scene, time: Duration| -> Result<Camera> {
         let phase = (time.as_secs_f64() / period).fract() as f32;
         if let Some(clip) = &motion {
@@ -953,12 +1009,17 @@ fn main() -> Result<()> {
             if motion.is_some() {
                 scene.validate()?;
             }
-            let split = renderer.render(&scene, &cam, target, seed, args.lighting_passes)?;
+            let split = renderer.render(
+                &scene,
+                &cam,
+                target,
+                seed,
+                args.lighting_passes,
+                args.transparent,
+            )?;
             if let Some((stage, plate, id)) = &mut clean {
-                renderer.draw(stage, &cam, plate, seed)?;
+                renderer.render(stage, &cam, plate, seed, false, false)?;
                 target.shadow_matte(*id, plate)?;
-            } else if args.transparent && !args.cycles {
-                target.holdout(|id| id == 0);
             }
             if let Some(sample) = split {
                 if let Some(total) = &mut lights {

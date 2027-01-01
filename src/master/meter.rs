@@ -1,5 +1,5 @@
 //! 48 kHz implementation of ITU-R BS.1770, Annexes 1 and 2.
-//! https://www.itu.int/rec/R-REC-BS.1770-5-202311-I/en
+//! <https://www.itu.int/rec/R-REC-BS.1770-5-202311-I/en>
 
 use super::{MasterError, Meter, RATE, SLICE, validate};
 use glam::{DVec2, DVec4};

@@ -104,6 +104,7 @@ pub(super) struct World {
     pub distribution: Distribution,
     pub emitters: emitters::Table,
     pub dispersive: bool,
+    pub alpha: bool,
     pub node_count: u32,
 }
 
@@ -187,6 +188,7 @@ impl World {
         let mut triangles = Vec::new();
         let mut objects = Vec::new();
         let mut dispersive = false;
+        let mut alpha = false;
         let limit = device.limits().max_storage_buffer_binding_size as usize;
         let mut atlas = Atlas::new(limit);
         let mut emission = emitters::Builder::new(scene);
@@ -208,7 +210,20 @@ impl World {
             };
             dispersive |= cauchy_b > 0.;
             let object = objects.len() as u32;
-            let (keys, maps) = atlas.maps(inst)?;
+            let (mut keys, maps) = atlas.maps(inst)?;
+            if m.alpha_mode != crate::shading::AlphaMode::Opaque {
+                alpha = true;
+                // Preserve the tangent bit in the low lane. Opaque objects
+                // need no extra storage, even in mixed scenes.
+                let offset = atlas.offset(2)?;
+                if offset > u32::MAX / 2 {
+                    return Err(GpuError::Limit("alpha record offset"));
+                }
+                keys[3] |= offset << 1;
+                atlas
+                    .data
+                    .extend(super::super::coverage(m).map(f32::to_bits));
+            }
             objects.push(Object {
                 albedo: m.albedo.extend(m.metallic).into(),
                 emission: m.emission.extend(m.roughness).into(),
@@ -241,6 +256,12 @@ impl World {
                 });
                 if ray_query && mirrored {
                     normals[2][3] = 1.;
+                }
+                if m.alpha_mode == crate::shading::AlphaMode::Blend {
+                    // Keep the original ordinal through BVH sorting. Distinct
+                    // layers of the same labeled CAD face need independent draws.
+                    let ordinal = (i + 1) as f32;
+                    normals[2][3] = if mirrored { ordinal } else { -ordinal };
                 }
                 if m.emission.max_element() > 0. {
                     let cells = emission.push(inst, indices, 0.5 * e.cross(f).length())?;
@@ -309,6 +330,7 @@ impl World {
         Ok(Self {
             emitters,
             dispersive,
+            alpha,
             distribution,
             atlas: upload(device, "trace texture atlas", &atlas.data)?,
             dome,

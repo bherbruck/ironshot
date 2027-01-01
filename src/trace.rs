@@ -8,7 +8,10 @@
 //! of rectangular lights, HDR environments and two-sided emissive meshes.
 //! Emissive triangles block other lights and cast shadows. Analytic cards
 //! are visible in reflections and do not block other sources. Camera misses
-//! use the backdrop. Even zero-bounce renders sample direct mesh lighting.
+//! use the backdrop unless [PreparedScene::with_transparent_background]
+//! is set. [AlphaMode](crate::AlphaMode) controls surface coverage for
+//! camera, shadow and secondary rays independently of glass transmission.
+//! Even zero-bounce renders sample direct mesh lighting.
 //! At volume collisions, explicit samples of embedded mesh and rectangular
 //! lights are combined with phase-function samples.
 //!
@@ -47,7 +50,7 @@ use bvh::Ray;
 pub use bvh::{Bvh, BvhStats};
 pub use caustics::Caustics;
 use emitters::Emitters;
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec4};
 pub use guiding::Guiding;
 use rayon::{iter::Either, prelude::*};
 #[cfg(feature = "gpu")]
@@ -77,8 +80,9 @@ impl Default for PathTracer {
     }
 }
 
-/// Stop sampling a pixel once every linear RGB channel has a sufficiently
-/// small standard error. This variance estimate is a convergence heuristic
+/// Stop sampling a pixel once every linear RGB channel and, for transparent
+/// films, the alpha channel have a sufficiently small standard error.
+/// This variance estimate is a convergence heuristic
 /// for stratified samples, not a statistical confidence guarantee.
 #[derive(Clone, Copy, Debug)]
 pub struct AdaptiveSampling {
@@ -102,12 +106,12 @@ impl Default for AdaptiveSampling {
 
 #[derive(Default)]
 struct Moments {
-    mean: Vec3,
-    m2: Vec3,
+    mean: Vec4,
+    m2: Vec4,
 }
 
 impl Moments {
-    fn converged(&mut self, sample: Vec3, count: u32, options: AdaptiveSampling) -> bool {
+    fn converged(&mut self, sample: Vec4, count: u32, options: AdaptiveSampling) -> bool {
         let n = count as f32;
         let delta = sample - self.mean;
         self.mean += delta / n;
@@ -116,7 +120,7 @@ impl Moments {
             return false;
         }
         let tolerance = self.mean.abs() * options.relative_error.max(0.0)
-            + Vec3::splat(options.absolute_error.max(0.0));
+            + Vec4::splat(options.absolute_error.max(0.0));
         self.m2.cmple(tolerance * tolerance * (n * (n - 1.0))).all()
     }
 }
@@ -130,6 +134,7 @@ impl PathTracer {
             emitters: Emitters::new(scene),
             caustics: None,
             guide: None,
+            transparent: false,
             settings: *self,
         }
     }
@@ -143,6 +148,7 @@ impl PathTracer {
             emitters: Emitters::new(scene),
             caustics: None,
             guide: None,
+            transparent: false,
             settings: *self,
         }
     }
@@ -171,6 +177,7 @@ pub struct PreparedScene<'s> {
     emitters: Emitters,
     caustics: Option<Box<caustics::PhotonMap>>,
     guide: Option<Box<guiding::Guide>>,
+    transparent: bool,
     settings: PathTracer,
 }
 
@@ -179,7 +186,7 @@ pub struct Progressive<'a, 's> {
     prepared: &'a PreparedScene<'s>,
     camera: Camera,
     width: usize,
-    sums: Vec<Vec3>,
+    sums: Vec<Vec4>,
     count: u32,
 }
 
@@ -214,13 +221,22 @@ impl Progressive<'_, '_> {
 }
 
 impl<'s> PreparedScene<'s> {
+    /// Make primary camera misses transparent. The RGB planes remain
+    /// straight (unassociated), including partial surface coverage and
+    /// antialiased edges. Reflections and indirect lighting are unchanged.
+    #[must_use]
+    pub fn with_transparent_background(mut self) -> Self {
+        self.transparent = true;
+        self
+    }
+
     /// Start an independent, initially empty accumulation for this view.
     pub fn progressive(&self, camera: &Camera, frame: &Frame) -> Progressive<'_, 's> {
         Progressive {
             prepared: self,
             camera: *camera,
             width: frame.width,
-            sums: vec![Vec3::ZERO; frame.ids.len()],
+            sums: vec![Vec4::ZERO; frame.ids.len()],
             count: 0,
         }
     }
@@ -262,7 +278,7 @@ impl<'s> PreparedScene<'s> {
         frame: &mut Frame,
         range: Range<u32>,
         adaptive: Option<AdaptiveSampling>,
-        previous: Option<&mut [Vec3]>,
+        previous: Option<&mut [Vec4]>,
         lighting: Option<&mut [passes::LightSample]>,
     ) -> u64 {
         let width = frame.width;
@@ -302,7 +318,7 @@ impl<'s> PreparedScene<'s> {
                     let (origin, direction) = rays.ray(corner + scale * 0.5);
                     let center = Ray::new(origin, direction);
                     let (near, far) = clip(direction);
-                    let hit = self.bvh.intersect(&center, near, far, false);
+                    let hit = self.bvh.front(self.scene, &center, near, far);
                     (*id, *face, *depth) = match &hit {
                         Some(h) => {
                             let inst = &self.scene.instances[h.instance];
@@ -316,15 +332,16 @@ impl<'s> PreparedScene<'s> {
                         }
                         None => (0, 0, f32::INFINITY),
                     };
-                    let mut sum = prior.as_deref().copied().unwrap_or_default();
+                    let accumulated = prior.as_deref().copied().unwrap_or_default();
+                    let mut sum = accumulated.truncate();
+                    let mut opacity = accumulated.w;
                     let mut count = range.start;
                     if self.settings.samples <= 1 && camera.lens_radius == 0.0 {
-                        sum = self.path(
-                            center,
-                            hit,
-                            Sample::new(pixel, self.settings.seed, 0),
-                            lighting.as_deref_mut(),
-                        );
+                        let sample = Sample::new(pixel, self.settings.seed, 0);
+                        let (primary, alpha) =
+                            self.bvh.primary(self.scene, &center, hit, far, sample);
+                        sum = self.path(center, primary, alpha, sample, lighting.as_deref_mut());
+                        opacity = alpha;
                         count = 1;
                     } else {
                         let mut moments = Moments::default();
@@ -353,28 +370,48 @@ impl<'s> PreparedScene<'s> {
                             let (o, d) = rays.pupil(corner + scale * jitter, disk);
                             let ray = Ray::new(o, d);
                             let (near, far) = clip(d);
-                            let primary = self.bvh.intersect(&ray, near, far, false);
-                            let value = self.path(ray, primary, sample, lighting.as_deref_mut());
+                            let first = self.bvh.intersect(&ray, near, far, false);
+                            let (primary, alpha) =
+                                self.bvh.primary(self.scene, &ray, first, far, sample);
+                            let value =
+                                self.path(ray, primary, alpha, sample, lighting.as_deref_mut());
                             sum += value;
+                            if self.transparent {
+                                opacity += alpha;
+                            }
                             count += 1;
-                            if adaptive
-                                .is_some_and(|options| moments.converged(value, count, options))
-                            {
+                            if adaptive.is_some_and(|options| {
+                                moments.converged(
+                                    value.extend(if self.transparent { alpha } else { 1.0 }),
+                                    count,
+                                    options,
+                                )
+                            }) {
                                 break;
                             }
                         }
                     }
                     if let Some(s) = prior {
-                        *s = sum;
+                        *s = sum.extend(opacity);
                     }
-                    let color = sum / count as f32;
+                    // Sum associated light first, then unassociate exactly
+                    // once per pixel before tone mapping the straight color.
+                    let divisor = if self.transparent && opacity > 0.0 {
+                        opacity
+                    } else {
+                        count as f32
+                    };
+                    let color = sum / divisor;
                     if let Some(layers) = lighting {
-                        layers.scale(1.0 / count as f32);
+                        layers.scale(1.0 / divisor);
                     }
                     if let Some(out) = linear {
                         *out = color;
                     }
                     rgba.copy_from_slice(&self.scene.lighting.rgba(color));
+                    if self.transparent {
+                        rgba[3] = (opacity / count as f32 * 255.0).round() as u8;
+                    }
                     u64::from(count - range.start)
                 },
             )

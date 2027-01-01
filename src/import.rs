@@ -2,8 +2,9 @@
 //! glTF supports PNG/JPEG material maps on independent UV sets, authored tangents,
 //! transmission, IOR, volume absorption, dispersion, clearcoat and approximate
 //! anisotropy and specular factors. Positive thickness selects volume
-//! attenuation over the actual traced distance. Thickness maps, vertex colors,
-//! and alpha are ignored. Both loaders evaluate rest weights and skins.
+//! attenuation over the actual traced distance. Thickness maps are ignored.
+//! Base-color alpha, vertex colors, masks and blended surfaces use linear
+//! coverage. Both loaders evaluate rest weights and skins.
 //! Use [load_animated] for node transforms, joint motion and morph weights.
 //! [GltfOptions] selects a scene and exposes its cameras. Imported directional,
 //! point and spot lights follow their node transforms when seeking a clip.
@@ -55,6 +56,8 @@ pub enum ImportError {
     MissingUv(u32),
     #[error("glTF scene {requested} does not exist ({available} scenes available)")]
     Scene { requested: usize, available: usize },
+    #[error("glTF material variant {requested} does not exist ({available} variants available)")]
+    Variant { requested: usize, available: usize },
     #[error("glTF camera {requested} does not exist ({available} camera nodes available)")]
     Camera { requested: usize, available: usize },
     #[error("glTF clip {requested} does not exist ({available} clips available)")]
@@ -135,7 +138,7 @@ struct Parsed {
     surfaces: Vec<materials::Surface>,
 }
 
-fn parse(bytes: &[u8]) -> Result<Parsed, ImportError> {
+fn parse(bytes: &[u8], variant: Option<usize>) -> Result<Parsed, ImportError> {
     if bytes.len() > budget::SOURCE_LIMIT {
         return Err(ImportError::Invalid("glTF file is too large"));
     }
@@ -194,6 +197,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, ImportError> {
     // extensions we interpret. Check our set before inspecting resources
     // that may only be meaningful to an unsupported decoder.
     let required = materials::requirements(std::mem::take(&mut raw.extensions_required))?;
+    materials::select_variant(&mut raw, variant, &required)?;
     // Image::source assumes exactly one source and a MIME type for views.
     for image in &raw.images {
         if image.buffer_view.is_some() == image.uri.is_some()

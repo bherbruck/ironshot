@@ -61,7 +61,10 @@ fn sample_mesh(skip:u32)->MeshPoint {
     let ij=vec2u(local%side,local/side);
     let square=(vec2f(ij)+vec2f(random(),random()))/tri.nb.w;
     let w=square-0.5*min(square.x,square.y);
-    let rgb=mesh_emission(tri,w);
+    // Direct samples integrate the emitter's coverage analytically.
+    // Continuation hits have already passed the stochastic coverage test.
+    var rgb=mesh_emission(tri,w);
+    if ALPHA {rgb*=surface_coverage(tri,w);}
     let point=tri.p+tri.e*w.x+tri.f*w.y;
     return MeshPoint(point,rgb,index,lo);
 }

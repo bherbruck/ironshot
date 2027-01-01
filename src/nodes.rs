@@ -1,4 +1,4 @@
-//! Procedural materials compiled into ordinary [TextureSet] maps.
+//! Procedural materials compiled into ordinary [`TextureSet`](crate::texture::TextureSet) maps.
 //!
 //! [Signal] is a cheap, immutable handle. Clone it to share one source across
 //! multiple outputs. The baker visits each distinct node once per UV sample,
@@ -213,7 +213,7 @@ pub struct Bump {
 }
 
 /// Independent map outputs. Absent channels retain their material factors.
-/// Values are clamped to [0,1] before storage. Use the material's emission
+/// Values are clamped to `[0,1]` before storage. Use the material's emission
 /// multiplier for bright sources.
 #[derive(Clone, Debug, Default)]
 pub struct MaterialGraph {

@@ -1,16 +1,15 @@
 //! Convert absolute animation time and pointer offsets into a repeatable view.
 
-use std::f32::consts::TAU;
-
-use crate::{Camera, Projection, Scene, demo};
+use crate::{Camera, Projection, demo};
 use glam::{Quat, Vec2};
 
 /// Translation in screen widths and heights, and roll about the optical axis.
 /// Applied after orbit and zoom so framing is independent of CAD units.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Framing {
+pub struct Framing {
     pub shift: Vec2,
     pub roll: f32,
+    /// Disable automatic turntable motion for static viewer models.
     pub fixed: bool,
 }
 
@@ -35,8 +34,9 @@ impl Framing {
     }
 }
 
+/// Camera offsets from an authored, fitted or animated pose.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct View {
+pub struct View {
     pub aspect: f32,
     /// Eye rotation in radians toward screen right and screen up.
     pub yaw: f32,
@@ -45,21 +45,29 @@ pub(super) struct View {
     pub ortho: bool,
 }
 
-pub(super) fn pose(scene: &mut Scene, demo: bool, phase: f32, view: View) -> Camera {
+/// The bearing demo's camera, rotated to fill portrait viewports.
+#[must_use]
+pub fn bearing_view(aspect: f32) -> Camera {
+    if aspect < 0.91 {
+        // On portrait displays the assembly opens along the long axis.
+        // Keep the parts clear of the touch controls above the image.
+        let mut portrait = demo::camera(aspect.recip());
+        portrait.up = portrait.forward().cross(portrait.up).normalize();
+        if let Projection::Perspective { fov_y } = &mut portrait.projection {
+            *fov_y = 2. * ((0.5 * *fov_y).tan() * 1.12 / aspect).atan();
+        }
+        portrait
+    } else {
+        demo::camera(aspect)
+    }
+}
+
+#[cfg(any(test, all(feature = "browser", target_arch = "wasm32")))]
+pub(crate) fn pose(scene: &mut crate::Scene, demo: bool, phase: f32, view: View) -> Camera {
+    use std::f32::consts::TAU;
     let camera = if demo {
         demo::animate(scene, phase);
-        if view.aspect < 0.91 {
-            // On portrait displays the assembly opens along the long axis.
-            // Keep the parts clear of the touch controls above the image.
-            let mut portrait = demo::camera(view.aspect.recip());
-            portrait.up = portrait.forward().cross(portrait.up).normalize();
-            if let Projection::Perspective { fov_y } = &mut portrait.projection {
-                *fov_y = 2. * ((0.5 * *fov_y).tan() * 1.12 / view.aspect).atan();
-            }
-            portrait
-        } else {
-            demo::camera(view.aspect)
-        }
+        bearing_view(view.aspect)
     } else {
         let base = scene.bounds().map_or_else(Camera::default, |(min, max)| {
             Camera::fit(min, max, view.aspect)
@@ -67,42 +75,48 @@ pub(super) fn pose(scene: &mut Scene, demo: bool, phase: f32, view: View) -> Cam
         base.orbit(TAU * phase.rem_euclid(1.0), 0.0)
     };
 
-    adjust(camera, view)
+    view.adjust(camera)
 }
 
-pub(super) fn adjust(mut camera: Camera, view: View) -> Camera {
-    // Use the shot's image axes, even when the authored camera is banked.
-    // Rotate the up vector with the eye to avoid a flip at vertical angles.
-    if view.yaw != 0.0 || view.pitch != 0.0 {
-        let forward = camera.forward();
-        let right = forward.cross(camera.up).normalize();
-        let up = right.cross(forward);
-        let rotation =
-            Quat::from_axis_angle(up, view.yaw) * Quat::from_axis_angle(right, -view.pitch);
-        camera.eye = camera.target + rotation * (camera.eye - camera.target);
-        camera.up = rotation * up;
-    }
-    if view.ortho {
-        camera = camera.orthographic();
-    }
-    // Optical zoom keeps the fitted clipping planes and the orbit radius fixed.
-    if view.zoom != 1.0 {
-        let zoom = view.zoom.clamp(0.05, 100.0);
-        match &mut camera.projection {
-            Projection::Perspective { fov_y } => {
-                *fov_y = 2.0 * ((0.5 * *fov_y).tan() / zoom).atan()
-            }
-            Projection::Orthographic { height } => *height /= zoom,
+impl View {
+    /// Orbit along the camera's image axes and apply optical magnification.
+    #[must_use]
+    pub fn adjust(self, mut camera: Camera) -> Camera {
+        let view = self;
+        // Use the shot's image axes, even when the authored camera is banked.
+        // Rotate the up vector with the eye to avoid a flip at vertical angles.
+        if view.yaw != 0.0 || view.pitch != 0.0 {
+            let forward = camera.forward();
+            let right = forward.cross(camera.up).normalize();
+            let up = right.cross(forward);
+            let rotation =
+                Quat::from_axis_angle(up, view.yaw) * Quat::from_axis_angle(right, -view.pitch);
+            camera.eye = camera.target + rotation * (camera.eye - camera.target);
+            camera.up = rotation * up;
         }
+        if view.ortho {
+            camera = camera.orthographic();
+        }
+        // Optical zoom keeps the fitted clipping planes and the orbit radius fixed.
+        if view.zoom != 1.0 {
+            let zoom = view.zoom.clamp(0.05, 100.0);
+            match &mut camera.projection {
+                Projection::Perspective { fov_y } => {
+                    *fov_y = 2.0 * ((0.5 * *fov_y).tan() / zoom).atan()
+                }
+                Projection::Orthographic { height } => *height /= zoom,
+            }
+        }
+        camera
     }
-    camera
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Instance, Material, geometry};
+    use crate::{Instance, Material, Scene, geometry};
     use glam::{Mat4, Vec3};
+    use std::f32::consts::TAU;
 
     const HOME: View = View {
         aspect: 1.5,
@@ -115,7 +129,7 @@ mod tests {
     #[test]
     fn framing_uses_the_rolled_camera_axes_and_preserves_distance() {
         for ortho in [false, true] {
-            let mut camera = adjust(demo::camera(1.5), View { ortho, ..HOME });
+            let mut camera = View { ortho, ..HOME }.adjust(demo::camera(1.5));
             let original = camera;
             let height = match camera.projection {
                 Projection::Perspective { fov_y } => {
