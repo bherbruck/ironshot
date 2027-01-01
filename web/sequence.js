@@ -569,6 +569,35 @@ class SequenceEditor {
     this.switchView = switchView;
     this.notify = notify;
     this.sound = new SoundEditor($, this);
+    const ramp = new RampEditor($);
+    $("editRamp").onclick = () => {
+      try {
+        const entry = this.sequence.entries[this.selected];
+        this.jumpTo(this.frame);
+        const chart = RampChart.available(this.sequence, entry);
+        ramp.open(entry, this.frame, this.sound.track, chart, (plate, index, table) => {
+          if (this.sequence.entries[this.selected] !== entry)
+            throw Error("The selected shot has changed.");
+          const sound =
+            index < 0 ? null : SpeedRamp.withSound(this.sound.track, index, table, entry.length);
+          const items = [...this.sequence.items];
+          items[this.selected] = { ...entry.shot, plate };
+          return this.#commit(
+            items,
+            this.selected,
+            this.sequence.clock,
+            this.frame,
+            true,
+            chart && $("rampChartLink").checked
+              ? RampChart.apply(items, this.sequence.meta, plate)
+              : this.sequence.meta,
+            sound,
+          );
+        });
+      } catch (error) {
+        notify(error);
+      }
+    };
     $("editChild").onclick = () => this.#enterChild();
     $("returnToFilm").onclick = () => this.#leaveChild();
     const picker = (mode) => {
@@ -734,6 +763,8 @@ class SequenceEditor {
       const previous = this.#previous;
       this.#previous = null;
       this.sequence = previous.sequence;
+      if (previous.sound && previous.linked === this.sound.track)
+        this.sound.replaceTrack(previous.sound);
       this.selected = previous.selected;
       this.frame = previous.frame;
       this.#mode(this.preview);
@@ -1098,6 +1129,7 @@ class SequenceEditor {
     frame,
     preview = this.preview,
     meta = this.sequence.meta,
+    linked = null,
   ) {
     try {
       if (!items.length && this.sound.track.clips.length)
@@ -1111,6 +1143,11 @@ class SequenceEditor {
       if (this.#parent) this.#parent.sequence.withComposition(this.#parent.id, next);
       FilmGraphics.validate(next);
       this.#previous = { sequence: this.sequence, selected: this.selected, frame: this.frame };
+      if (linked) {
+        this.#previous.sound = this.sound.track;
+        this.#previous.linked = linked;
+        this.sound.replaceTrack(linked);
+      }
       this.sequence = next;
       this.selected = selected;
       this.frame = Math.min(
@@ -1118,9 +1155,11 @@ class SequenceEditor {
         frame ?? next.entries[selected]?.start ?? 0,
       );
       this.#mode(preview);
+      return true;
     } catch (error) {
       this.notify(error);
       this.#paint();
+      return false;
     }
   }
 
@@ -1166,7 +1205,13 @@ class SequenceEditor {
     if (plate) {
       const { fit, position, scale, offset } = plate.settings;
       const source = plate.settings.plate_clock;
-      $("sourceFirst").parentElement.hidden = $("sourceSpeed").parentElement.hidden = !source;
+      const ramp = plate.settings.plate_ramp;
+      $("editRamp").hidden =
+        !plate.asset.video || plate.asset.composition != null || !!plate.timeline.keys.length;
+      $("editRamp").toggleAttribute("data-active", !!ramp);
+      $("editRamp").textContent = ramp ? "Ramp · " + ramp.keys.length + " keys" : "Speed ramp";
+      $("sourceFirst").parentElement.hidden = $("sourceSpeed").parentElement.hidden =
+        !source || !!ramp;
       if (source) {
         $("sourceFirst").value = source.first;
         $("sourceSpeed").value = source.speed[1] === 1 ? source.speed[0] : source.speed.join("/");
@@ -1211,8 +1256,9 @@ class SequenceEditor {
       $("plateScale").value = Number((scale * 100).toFixed(6));
       $("plateFps").value = plate.plateClock.toString();
       $("plateOffset").value = offset;
-      $("plateFps").parentElement.hidden = !plate.asset.video || plate.asset.composition != null;
-      $("plateOffset").parentElement.hidden = !plate.asset.video;
+      $("plateFps").parentElement.hidden =
+        !plate.asset.video || plate.asset.composition != null || !!ramp;
+      $("plateOffset").parentElement.hidden = !plate.asset.video || !!ramp;
       $("plateSize").textContent = plate.settings.generator
         ? "Generated"
         : plate.asset.composition != null

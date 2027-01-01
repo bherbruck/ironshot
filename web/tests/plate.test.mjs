@@ -3,20 +3,55 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
-const source = ["timeline", "audio", "plate", "sequence", "film"]
+// Hand-integrated positions from src/plate/ramp.rs, including both ends.
+// Only the browser integration tests load the actual Wasm binding.
+const ramp = {
+  offset: 1,
+  keys: [
+    { at: 0, speed: "1" },
+    { at: 4, speed: "3" },
+    { at: 8, speed: "1" },
+  ],
+};
+const rampClock = { first: 2, speed: [1, 1], rate: [24, 1] };
+const source = ["timeline", "audio", "movie", "movie-clock", "plate", "sequence", "film"]
   .map((file) => readFileSync(new URL("../" + file + ".js", import.meta.url), "utf8"))
   .join("\n");
-const { PlateAsset, PlateClip, ShotSequence, FilmProject, ViewerProject, PlatePool, filmArchive } =
-  runInNewContext(
-    source +
-      "\n({PlateAsset,PlateClip,ShotSequence,FilmProject,ViewerProject,PlatePool,filmArchive})",
-    {
-      Blob,
-      TextEncoder,
-      TextDecoder,
-      createImageBitmap: async () => ({ width: 2, height: 1, close() {} }),
+const {
+  PlateAsset,
+  PlateClip,
+  ShotSequence,
+  FilmProject,
+  ViewerProject,
+  PlatePool,
+  filmArchive,
+  MovieClock,
+  webm,
+} = runInNewContext(
+  source +
+    "\n({PlateAsset,PlateClip,ShotSequence,FilmProject,ViewerProject,PlatePool,filmArchive,MovieClock,webm})",
+  {
+    Blob,
+    TextEncoder,
+    TextDecoder,
+    wasm_bindgen: {
+      ramp_clock(json, n, d, first, length) {
+        const { keys, offset = 0 } = JSON.parse(json);
+        assert.deepEqual(keys, ramp.keys);
+        assert.equal(first, 2);
+        if (offset + length > 8) throw Error("ramp offset + duration exceeds final key");
+        const positions = [2, 3.25, 5, 7.25, 10, 12.75, 15, 16.75, 18];
+        return Float64Array.from([
+          18,
+          ...positions
+            .slice(offset, offset + length + 1)
+            .flatMap((p) => [Math.floor(p), (p * d) / n]),
+        ]);
+      },
     },
-  );
+    createImageBitmap: async () => ({ width: 2, height: 1, close() {} }),
+  },
+);
 const output = {
   backend: "cpu",
   quality: "0",
@@ -130,6 +165,132 @@ test("late shutter taps respect the exclusive clip end and the final available m
   const partial = new PlateClip(short, settings);
   assert.equal(partial.frameTime(3 + 1 / 3), 15 / 120);
   assert.throws(() => partial.validate({ first: 0, last: 4 }), /ends at/);
+});
+
+test("ramp clocks survive native and portable sequence edits without decoding the final boundary", async () => {
+  const names = Array.from({ length: 18 }, (_, i) => i + ".png");
+  const rate = [30000, 1001];
+  const plate_clock = { ...rampClock, rate };
+  const input = { start: 0, end: 7, plate_files: names, plate_clock, plate_ramp: ramp };
+  const load = (patch = {}) =>
+    FilmProject.read(
+      [
+        {
+          name: "edit.json",
+          size: 1000,
+          text: async () => JSON.stringify({ rate, tracks: [[{ ...input, ...patch }]] }),
+        },
+        ...names.map((name) => ({
+          name,
+          size: still.bytes.length,
+          arrayBuffer: async () => Buffer.from(still.bytes),
+        })),
+      ],
+      output,
+    );
+  const doc = await load();
+  const saved = await ViewerProject.unpack(ViewerProject.packSequence(doc, doc.sequence, doc.edit));
+  const { sequence } = saved;
+  const plate = sequence.items[0].plate;
+  const indices = [3, 5, 7, 10, 12, 15, 16];
+  for (const i of [6, 0, 4, 2, 1, 5, 3]) {
+    for (const tap of [-0.33, 0.33]) {
+      const layer = sequence.sample(i, i + tap).layers[0];
+      assert.equal(plate.frameTime(layer.frame), (indices[i] * 1001) / 30000);
+    }
+  }
+  assert.throws(() => plate.frameTime(7), /outside ramp/);
+  const write = (seq) =>
+    JSON.parse(new TextDecoder().decode(FilmProject.write(seq).bytes)).tracks[0][0];
+  const native = write(sequence);
+  assert.deepEqual(native.plate_files, names);
+  assert.deepEqual(native.plate_clock, plate_clock);
+  assert.deepEqual(native.plate_ramp, ramp);
+  assert.ok(!("offset" in native || "plate_keys" in native));
+  for (const speed of [1, -1, 2, 0.5]) {
+    const trim = new ShotSequence([{ ...shot, plate, first: 2, last: 5, rate: speed }], rate);
+    const spec = write(trim);
+    if (speed === 1) assert.deepEqual(spec.plate_ramp, { ...ramp, offset: 3 });
+    else assert.ok(spec.plate_keys && !spec.plate_ramp);
+    const copy = new PlateClip(plate.asset, { ...spec, rate, length: spec.end });
+    assert.deepEqual(
+      sample(trim),
+      Array.from({ length: spec.end }, (_, i) => copy.frameTime(i)),
+    );
+  }
+  // The window shows only the first picture but the whole curve must fit.
+  await assert.rejects(load({ end: 1, plate_files: names.slice(0, 17) }), /18 source/);
+  await assert.rejects(load({ end: 8 }), /final key/);
+});
+
+test("WebM ramp timing accepts millisecond quantization and rejects variable frame rates", async () => {
+  const movie = async (drift) => {
+    const frames = Array.from({ length: 18 }, (_, i) => ({
+      timestamp: 7000 + Math.round((i * 1000) / 24) * 1000 + (i === 9 ? drift : 0),
+      data: Uint8Array.of(0),
+      key: true,
+    }));
+    const bytes = new Uint8Array(await webm(16, 16, 24, frames).arrayBuffer());
+    return Object.assign(new PlateAsset("shot.webm", bytes), { duration: 18 / 24 });
+  };
+  const asset = await movie(0);
+  const settings = { fps: 24, length: 7, plate_ramp: ramp, plate_clock: rampClock };
+  assert.equal(MovieClock.hasAudio(asset), false);
+  assert.equal(MovieClock.frames(asset, 24), 18);
+  const plate = new PlateClip(asset, settings);
+  assert.equal(plate.frameTime(6), 16 / 24);
+  assert.equal(plate.frameTime(0), 3 / 24);
+  assert.equal(plate.frameTime(0, true), 0.007 + 3 / 24);
+  const irregular = await movie(1000);
+  assert.throws(() => new PlateClip(irregular, settings), /constant-rate/);
+  for (const patch of [
+    { plate_clock: undefined },
+    { plate_clock: { ...rampClock, speed: [2, 1] } },
+    { plate_clock: { ...rampClock, rate: [25, 1] } },
+    { plate_fps: 25 },
+    { offset: 1 },
+    {
+      plate_keys: [
+        [0, 0],
+        [7, 1],
+      ],
+    },
+  ])
+    assert.throws(() => new PlateClip(asset, { ...settings, ...patch }));
+  for (const bad of [still, childPlate(), PlateAsset.solid([0, 0, 0, 0])])
+    assert.throws(() => new PlateClip(bad, settings), /movie or image sequence/);
+});
+
+test("MP4 presentation order, signed composition offsets and audio tracks are independent", () => {
+  const words = (...values) => {
+    const data = Buffer.alloc(values.length * 4);
+    values.forEach((x, i) => data.writeUInt32BE(x >>> 0, i * 4));
+    return data;
+  };
+  const atom = (id, ...parts) => {
+    const data = Buffer.concat(parts);
+    return Buffer.concat([words(data.length + 8), Buffer.from(id), data]);
+  };
+  const handler = (type) => atom("hdlr", words(0, 0), Buffer.from(type));
+  const media = (offset) => {
+    const table = atom(
+      "stbl",
+      atom("stts", words(0, 1, 4, 1001)),
+      atom("ctts", words(1 << 24, 4, 1, 0, 1, 1001, 1, offset, 1, 0)),
+      atom("stsz", words(0, 1, 4)),
+    );
+    const mdhd = atom("mdhd", words(0, 0, 0, 30000));
+    const track = atom("trak", atom("mdia", mdhd, handler("vide"), atom("minf", table)));
+    const audio = atom("trak", atom("mdia", handler("soun")));
+    return new PlateAsset("shot.mp4", atom("moov", track, audio));
+  };
+  const movie = media(-1001);
+  assert.equal(MovieClock.frames(movie, [30000, 1001]), 4);
+  assert.equal(MovieClock.hasAudio(movie), true);
+  assert.throws(() => MovieClock.frames(movie, 24), /constant-rate/);
+  assert.throws(() => MovieClock.frames(media(0), [30000, 1001]), /constant-rate/);
+  assert.equal(MovieClock.hasAudio(video), null);
+  assert.throws(() => MovieClock.frames(video, 24), /verify movie timing/);
 });
 
 test("reject malformed and oversized stills before bitmap allocation", async () => {

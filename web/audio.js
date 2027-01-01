@@ -101,10 +101,10 @@ function soundValue(keys, frame) {
   return a + (b - a) * ((frame - start) / (end - start));
 }
 
-function soundCurve(keys, length, min, max) {
+function soundCurve(keys, length, min, max, limit = 65536) {
   return (
     Array.isArray(keys) &&
-    keys.length <= 8192 &&
+    keys.length <= limit &&
     keys.every(
       (key, i) =>
         Array.isArray(key) &&
@@ -120,8 +120,171 @@ function soundCurve(keys, length, min, max) {
   );
 }
 
+// Native V1 gain keys and equal-power fades use absolute sample boundaries
+// with ties to even. Clip starts and the legacy fader still use the ceiling.
+function soundBoundary(clock, start, local = 0) {
+  const frames = BigInt(start) + BigInt(local);
+  const n = BigInt(clock.n);
+  const ticks = (frames < 0n ? -frames : frames) * BigInt(SOUND_RATE) * BigInt(clock.d);
+  const whole = ticks / n;
+  const twice = 2n * (ticks % n);
+  const up = twice > n || (twice === n && whole % 2n !== 0n);
+  return Number(whole + BigInt(up)) * (frames < 0n ? -1 : 1);
+}
+
+function soundRoundEven(value) {
+  const floor = Math.floor(value);
+  return value - floor === 0.5 && floor % 2 === 0 ? floor : Math.round(value);
+}
+
+function soundBezier(x, [x1, y1, x2, y2]) {
+  const cubic = (a, b, t) => {
+    const s = 1 - t;
+    return t * (3 * s * (s * a + t * b) + t * t);
+  };
+  // A monotone cubic can have a stationary tangent at its midpoint.
+  let lo = 0,
+    hi = 1;
+  for (let i = 0; i < 52; i++) {
+    const t = (lo + hi) * 0.5;
+    const u = cubic(x1, x2, t);
+    if (u === x) return cubic(y1, y2, t);
+    if (u < x) lo = t;
+    else hi = t;
+  }
+  return cubic(y1, y2, (lo + hi) * 0.5);
+}
+
+// Evaluate original frame keys for the editor or precompiled sample keys
+// for playback. A trim may leave valid endpoints outside the clip.
+function soundGain(curve, at) {
+  if (typeof curve === "number") return curve;
+  let lo = 0,
+    hi = curve.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (curve[mid].at <= at) lo = mid + 1;
+    else hi = mid;
+  }
+  if (!lo) return curve[0].value;
+  const left = curve[lo - 1],
+    right = curve[lo];
+  if (!right || at === left.at || left.ease === "hold" || left.value === right.value)
+    return left.value;
+  let u = (at - left.at) / (right.at - left.at);
+  if (left.ease === "smooth") u = u * u * (3 - 2 * u);
+  if (left.ease === "bezier") u = soundBezier(u, left.bezier);
+  return left.value + (right.value - left.value) * u;
+}
+
+function soundTiming(clip, clock, preview = false) {
+  const { start, end, fade_in, fade_out, gain_db, audio_offset_samples } = clip;
+  const begin = clock.ticks(start, SOUND_RATE, "ceil");
+  const origin =
+    audio_offset_samples === undefined
+      ? null
+      : soundRoundEven((clip.offset + (clip.keys[0]?.[1] ?? 0)) * SOUND_RATE) +
+        audio_offset_samples -
+        begin;
+  const curve =
+    !preview && Array.isArray(gain_db)
+      ? gain_db.map(({ at, value, ease, bezier }) => ({
+          at: soundBoundary(clock, start, at),
+          value,
+          ease,
+          bezier: bezier?.map(Math.fround),
+        }))
+      : null;
+  const fader = (keys) =>
+    preview
+      ? null
+      : keys.map(([at, value]) => [clock.ticks(start + at, SOUND_RATE, "ceil"), value]);
+  return {
+    begin,
+    origin,
+    curve,
+    gain: typeof gain_db === "number" ? Math.fround(10 ** (gain_db / 20)) : 1,
+    level: fader(clip.gain_keys),
+    balance: fader(clip.pan_keys),
+    first: soundBoundary(clock, start),
+    intro: soundBoundary(clock, start + fade_in) - 1,
+    outro: soundBoundary(clock, end - fade_out),
+    last: soundBoundary(clock, end) - 1,
+  };
+}
+
+function soundFade(clip, timing, n, elapsed) {
+  if (clip.equal_power_fades) {
+    const { first, intro, outro, last } = timing;
+    if (clip.fade_in && n < intro)
+      return Math.sin((Math.PI / 2) * (Math.max(0, n - first) / (intro - first)));
+    if (clip.fade_out && n > outro)
+      return Math.sin((Math.PI / 2) * (Math.max(0, last - n) / (last - outro)));
+    return 1;
+  }
+  const remaining = clip.end - clip.start - elapsed;
+  return (
+    (clip.fade_in > elapsed ? elapsed / clip.fade_in : 1) *
+    (clip.fade_out > remaining ? remaining / clip.fade_out : 1)
+  );
+}
+
+function soundPosition(clip, timing, n, elapsed, fps) {
+  // An explicit sample offset, including zero, locks the source at the
+  // 48 kHz in-point. A negative head is silence, never a wrapped read.
+  if (timing.origin !== null) return ((timing.origin + n) * clip.asset.rate) / SOUND_RATE;
+  const source = clip.keys.length ? soundValue(clip.keys, elapsed) : elapsed / fps;
+  return (clip.offset + source) * clip.asset.rate;
+}
+
 class Soundtrack {
+  #timing = new Map();
+  #clock;
   rows = Array.from({ length: 8 }, () => []);
+
+  static validateGain(gain) {
+    const inRange = (v) => Number.isFinite(v) && v >= -120 && v <= 36;
+    if (inRange(gain)) return gain;
+    if (!Array.isArray(gain) || !gain.length || gain.length > 65536)
+      throw Error("Choose gain between −120 and +36 dB or a curve of 1 to 65,536 keys.");
+    let previous = -Infinity;
+    for (const key of gain) {
+      if (
+        !key ||
+        typeof key !== "object" ||
+        Array.isArray(key) ||
+        Object.keys(key).some(
+          (field) => !["at", "value", "ease", "bezier", "audio_range"].includes(field),
+        ) ||
+        !Number.isSafeInteger(key.at) ||
+        key.at <= previous ||
+        !inRange(key.value)
+      )
+        throw Error("Invalid gain key. Use increasing integer frames and −120 to +36 dB.");
+      const { ease = "linear", bezier, audio_range } = key;
+      if (
+        !["linear", "hold", "smooth", "bezier"].includes(ease) ||
+        (ease === "bezier"
+          ? !Array.isArray(bezier) ||
+            bezier.length !== 4 ||
+            !bezier.every((v) => Number.isFinite(v) && v >= 0 && v <= 1)
+          : bezier !== undefined)
+      )
+        throw Error("Invalid gain easing. Bezier keys need four controls between 0 and 1.");
+      if (
+        audio_range !== undefined &&
+        (previous !== -Infinity ||
+          !audio_range ||
+          Object.keys(audio_range).length !== 2 ||
+          !inRange(audio_range.quiet) ||
+          !inRange(audio_range.loud))
+      )
+        throw Error("Only the first gain key may specify an audio_range with quiet and loud dB.");
+      previous = key.at;
+    }
+    return gain;
+  }
+
   constructor(clips = []) {
     if (!Array.isArray(clips) || clips.length > 32) throw Error("Use up to 32 sound clips.");
     const assets = new Set();
@@ -132,7 +295,9 @@ class Soundtrack {
         start,
         end,
         offset = 0,
+        audio_offset_samples,
         gain_db = 0,
+        equal_power_fades,
         fade_in = 0,
         fade_out = 0,
         pan = null,
@@ -153,12 +318,20 @@ class Soundtrack {
         throw Error("Enter whole sound frames from 0 to 72,000 with End after Start.");
       if (!Number.isFinite(offset) || offset < 0 || offset > 86400)
         throw Error("Audio offset must be 0 to 86,400 seconds.");
-      if (!Number.isFinite(gain_db) || gain_db < -120 || gain_db > 36)
-        throw Error("Choose gain between −120 and +36 dB.");
+      if (
+        audio_offset_samples !== undefined &&
+        (!Number.isInteger(audio_offset_samples) || Math.abs(audio_offset_samples) > 480000)
+      )
+        throw Error("audio_offset_samples must be an integer from −480,000 to +480,000.");
+      Soundtrack.validateGain(gain_db);
+      if (equal_power_fades !== undefined && typeof equal_power_fades !== "boolean")
+        throw Error("equal_power_fades must be true or false.");
+      if (equal_power_fades && fade_in + fade_out > end - start)
+        throw Error("Equal-power fades exceed the sound clip duration.");
       if (pan !== null && (!Number.isFinite(pan) || Math.abs(pan) > 1))
         throw Error("Choose pan between −1 and 1.");
       if (
-        !soundCurve(keys, end - start, 0, 86400) ||
+        !soundCurve(keys, end - start, 0, 86400, 72001) ||
         (keys.length && (keys[0][0] !== 0 || keys.at(-1)[0] !== end - start))
       )
         throw Error(
@@ -175,7 +348,9 @@ class Soundtrack {
         start,
         end,
         offset,
+        audio_offset_samples,
         gain_db,
+        equal_power_fades,
         fade_in,
         fade_out,
         pan,
@@ -211,7 +386,8 @@ class Soundtrack {
       rows.reduce((n, row) => n + row.length, 0) > 32
     )
       throw Error("Use up to eight audio tracks and 32 clips.");
-    const cache = new Map(),
+    const inputs = new Map(),
+      cache = new Map(),
       clips = [];
     for (const [track, row] of rows.entries())
       for (const strip of row) {
@@ -224,7 +400,9 @@ class Soundtrack {
               "start",
               "end",
               "offset",
+              "audio_offset_samples",
               "gain_db",
+              "equal_power_fades",
               "fade_in",
               "fade_out",
               "pan",
@@ -234,9 +412,14 @@ class Soundtrack {
             ].includes(key),
         );
         if (extra) throw Error("Audio field " + extra + " requires the native renderer.");
-        const { name, bytes } = await resolve(strip.input);
-        if (!cache.has(bytes)) cache.set(bytes, new WaveAsset(name, bytes));
-        clips.push({ ...strip, asset: cache.get(bytes), track });
+        if (!inputs.has(strip.input)) {
+          const source = await resolve(strip.input);
+          const { name, bytes } = source;
+          if (!cache.has(bytes))
+            cache.set(bytes, source instanceof WaveAsset ? source : new WaveAsset(name, bytes));
+          inputs.set(strip.input, cache.get(bytes));
+        }
+        clips.push({ ...strip, asset: inputs.get(strip.input), track });
       }
     return new Soundtrack(clips);
   }
@@ -249,7 +432,9 @@ class Soundtrack {
           start,
           end,
           offset,
+          audio_offset_samples,
           gain_db,
+          equal_power_fades,
           fade_in,
           fade_out,
           pan,
@@ -257,9 +442,15 @@ class Soundtrack {
           gain_keys,
           pan_keys,
         }) => {
-          const clip = { input: reference(asset.name, asset.bytes), start, end };
+          const clip = {
+            input: reference(asset.name, asset.bytes, asset.movie, asset.generated),
+            start,
+            end,
+          };
           if (offset) clip.offset = offset;
+          if (audio_offset_samples !== undefined) clip.audio_offset_samples = audio_offset_samples;
           if (gain_db) clip.gain_db = gain_db;
+          if (equal_power_fades !== undefined) clip.equal_power_fades = equal_power_fades;
           if (fade_in) clip.fade_in = fade_in;
           if (fade_out) clip.fade_out = fade_out;
           if (pan !== null) clip.pan = pan;
@@ -274,20 +465,24 @@ class Soundtrack {
     return rows;
   }
 
-  pack(buffers) {
+  pack(buffers, movieId = () => null) {
     const assets = [];
     const clips = this.clips.map(({ asset, ...clip }) => {
       let id = buffers.indexOf(asset.bytes);
       if (id < 0) {
         id = buffers.push(asset.bytes) - 1;
-        assets.push({ name: asset.name, size: asset.bytes.length });
+        const record = { name: asset.name, size: asset.bytes.length };
+        const movie = asset.movie && movieId(asset.movie);
+        if (movie != null) record.movie = movie;
+        if (asset.generated || asset.movie) record.generated = true;
+        assets.push(record);
       }
       return { ...clip, asset: id };
     });
     return { assets, clips };
   }
 
-  static unpack(manifest, bytes) {
+  static unpack(manifest, bytes, movieAt = () => undefined) {
     const { assets, clips } = manifest ?? {};
     if (
       !Array.isArray(assets) ||
@@ -299,12 +494,20 @@ class Soundtrack {
     )
       throw Error("Invalid sound asset list.");
     let cursor = 0;
-    const pool = assets.map(({ name, size }) => {
+    const pool = assets.map(({ name, size, movie, generated }) => {
       if (!Number.isInteger(size) || size <= 0 || cursor + size > bytes.length)
         throw Error("Invalid sound asset size.");
       const data = bytes.subarray(cursor, cursor + size);
       cursor += size;
-      return new WaveAsset(name, data);
+      const asset = new WaveAsset(name, data);
+      if (movie !== undefined) {
+        if (!Number.isSafeInteger(movie) || movie < 0)
+          throw Error("Invalid sound movie reference.");
+        asset.movie = movieAt(movie);
+        if (!asset.movie) throw Error("Invalid sound movie reference.");
+      }
+      if (generated === true || asset.movie) asset.generated = true;
+      return asset;
     });
     if (cursor !== bytes.length) throw Error("Incomplete sound asset table.");
     return new Soundtrack(
@@ -322,10 +525,17 @@ class Soundtrack {
     const fps = clock.fps;
     const out = new Float32Array(count * 2);
     const step = fps / SOUND_RATE;
+    // A seek or an encoder block must not rebuild thousands of keyframes.
+    if (this.#clock?.n !== clock.n || this.#clock.d !== clock.d) {
+      this.#timing.clear();
+      this.#clock = clock;
+    }
     for (const row of this.rows)
       for (const [i, clip] of row.entries()) {
-        const { asset, start, end, offset, gain_db, fade_in, fade_out, pan, keys } = clip;
-        const begin = Math.max(first, clock.ticks(start, SOUND_RATE, "ceil"));
+        const { asset, start, end, pan } = clip;
+        if (!this.#timing.has(clip)) this.#timing.set(clip, soundTiming(clip, clock));
+        const timing = this.#timing.get(clip);
+        const begin = Math.max(first, timing.begin);
         const stop = Math.min(
           first + count,
           clock.ticks(Math.min(end, length), SOUND_RATE, "ceil"),
@@ -333,39 +543,35 @@ class Soundtrack {
         if (stop <= begin) continue;
         const overlapIn = (row[i - 1]?.end ?? 0) - start;
         const overlapOut = end - (row[i + 1]?.start ?? end);
-        const gain = 10 ** (gain_db / 20);
         const left = Math.cos(((1 + pan) * Math.PI) / 4) * Math.SQRT1_2;
         const right = Math.sin(((1 + pan) * Math.PI) / 4) * Math.SQRT1_2;
-        const { frames, channels, read, rate } = asset;
+        const { frames, channels, read } = asset;
         for (let n = begin; n < stop; n++) {
           const elapsed = Math.max(0, n * step - start),
             remaining = end - start - elapsed;
-          const source = keys.length ? soundValue(keys, elapsed) : elapsed / fps;
-          const pos = (offset + source) * rate;
-          if (pos >= frames) continue;
+          const pos = soundPosition(clip, timing, n, elapsed, fps);
+          if (pos < 0 || pos >= frames) continue;
           const base = Math.floor(pos),
             fraction = pos - base;
           const index = base * channels,
-            next = index + channels,
-            hasNext = base + 1 < frames;
-          let l = read(index) * (1 - fraction) + (hasNext ? read(next) * fraction : 0);
-          let r =
-            channels === 1
-              ? l
-              : read(index + 1) * (1 - fraction) + (hasNext ? read(next + 1) * fraction : 0);
+            next = base + 1 < frames ? index + channels : index;
+          let l = read(index) * (1 - fraction) + read(next) * fraction;
+          let r = channels === 1 ? l : read(index + 1) * (1 - fraction) + read(next + 1) * fraction;
+          const gain = timing.curve
+            ? Math.fround(10 ** (soundGain(timing.curve, n) / 20))
+            : timing.gain;
           let weight = channels === 1 ? gain * Math.SQRT1_2 : gain;
           if (overlapIn > elapsed) weight *= elapsed / overlapIn;
           if (overlapOut > remaining) weight *= remaining / overlapOut;
-          if (fade_in > elapsed) weight *= elapsed / fade_in;
-          if (fade_out > remaining) weight *= remaining / fade_out;
+          weight *= soundFade(clip, timing, n, elapsed);
           if (pan !== null) {
             const sum = l + r;
             l = sum * left;
             r = sum * right;
           }
-          if (clip.gain_keys.length) weight *= 10 ** (soundValue(clip.gain_keys, elapsed) / 20);
-          if (clip.pan_keys.length) {
-            const balance = soundValue(clip.pan_keys, elapsed);
+          if (timing.level.length) weight *= 10 ** (soundValue(timing.level, n) / 20);
+          if (timing.balance.length) {
+            const balance = soundValue(timing.balance, n);
             l *= 1 - Math.max(0, balance);
             r *= 1 + Math.min(0, balance);
           }
@@ -482,7 +688,9 @@ class SoundEditor {
     soundStart: "start",
     soundEnd: "end",
     soundOffset: "offset",
+    soundSampleOffset: "audio_offset_samples",
     soundGain: "gain_db",
+    soundEqualPower: "equal_power_fades",
     soundPan: "pan",
     soundFadeIn: "fade_in",
     soundFadeOut: "fade_out",
@@ -528,7 +736,11 @@ class SoundEditor {
     $("gainKeyClear").onclick = () => this.#automate([], []);
     for (const [id, key] of Object.entries(this.#fields)) {
       const field = $(id);
+      if (!field) continue;
       field.onchange = () => {
+        if (key === "equal_power_fades") return this.#change(key, field.checked);
+        if (key === "audio_offset_samples" && field.value === "")
+          return this.#change(key, undefined);
         const val = id === "soundRow" ? Number(field.value) : field.valueAsNumber;
         this.#change(key, key === "pan" && field.value === "" ? null : val);
       };
@@ -608,6 +820,15 @@ class SoundEditor {
     this.#previous = null;
   }
 
+  // Paired sound/picture edits are undone by the sequence editor. An old
+  // sound-only snapshot must not silently roll back a linked retime.
+  replaceTrack(next) {
+    this.track = next;
+    this.#selected = Math.min(this.#selected, Math.max(0, next.clips.length - 1));
+    this.#previous = null;
+    this.#shownFrame = undefined;
+  }
+
   state() {
     return { selected: this.#selected, open: this.#open };
   }
@@ -649,6 +870,23 @@ class SoundEditor {
   #change(key, value) {
     const clips = this.track.clips.slice();
     const clip = clips[this.#selected];
+    if (key === "gain_db" && Array.isArray(clip.gain_db)) {
+      const at = this.editor.frame - clip.start;
+      if (at < 0 || at >= clip.end - clip.start) {
+        this.refresh();
+        return this.editor.notify("Seek inside the selected sound clip to change its gain curve.");
+      }
+      const curve = clip.gain_db.slice();
+      const index = curve.findIndex((k) => k.at >= at);
+      if (index < 0) curve.push({ at, value });
+      else if (curve[index].at === at) curve[index] = { ...curve[index], value };
+      else if (index === 0 && curve[0].audio_range) {
+        const { audio_range, ...first } = curve[0];
+        curve[0] = first;
+        curve.unshift({ at, value, audio_range });
+      } else curve.splice(index, 0, { at, value });
+      value = curve;
+    }
     clips[this.#selected] = { ...clip, [key]: value };
     this.#commit(clips, this.#selected, key === "start" ? value : this.editor.frame);
   }
@@ -731,7 +969,15 @@ class SoundEditor {
     goto.onchange = () => {
       if (goto.value) this.editor.jumpTo(Number(goto.value));
     };
-    for (const [id, key] of Object.entries(this.#fields)) $(id).value = clip[key];
+    for (const [id, key] of Object.entries(this.#fields)) {
+      const field = $(id);
+      if (!field) continue;
+      if (key === "equal_power_fades") field.checked = Boolean(clip[key]);
+      else if (!Array.isArray(clip[key])) field.value = clip[key] ?? "";
+    }
+    $("soundGain").title = Array.isArray(clip.gain_db)
+      ? "Editing this value sets a gain curve key at the playhead."
+      : "Base gain in decibels";
     this.#paint();
     this.#shownFrame = undefined;
     this.show(this.editor.frame);
@@ -739,6 +985,11 @@ class SoundEditor {
 
   show(frame) {
     if (!this.#open || !this.track.clips.length || !this.editor.sequence.length) return;
+    const clip = this.track.clips[this.#selected];
+    const local = frame - clip.start;
+    const gain = this.$("soundGain");
+    if (Array.isArray(clip.gain_db) && document.activeElement !== gain)
+      gain.value = Number(soundGain(clip.gain_db, local).toFixed(5));
     this.$("soundLane").style.setProperty(
       "--head",
       (100 * (frame + 0.5)) / this.editor.sequence.length + "%",
@@ -747,8 +998,6 @@ class SoundEditor {
     // overwrite gain or balance values waiting for Set key.
     if (!this.$("soundKeys").hidden && this.#shownFrame !== frame) {
       this.#shownFrame = frame;
-      const clip = this.track.clips[this.#selected];
-      const local = frame - clip.start;
       const update = (id, keys) => {
         const control = this.$(id);
         if (document.activeElement !== control)
@@ -766,6 +1015,7 @@ class SoundEditor {
     const canvas = this.$("soundWave");
     const rows = this.#rows();
     const { sequence, speed } = this.editor;
+    const clock = sequence.clock.scaled(Number(speed));
     const width = (canvas.width = Math.max(512, Math.min(3000, canvas.clientWidth * 2)));
     const h = 42;
     canvas.height = rows * h;
@@ -775,6 +1025,7 @@ class SoundEditor {
     for (const [index, original] of this.track.clips.entries()) {
       const clip = index === dragged ? pending : original;
       const { asset, start, end, track } = clip;
+      const timing = soundTiming(clip, clock, true);
       const y = track * h,
         selected = index === (dragged >= 0 ? dragged : this.#selected);
       ctx.fillStyle = selected ? "#275556" : "#203c45";
@@ -782,22 +1033,18 @@ class SoundEditor {
       ctx.fillStyle = selected ? "#73e0c4" : "#6399ac";
       for (let x = Math.floor(start * scale); x < Math.min(width, end * scale); x += 2) {
         const elapsed = Math.max(0, x / scale - start);
-        const seconds =
-          clip.offset +
-          (clip.keys.length
-            ? soundValue(clip.keys, elapsed)
-            : elapsed / (sequence.fps * Number(speed)));
-        const base = Math.floor(seconds * asset.rate);
+        const n = Math.max(timing.begin, Math.round(clock.seconds(start + elapsed) * SOUND_RATE));
+        const base = Math.floor(soundPosition(clip, timing, n, elapsed, clock.fps));
+        if (base < 0 || base >= asset.frames) continue;
         let peak = 0;
         for (let n = base; n < Math.min(base + 32, asset.frames); n++) {
           for (let ch = 0; ch < asset.channels; ch++)
             peak = Math.max(peak, Math.abs(asset.read(n * asset.channels + ch)));
         }
         const gain =
-          clip.gain_db + (clip.gain_keys.length ? soundValue(clip.gain_keys, elapsed) : 0);
-        const fade =
-          (clip.fade_in ? Math.min(1, elapsed / clip.fade_in) : 1) *
-          (clip.fade_out ? Math.min(1, (end - start - elapsed) / clip.fade_out) : 1);
+          soundGain(clip.gain_db, elapsed) +
+          (clip.gain_keys.length ? soundValue(clip.gain_keys, elapsed) : 0);
+        const fade = soundFade(clip, timing, n, elapsed);
         const amplitude = Math.min(
           h / 2 - 3,
           Math.sqrt(peak * fade * 10 ** (gain / 20)) * (h / 2 - 3),
@@ -810,6 +1057,12 @@ class SoundEditor {
         ctx.fillStyle = "#ffb188";
         for (const [at] of [...clip.gain_keys, ...clip.pan_keys])
           ctx.fillRect((start + at) * scale - 2, y + 1, 4, 8);
+        if (Array.isArray(clip.gain_db)) {
+          ctx.fillStyle = "#9fcaff";
+          for (const { at } of clip.gain_db)
+            if (at >= 0 && at < end - start)
+              ctx.fillRect((start + at) * scale - 1, y + h - 8, 2, 5);
+        }
       }
     }
   }

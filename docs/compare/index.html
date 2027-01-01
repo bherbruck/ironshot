@@ -66,6 +66,7 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <button data-id="coated" aria-pressed="false">Thin film</button>
 <button data-id="title" aria-pressed="false">Titles</button>
 <button data-id="motion" aria-pressed="false">Bloodshot edit</button>
+<button data-id="retime" aria-pressed="false">Speed ramp</button>
 <button data-id="shutter" aria-pressed="false">Swipe blur</button>
 <button data-id="layers" aria-pressed="false">Cutouts</button>
 </div></header>
@@ -99,6 +100,7 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <script>
 const notes = {
  sweep:"At each of four shutter times both engines render the moving assembly with 32 samples per pixel. Switch between compute, hardware ray queries and guided queries. Check the copper washer edges and screw heads.",
+ retime:"Watch the coupling accelerate from half speed to double speed and back. Scrub across the lettering to see the largest differences. Both stills use the same fonts and H.264 source.",
  shutter:"The two cards cross at frame 37. Both engines average 16 samples over 125° before grading. The MP4 uses the Windows CLI and the WebM uses the browser exporter.",
  coated:"Compare the two hub coatings against Ironshot CPU. Both GPU modes trace the same 320 and 435 nm materials at frame 26. Watch the highlights around the upper flange.",
  title:"Each frame uses the same DejaVu fonts in both renderers. Choose Frame 26 · System to see how platform defaults change the layout. Both engines use the same video.",
@@ -118,6 +120,7 @@ const version=document.getElementById("version");
 // [mean absolute error, RMS error, peak absolute error, first peak x, first peak y]
 // Verified against the decoded PNG pairs by web/tests/compare.mjs.
 const errors={
+ retime:{"frame0":[0.725,7.62,233,483,486],"frame12":[0.726,7.62,233,483,486],"frame36":[0.724,7.62,233,483,486],"frame48":[0.725,7.624,233,483,486],"frame60":[0.728,7.62,233,483,486],"frame72":[0.723,7.607,233,519,484],"frame84":[0.731,7.672,233,510,484],"frame96":[0.726,7.676,233,510,484],"frame108":[0.724,7.672,233,510,484],"frame132":[0.728,7.673,233,510,484],"frame143":[0.727,7.673,233,510,484]},
  shutter:{"frame0":[0.094,0.727,53,930,133],"frame36":[0.209,0.767,28,498,69],"frame37":[0.237,0.83,28,222,75],"frame38":[0.265,0.975,38,512,105],"frame64":[0.32,1.502,53,318,111],"frame85":[0.282,0.883,32,141,62],"frame133":[0.248,0.729,28,697,74]},
  sweep:{"frame0":{"compute":[1.015,3.608,161,430,130],"query":[1.016,3.608,161,430,130],"guided":[1.033,3.646,161,430,130]},"frame26":{"compute":[0.777,2.864,99,419,170],"query":[0.775,2.862,99,419,170],"guided":[0.777,2.876,99,419,170]},"frame47":{"compute":[0.932,3.174,118,395,48],"query":[0.933,3.179,118,395,48],"guided":[0.933,3.18,118,395,48]},"frame72":{"compute":[0.885,2.936,102,351,122],"query":[0.885,2.938,102,351,122],"guided":[0.888,2.951,102,351,122]},"frame95":{"compute":[0.922,3.021,77,192,93],"query":[0.922,3.022,77,192,93],"guided":[0.924,3.036,77,192,93]},"frame120":{"compute":[0.844,3.165,157,311,83],"query":[0.844,3.166,157,311,83],"guided":[0.846,3.171,157,311,83]},"frame143":{"compute":[0.967,3.367,123,431,129],"query":[0.968,3.368,123,431,129],"guided":[0.984,3.408,123,431,129]}},
  title:{frame0:[0.248,3.744,189,144,54],frame3:[0.811,7.039,189,144,54],frame6:[0.861,7.532,217,124,389],frame9:[0.845,7.248,219,186,385],frame14:[0.813,7.106,198,105,420],frame26:[0.836,7.915,234,130,383],frame72:[0.847,7.916,234,130,383],frame143:[0.838,7.915,234,130,383],system:[5.497,31.992,246,216,158]},
@@ -169,12 +172,13 @@ function select(scene,requested,mode){
  const title=id==="title";
  const sweep=id==="sweep";
  const shutter=id==="shutter";
- const motion=id==="motion"||title||shutter;
+ const retime=id==="retime";
+ const motion=id==="motion"||title||shutter||retime;
  const movie=byId("movie");
  const playing=motion&&requested==="play";
  if(playing&&movie.dataset.clip!==id){
   movie.dataset.clip=id;
-  movie.setAttribute("aria-label",title?"Thin film material study":shutter?"Motion blur across three animated cards":"Three animated product shots");
+  movie.setAttribute("aria-label",retime?"Variable speed assembly":title?"Thin film material study":shutter?"Motion blur across three animated cards":"Three animated product shots");
   for(const source of movie.querySelectorAll("source")){
    source.src=id+(source.type==="video/mp4"?".mp4":".webm");
   }
@@ -184,7 +188,7 @@ function select(scene,requested,mode){
  byId("watch").textContent=playing?"Compare nearest frame":"Play edit";
  byId("watch").onclick=()=>{
   if(!playing){location.hash=id+"/play";return;}
-  const frame=movie.currentTime*(title?24:30000/1001);
+  const frame=movie.currentTime*(title||retime?24:30000/1001);
   const nearest=Object.keys(errors[id]).filter(k=>k.startsWith("frame")).map(k=>Number(k.slice(5)))
     .reduce((a,b)=>Math.abs(a-frame)<=Math.abs(b-frame)?a:b);
   location.hash=id+"/frame"+nearest;
@@ -197,7 +201,7 @@ function select(scene,requested,mode){
  }else movie.pause();
  byId("tracing").hidden=motion;
  byId("edit").hidden=!motion;
- byId("edit").textContent="Both engines composited the same 960 × 540 timeline at "+(title?"24":"30000/1001")+" fps.";
+ byId("edit").textContent="Both engines composited the same 960 × 540 timeline at "+(title||retime?"24":"30000/1001")+" fps.";
  const reference=motion?"Bloodshot":cpuReference?"Ironshot CPU":"Cycles";
  document.querySelector("figure").classList.toggle("portrait",volume);
  byId("reference").textContent=motion?"Bloodshot · Vulkan":cpuReference?"Ironshot · CPU":"Cycles · OptiX";
@@ -213,13 +217,13 @@ function select(scene,requested,mode){
  }
  const options=sweep?frames[pose.value]:frames;
  const choice=sweep?mode:requested;
- const key=Object.hasOwn(options,choice)?choice:sweep?"guided":shutter?"frame37":title?"frame26":motion?"frame0":cpuReference?"gpu":"native";
+ const key=Object.hasOwn(options,choice)?choice:sweep?"guided":retime?"frame48":shutter?"frame37":title?"frame26":motion?"frame0":cpuReference?"gpu":"native";
  const keys=motion?Object.keys(options):Object.keys(names).filter(k=>Object.hasOwn(options,k));
  version.replaceChildren(...keys.map(k=>new Option(names[k]??"Frame "+k.slice(5),k)));
  version.value=key;
  byId("depth").textContent=coated||sweep?"five":cpuReference||id==="mesh"?"two":"eight";
- const guide=sweep?"compare/coupling-motion.md":shutter?"browser-shutter.md":title?"compare/title.md":coated?"gpu-iridescence.md":motion?"compare/motion.md":rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
- document.querySelector("nav a").href=shutter?"../#shutter":id==="coupling"||sweep?"../#coupling":coated||title?"../#coated":"../";
+ const guide=sweep?"compare/coupling-motion.md":retime?"browser-retiming.md":shutter?"browser-shutter.md":title?"compare/title.md":coated?"gpu-iridescence.md":motion?"compare/motion.md":rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ document.querySelector("nav a").href=retime?"../#retime":shutter?"../#shutter":id==="coupling"||sweep?"../#coupling":coated||title?"../#coated":"../";
  byId("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+guide;
  const label=version.selectedOptions[0].textContent;
  byId("label").textContent="Ironshot · "+label;

@@ -19,10 +19,11 @@ const file = (name, data, path = "") => ({
   size: data.length,
   webkitRelativePath: path,
   text: async () => data,
-  arrayBuffer: async () => new TextEncoder().encode(data).buffer,
+  arrayBuffer: async () =>
+    typeof data === "string" ? new TextEncoder().encode(data).buffer : data,
 });
-const read = (doc, assets = []) =>
-  FilmProject.read([file("film.json", JSON.stringify(doc)), ...assets], {
+const read = (doc, assets = [], loader = FilmProject) =>
+  loader.read([file("film.json", JSON.stringify(doc)), ...assets], {
     backend: "cpu",
     quality: "0",
     format: "png",
@@ -470,4 +471,177 @@ test("composition validation rejects unknown references, nested children and out
       read({ tracks: [[{ ...shot, ...change }]], compositions: { badge } }),
       error,
     );
+});
+
+// Only the media decoder and Rust ramp table are stubs. Exercise the actual
+// browser asset pool, clock validation, waveform parser and archive writer.
+const silence = Buffer.alloc(16044);
+Buffer.from(
+  "52494646a43e000057415645666d74201000000001000100401f0000803e00000200100064617461803e0000",
+  "hex",
+).copy(silence);
+const plate_ramp = {
+  sound: "varispeed",
+  keys: [
+    { at: 0, speed: "1/2" },
+    { at: 4, speed: "3/2" },
+  ],
+};
+const positions = [0, 0.625, 1.5, 2.625, 4];
+
+function movieSession() {
+  const calls = [];
+  const api = runInNewContext(
+    source + "\n({ FilmFiles, FilmProject, PlateAsset, WaveAsset, ViewerProject })",
+    {
+      Blob,
+      TextEncoder,
+      TextDecoder,
+      MovieClock: { frames: () => 24 },
+      MovieAudio: {
+        async decode(movie) {
+          calls.push(movie);
+          if (movie.name === "silent.mov") return null;
+          if (movie.name === "bad.webm") throw Error("Cannot decode this stream");
+          return new api.WaveAsset(movie.name + ".wav", Uint8Array.from(silence));
+        },
+      },
+      wasm_bindgen: {
+        ramp_clock(spec, n, d, first, length) {
+          assert.deepEqual(JSON.parse(spec), plate_ramp);
+          assert.deepEqual([n, d, first, length], [24, 1, 0, 4]);
+          return Float64Array.of(4, ...positions.flatMap((x) => [Math.floor(x), x / 24]));
+        },
+      },
+    },
+  );
+  api.PlateAsset.prototype.decoder = async () => ({
+    source: { videoWidth: 30, videoHeight: 16, duration: 1 },
+    close() {},
+  });
+  return { ...api, calls };
+}
+
+test("movie sound shares decodes by file across children, including silent tracks", async () => {
+  const { FilmFiles, calls } = movieSession();
+  const parent = { version: 1, media: { window: { type: "comp", path: "nested/title.json" } } };
+  const pool = new FilmFiles([
+    file("parent.json", JSON.stringify(parent), "root/parent.json"),
+    file("title.json", '{"version":1}', "root/nested/title.json"),
+    file("take.mp4", "A", "root/take.mp4"),
+    file("take.mp4", "B", "root/nested/take.mp4"),
+    file("silent.mov", "C", "root/silent.mov"),
+    file("bad.webm", "D", "root/bad.webm"),
+    file("voice.wav", silence, "root/voice.wav"),
+  ]);
+  const child = await pool.child("nested/title.json");
+  const [a, b] = await Promise.all([pool.wave("take.mp4"), child.wave("../take.mp4")]);
+  assert.equal(a, b);
+  assert.equal(a.movie, await pool.plate("take.mp4"));
+  assert.notEqual(a, await child.wave("take.mp4"));
+  assert.equal(await pool.wave("voice.wav"), await child.wave("../voice.wav"));
+  assert.equal(await pool.wave("silent.mov"), null);
+  assert.equal(await child.wave("../silent.mov"), null);
+  await assert.rejects(pool.wave("bad.webm"), /Cannot decode/);
+  await assert.rejects(pool.wave("../outside.mp4"), /folder/);
+  assert.equal(calls.length, 4);
+
+  // File sizes reserve the audio budget before reading actual samples.
+  const full = new FilmFiles([
+    file("film.json", "{}"),
+    file("clip.mov", "movie"),
+    ...["a.wav", "b.wav"].map((name) => ({ ...file(name, silence), size: 32 << 20 })),
+  ]);
+  await full.wave("a.wav");
+  await full.wave("b.wav");
+  await assert.rejects(full.wave("clip.mov"), /64 MiB/);
+});
+
+test("ramped pictures and automated movie sound survive projects, native JSON and ZIP", async () => {
+  const { FilmProject: Film, ViewerProject: Project, calls } = movieSession();
+  const take = { start: 0, end: 4, input: "take.mp4" };
+  const level = [
+    { at: 0, value: -18, ease: "bezier", bezier: [0.2, 0, 0.8, 1] },
+    { at: 4, value: -3 },
+  ];
+  const strip = {
+    ...take,
+    gain_db: level,
+    fade_in: 1,
+    fade_out: 1,
+    equal_power_fades: true,
+    keys: positions.map((x, i) => [i, x / 24]),
+  };
+  const sound = [[strip], [{ ...take, audio_offset_samples: -239 }]];
+  const plate_clock = { rate: [24, 1], first: 0, speed: [1, 1] };
+  const shot = { start: 0, end: 4, plate: "take.mp4", plate_ramp, plate_clock };
+  const doc = { fps: 24, tracks: [[shot]], luts: { grade: "look.cube" }, sound };
+  const files = [file("take.mp4", "picture"), file("look.cube", "table")];
+  const edit = await read(doc, files, Film);
+  const packed = Project.packSequence(edit, edit.sequence, edit.edit, edit.soundtrack);
+  const restored = await Project.unpack(packed);
+  const dangling = Project.packSequence(edit, edit.sequence, edit.edit, {
+    clips: edit.soundtrack.clips,
+    pack: (wavs) => edit.soundtrack.pack(wavs, () => 99),
+  });
+  await assert.rejects(Project.unpack(dangling), /movie reference/);
+  for (const { sequence, soundtrack } of [edit, restored]) {
+    const [a, b] = soundtrack.clips;
+    assert.equal(a.asset, b.asset);
+    assert.equal(a.asset.movie, sequence.items[0].plate.asset);
+    const out = Film.write(sequence, 1, soundtrack);
+    const plain = parse(out);
+    assert.deepEqual(plain.tracks[0][0].plate_clock, plate_clock);
+    assert.deepEqual(plain.tracks[0][0].plate_ramp, plate_ramp);
+    assert.deepEqual(plain.sound, sound);
+    assert.deepEqual(plain.luts, doc.luts);
+    assert.deepEqual([...out.assets.keys()].sort(), ["look.cube", "take.mp4"]);
+  }
+  const bundle = Film.write(restored.sequence, 1, restored.soundtrack, true);
+  const manifest = parse(bundle);
+  for (const row of manifest.sound) assert.equal(row[0].input, "take.mp4.wav");
+  const zip = Buffer.from(await filmArchive(bundle).arrayBuffer());
+  assert.equal(zip.readUInt16LE(zip.length - 12), 4);
+  assert.ok(zip.includes(silence) && zip.includes(bundle.bytes));
+  const assets = Array.from(bundle.assets, ([name, bytes]) => file(name, bytes));
+  const reopened = await read(manifest, assets, Film);
+  assert.equal(calls.length, 1, "projects and extracted bundles must use the saved WAV");
+  assert.deepEqual(parse(Film.write(reopened.sequence, 1, reopened.soundtrack)), manifest);
+  await assert.rejects(
+    read({ tracks: [[{ ...shot, plate_clock: undefined }]] }, files, Film),
+    /plate_clock/,
+  );
+});
+
+test("sound-only movie references fall back to the portable WAV when the movie is absent", async () => {
+  const { FilmProject: Film, ViewerProject: Project } = movieSession();
+  const shot = { start: 0, end: 4, solid: [0, 0, 0, 1] };
+  const doc = (input) => ({ tracks: [[shot]], sound: [[{ input, start: 0, end: 4 }]] });
+  const edit = await read(doc("clip.mp4"), [file("clip.mp4", "source")], Film);
+  const saved = Project.packSequence(edit, edit.sequence, edit.edit, edit.soundtrack);
+  const { sequence, soundtrack } = await Project.unpack(saved);
+  const out = Film.write(sequence, 1, soundtrack);
+  assert.equal(parse(out).sound[0][0].input, "clip.mp4.wav");
+  assert.match(out.notices.join(" "), /ZIP/);
+  const bundle = Film.write(sequence, 1, soundtrack, true);
+  assert.deepEqual([...bundle.assets.keys()], ["clip.mp4.wav"]);
+  await assert.rejects(read(doc("silent.mov"), [file("silent.mov", "silent")], Film), /No audio/);
+});
+
+test("duplicate extracted WAV names stay portable at the filename limit", async () => {
+  const { FilmProject: Film } = movieSession();
+  const movie = "x".repeat(232) + ".mp4";
+  const wav = movie + ".wav";
+  const doc = {
+    tracks: [[{ start: 0, end: 1, plate: movie }]],
+    sound: [movie, wav].map((input) => [{ start: 0, end: 1, input }]),
+  };
+  const edit = await read(doc, [file(movie, "movie"), file(wav, silence)], Film);
+  const bundle = Film.write(edit.sequence, 1, edit.soundtrack, true);
+  const files = Array.from(bundle.assets, ([name, bytes]) => file(name, bytes));
+  assert.equal(files.length, 3);
+  assert.ok(files.every(({ name }) => name.length <= 240));
+  const restored = await read(parse(bundle), files, Film);
+  const [first, second] = restored.soundtrack.clips;
+  assert.notEqual(first.asset, second.asset);
 });

@@ -978,11 +978,18 @@
       new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], name, { type });
     if (study !== "titles") {
       const source = "__MOTION_FILES__";
-      const blur = study === "shutter";
+      const target = {
+        shutter: { marker: "swipe", shot: "card1" },
+        motion: { marker: "fan", shot: "card3" },
+        retime: { marker: "rush", shot: "assembly" },
+      };
       const files = source
-        .filter(([name]) => name !== (blur ? "motion.json" : "shutter.json"))
+        .filter(([name]) => {
+          if (study === "retime") return name === "retime.json" || name === "coupling.webm";
+          return !Object.hasOwn(target, name.split(".")[0]) || name === study + ".json";
+        })
         .map((args) => asset(...args));
-      return openProject(files[0], files, blur ? { marker: "swipe", shot: "card1" } : { marker: "fan", shot: "card3" });
+      return openProject(files[0], files, target[study]);
     }
     const film = asset("coating.json", "__TITLE_EDIT__", "application/json");
     return openProject(film, [film, asset("coated.webm", "__TITLE_PLATE__", "video/webm")], {
@@ -1459,6 +1466,7 @@
     $("sampleFilm").onclick = () => openStudy("titles");
     $("sampleMotion").onclick = () => openStudy("motion");
     $("sampleShutter").onclick = () => openStudy("shutter");
+    $("sampleRetime").onclick = () => openStudy("retime");
     $("file").onchange = (event) => openFiles(event.target.files);
     for (const [button, input] of [
       ["openFilm", "filmFiles"],
@@ -1716,6 +1724,7 @@
       }
     };
     window.addEventListener("keydown", (e) => {
+      if ($("rampDialog").open) return;
       if (e.target.closest("#editor input,#editor textarea,#editor select,#filmFps")) return;
       if (
         !sourceTimeline &&
@@ -1792,7 +1801,7 @@
     backend.disabled = false;
     if (["#coupling", "#coated"].includes(location.hash)) openCoupling(location.hash.slice(1));
     draw();
-    if (["#titles", "#motion", "#shutter"].includes(location.hash)) await openStudy(location.hash.slice(1));
+    if (["#titles", "#motion", "#shutter", "#retime"].includes(location.hash)) await openStudy(location.hash.slice(1));
     loading.hidden = true;
     document.body.dataset.ready = "true";
   } catch (error) {

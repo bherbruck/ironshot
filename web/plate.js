@@ -270,9 +270,9 @@ class PlateAsset {
               source.duration.toFixed(3) +
               " s. Trim the shot or lower its offset.",
           );
-        // A 1 ms WebM time base rounds 25/24 s up to 1.042 s. Seek just
-        // past the half-tick so a rounded-up PTS still selects frame 25.
-        const inset = this.type === "video/webm" ? 0.00051 : 0.0001;
+        // Containers can quantize a CFR presentation timestamp to the
+        // nearest millisecond. Seek past the maximum accepted rounding.
+        const inset = 0.00051;
         const target = Math.min(time + inset, (time + source.duration) / 2);
         if (Math.abs(source.currentTime - target) > 1e-6)
           await wait("seeked", () => {
@@ -380,6 +380,7 @@ class PlateClock {
 class PlateClip {
   #offsetNs;
   #durationNs;
+  #rampFrames;
 
   // Keep authored layer controls independent of the asset and of the
   // editor's timing fields. The native renderer validates individual effects,
@@ -426,6 +427,7 @@ class PlateClip {
       keys = [],
       plate_keys,
       plate_clock,
+      plate_ramp,
       offset = 0,
       scale = 1,
       plate_exposure = 0,
@@ -465,8 +467,11 @@ class PlateClip {
       (asset.linear !== "exr" || typeof pass !== "string" || !pass.length || pass.length > 255)
     )
       throw Error("Use a named EXR pass on an EXR plate.");
-    if (asset.frames && asset.duration !== this.plateClock.seconds(asset.frames.length))
+    if (asset.frames && asset.duration !== this.plateClock.seconds(asset.frames.length)) {
+      if (plate_ramp != null)
+        throw Error("A ramp requires an image sequence at the timeline rate.");
       asset = PlateAsset.series(asset.frames, this.plateClock);
+    }
     this.asset = asset;
     this.settings = {
       ...PlateClip.#layerFields(settings),
@@ -532,7 +537,51 @@ class PlateClip {
       );
     this.#offsetNs = BigInt(Math.round(offset * 1e9));
     this.#durationNs = this.clock.ticks(length, 1e9, "floor");
+    if (plate_ramp != null) {
+      this.#rampFrames = this.#ramp(plate_ramp);
+      this.settings.plate_ramp = plate_ramp;
+    }
     if (asset.composition && plate_clock) this.validate({ first: 0, last: length - 1 });
+  }
+
+  #ramp(spec) {
+    const { length, plate_clock, offset } = this.settings;
+    if (!plate_clock) throw Error("plate_ramp requires plate_clock.");
+    if (!this.asset.video || this.asset.composition)
+      throw Error("Use a movie or image sequence for plate_ramp.");
+    const [n, d] = plate_clock.speed;
+    if (n !== 1 || d !== 1 || offset)
+      throw Error("plate_ramp requires speed [1, 1] and no source offset.");
+    const rate = this.clock;
+    for (const source of [this.sampler.clock, this.plateClock])
+      if (source.n !== rate.n || source.d !== rate.d)
+        throw Error("A ramp requires matching timeline, plate and source clock rates.");
+    if (typeof wasm_bindgen === "undefined" || typeof wasm_bindgen.ramp_clock !== "function")
+      throw Error("This viewer needs the WebAssembly ramp clock to load plate_ramp.");
+    const table = wasm_bindgen.ramp_clock(
+      JSON.stringify(spec),
+      rate.n,
+      rate.d,
+      plate_clock.first,
+      length,
+    );
+    // The Rust clock checks the full authored curve, including portions
+    // hidden by a trim. Its last boundary is for sound, never a picture.
+    const count = this.asset.frames?.length ?? MovieClock.frames(this.asset, rate);
+    if (table.length !== 2 * length + 3 || !Number.isSafeInteger(table[0]) || table[0] <= 0)
+      throw Error("Invalid WebAssembly ramp clock.");
+    if (table[0] > count)
+      throw Error(
+        "Ramp needs " + table[0] + " source pictures, but only " + count + " are available.",
+      );
+    const frames = new Uint32Array(length);
+    for (let i = 0; i < length; i++) {
+      const frame = table[1 + 2 * i];
+      if (!Number.isInteger(frame) || frame < 0 || frame >= count)
+        throw Error("Ramp picture outside the source.");
+      frames[i] = frame;
+    }
+    return frames;
   }
 
   get maxFrame() {
@@ -554,6 +603,12 @@ class PlateClip {
 
   #pictureIndex(frame) {
     const { length, plate_clock, plate_keys } = this.settings;
+    if (this.#rampFrames) {
+      // The clock already floored the exact integrated position. Rebuilding
+      // an ordinal from continuous seconds can advance a picture too early.
+      if (!(frame >= 0 && frame < length)) throw Error("Frame outside ramp window.");
+      return this.#rampFrames[Math.floor(frame)];
+    }
     // ShotSequence supplies the center position for a native plate_clock.
     // Its exact rational source time is independent of the shutter tap.
     if (plate_clock)
@@ -591,8 +646,14 @@ class PlateClip {
     return this.#pictureIndex(frame);
   }
 
-  frameTime(frame) {
-    return this.asset.video ? this.plateClock.seconds(this.#pictureIndex(frame)) : 0;
+  // The native edit stores source-relative times. A movie element seeks
+  // on its container timeline, which can have a nonzero first video PTS.
+  frameTime(frame, container = false) {
+    if (!this.asset.video) return 0;
+    const time = this.plateClock.seconds(this.#pictureIndex(frame));
+    return container && this.#rampFrames && !this.asset.frames
+      ? Math.max(0, time + MovieClock.start(this.asset))
+      : time;
   }
 
   validate(shot) {
@@ -622,7 +683,8 @@ class PlateClip {
   film(entry, outputClock, reference) {
     const { shot, length } = entry;
     const { first, last, rate } = shot;
-    const { fit, scale, position, offset, keys, plate_keys, plate_clock } = this.settings;
+    const { fit, scale, position, offset, keys, plate_keys, plate_clock, plate_ramp } =
+      this.settings;
     const spec = {
       ...PlateClip.#layerFields(this.settings),
       fit,
@@ -643,7 +705,18 @@ class PlateClip {
     if (this.settings.plate_rect) spec.plate_rect = this.settings.plate_rect;
     if (this.settings.plate_canvas) spec.plate_canvas = this.settings.plate_canvas;
     if (this.settings.exr_pass) spec.exr_pass = this.settings.exr_pass;
-    if (plate_clock && !offset && !first && rate === 1) return { ...spec, plate_clock };
+    if (plate_ramp) {
+      // A trim slides the visible window without rebasing the authored curve.
+      // Reversed or rescaled edits use the sampled plate_keys path below.
+      if (rate === 1 && this.clock.n === outputClock.n && this.clock.d === outputClock.d)
+        return {
+          ...spec,
+          plate_clock,
+          plate_ramp: first
+            ? { ...plate_ramp, offset: (plate_ramp.offset ?? 0) + first }
+            : plate_ramp,
+        };
+    } else if (plate_clock && !offset && !first && rate === 1) return { ...spec, plate_clock };
     if (spec.generator && this.sampler && (first || rate !== 1)) {
       spec.plate_clock = this.sampler.retimeGenerator(shot, length, plate_clock);
       return spec;
@@ -753,7 +826,7 @@ class PlatePool {
           : asset.frames
             ? Math.round(plate.frameTime(frame) * plate.plateClock.fps)
             : asset.video
-              ? plate.frameTime(frame)
+              ? plate.frameTime(frame, true)
               : 0;
       const source = asset.frames?.[key] ?? asset;
       const sample = source.linear ? (settings.exr_pass ?? asset.defaultPass) : key;
@@ -832,7 +905,7 @@ class PlatePool {
       const plate = layer.shot.plate;
       if (!plate || plate.asset.composition != null) continue;
       const { asset } = plate;
-      const time = plate.frameTime(layer.frame);
+      const time = plate.frameTime(layer.frame, true);
       const image = asset.frames ? asset.frames[Math.round(time * plate.plateClock.fps)] : asset;
       if (!image) throw Error("Frame outside the supplied image sequence.");
       layer.source = image;

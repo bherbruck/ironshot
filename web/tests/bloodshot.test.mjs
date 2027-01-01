@@ -6,10 +6,39 @@ import { runInNewContext } from "node:vm";
 const source = ["timeline", "audio", "plate", "sequence", "bloodshot", "film"]
   .map((name) => readFileSync(new URL("../" + name + ".js", import.meta.url), "utf8"))
   .join("\n");
-const { Bloodshot, FilmProject, ViewerProject, PlateAsset, PlateClock, FrameRate } =
+// Mirror the fixed rational test vector in tests/v1_ramp.rs. The native
+// clock outputs both held picture ordinals and continuous audio seconds.
+const rampKeys = [
+  { at: 0, speed: "1/2", hold: true },
+  { at: 2, speed: "1" },
+  { at: 6, speed: "3" },
+];
+const positions = [1.5, 2, 3.25, 5, 7.25, 10];
+const bindings = {
+  MovieAudio: { decode: async () => null },
+  MovieClock: {
+    frames(movie) {
+      assert.equal(movie.video, true);
+      return 10;
+    },
+  },
+  wasm_bindgen: {
+    ramp_clock(json, n, d, first, duration) {
+      const ramp = JSON.parse(json);
+      assert.deepEqual(ramp.keys, rampKeys);
+      assert.deepEqual([n, d, first, ramp.offset], [30000, 1001, 1, 1]);
+      if (duration > 5) throw "ramp offset + duration exceeds final key";
+      return Float64Array.from([
+        10,
+        ...positions.slice(0, duration + 1).flatMap((x) => [Math.floor(x), (x * d) / n]),
+      ]);
+    },
+  },
+};
+const { Bloodshot, FilmProject, ViewerProject, PlateAsset, PlateClock, FrameRate, WaveAsset } =
   runInNewContext(
-    source + "\n({Bloodshot,FilmProject,ViewerProject,PlateAsset,PlateClock,FrameRate})",
-    { Blob, TextEncoder, TextDecoder },
+    source + "\n({Bloodshot,FilmProject,ViewerProject,PlateAsset,PlateClock,FrameRate,WaveAsset})",
+    { Blob, TextEncoder, TextDecoder, ...bindings },
   );
 // The browser integration test exercises real decoders. Node uses the
 // original media bytes but stands in for the browser's metadata callback.
@@ -542,6 +571,245 @@ function oneSecondWav() {
   return wav;
 }
 
+const rampEdit = () => ({
+  version: 1,
+  size: [16, 16],
+  rate: "30000/1001",
+  media: {
+    shot: {
+      type: "image_sequence",
+      rate: "30000/1001",
+      pattern: "frame%03d.png",
+      count: 10,
+    },
+  },
+  clips: [
+    clip("a", "shot", 0, {
+      in: 1,
+      duration: 5,
+      audio: false,
+      ramp: { offset: 1, keys: rampKeys },
+    }),
+  ],
+});
+
+test("v1 trimmed image ramps retain rational clocks and seek held ordinals out of order", async () => {
+  const image = example("openpbr.png");
+  const frames = Array.from({ length: 10 }, (_, i) => file("frame00" + i + ".png", image));
+  const doc = rampEdit();
+  const project = await read(doc, frames);
+  for (const { sequence } of [project, await pack(project)]) {
+    const { plate } = sequence.items[0];
+    for (const index of [4, 0, 2, 1, 3])
+      assert.equal(plate.frameTime(index), (Math.floor(positions[index]) * 1001) / 30000);
+    const shot = exportFilm(sequence).tracks[0][0];
+    assert.deepEqual(shot.plate_ramp, doc.clips[0].ramp);
+    assert.deepEqual(shot.plate_clock, { first: 1, speed: [1, 1], rate: [30000, 1001] });
+  }
+});
+
+test("v1 ramps reject conflicting clocks, missing sound choices and hidden out-of-range tails", async () => {
+  for (const [patch, error] of [
+    [{ speed: 1 }, /ramp/],
+    [{ clock: "pictures" }, /ramp/],
+    [{ audio: undefined }, /audio:false/],
+    [{ audio: true }, /varispeed/],
+    [{ duration: 6 }, /offset.*duration/],
+    [{ video: false }, /ramp/],
+  ]) {
+    const doc = rampEdit();
+    Object.assign(doc.clips[0], patch);
+    await assert.rejects(Bloodshot.read(doc, {}), error);
+  }
+  const doc = rampEdit();
+  doc.clips[0].duration = 1;
+  doc.media.shot.count = 9;
+  await assert.rejects(Bloodshot.read(doc, {}), /requires 10 source frames/);
+  doc.media.shot.rate = 24;
+  await assert.rejects(Bloodshot.read(doc, {}), /project rate/);
+  doc.media.shot = { type: "solid" };
+  await assert.rejects(Bloodshot.read(doc, {}), /moving video/);
+});
+
+const movie = "rushes/test.mp4";
+const movieEdit = (patch) => ({
+  ...rampEdit(),
+  media: { shot: movie },
+  clips: [clip("a", "shot", 0, { in: 1, duration: 5, ...patch })],
+});
+const moviePool = {
+  async plate(name) {
+    assert.equal(name, movie);
+    return { name, duration: 1, video: true };
+  },
+  async wave(name) {
+    assert.equal(name, movie);
+    return new WaveAsset("movie.wav", oneSecondWav());
+  },
+};
+const envelope = [
+  {
+    at: -3,
+    value: -40,
+    ease: "bezier",
+    bezier: [0.1, 0.2, 0.6, 1],
+    audio_range: { quiet: -80, loud: 0 },
+  },
+  { at: 1, value: -20, ease: "smooth" },
+  { at: 3, value: 0, ease: "hold" },
+  { at: 20, value: -6 },
+];
+
+test("movie varispeed remaps continuous seconds through the exclusive boundary", async () => {
+  const ramp = { offset: 1, keys: rampKeys, sound: "varispeed" };
+  const doc = movieEdit({ audio: true, ramp, gain_db: envelope, fade_in: 1, fade_out: 2 });
+  const { film, warning } = await Bloodshot.read(doc, moviePool);
+  assert.equal(warning, "");
+  assert.deepEqual(plain(film.tracks[0][0].plate_ramp), ramp);
+  assert.deepEqual(plain(film.sound), [
+    [
+      {
+        start: 0,
+        end: 5,
+        input: movie,
+        gain_db: envelope,
+        equal_power_fades: true,
+        fade_in: 1,
+        fade_out: 2,
+        keys: positions.map((position, i) => [i, (position * 1001) / 30000]),
+      },
+    ],
+  ]);
+  for (const patch of [{ audio: false }, { audio_offset_samples: 0 }, { video: false }])
+    await assert.rejects(
+      Bloodshot.read(movieEdit({ audio: true, ramp, ...patch }), moviePool),
+      /ramp/,
+    );
+  await assert.rejects(
+    Bloodshot.read(doc, { ...moviePool, wave: async () => null }),
+    /no audio track/,
+  );
+});
+
+test("a ramped movie uses one cached decode and retains linked sound after reopening", async (t) => {
+  const decode = t.mock.method(
+    bindings.MovieAudio,
+    "decode",
+    async () => new WaveAsset("test.mp4.wav", oneSecondWav()),
+  );
+  const ramp = { offset: 1, keys: rampKeys, sound: "varispeed" };
+  const project = await read(movieEdit({ audio: true, ramp }), [
+    file("test.mp4", example("coupling.mp4")),
+  ]);
+  for (const { sequence, soundtrack } of [project, await pack(project)]) {
+    const out = FilmProject.write(sequence, 1, soundtrack);
+    const native = JSON.parse(new TextDecoder().decode(out.bytes));
+    const shot = native.tracks[0][0],
+      strip = native.sound[0][0];
+    assert.deepEqual(shot.plate_ramp, ramp);
+    assert.equal(strip.input, shot.plate);
+    assert.equal(out.assets.size, 1);
+    assert.equal(sequence.items[0].plate.frameTime(2), (3 * 1001) / 30000);
+    assert.equal(strip.keys[2][1], (3.25 * 1001) / 30000);
+    const zip = FilmProject.write(sequence, 1, soundtrack, true);
+    assert.deepEqual([...zip.assets.keys()], ["test.mp4", "test.mp4.wav"]);
+  }
+  assert.equal(decode.mock.callCount(), 1);
+});
+
+test("movie audio defaults on, can play alone, and warns on failed automatic decoding", async () => {
+  const doc = movieEdit({ speed: "3/2" });
+  const { film } = await Bloodshot.read(doc, moviePool);
+  assert.equal(film.sound[0][0].input, movie);
+  assert.deepEqual(plain(film.sound[0][0].keys), [
+    [0, 1001 / 30000],
+    [5, (8.5 * 1001) / 30000],
+  ]);
+  const only = movieEdit({ video: false, audio: true, audio_offset_samples: -12 });
+  const lowered = await Bloodshot.read(only, moviePool);
+  assert.equal(lowered.film.sound[0][0].audio_offset_samples, -12);
+  assert.deepEqual(plain(lowered.film.tracks[0][0].solid), [0, 0, 0, 0]);
+  const silent = { ...moviePool, wave: async () => null };
+  const muted = await Bloodshot.read(doc, silent);
+  assert.equal(muted.warning, "");
+  assert.equal(muted.film.sound.length, 0);
+  await assert.rejects(Bloodshot.read(only, silent), /no audio track/);
+  let attempts = 0;
+  const unavailable = {
+    ...moviePool,
+    async wave() {
+      attempts++;
+      throw Error("codec unavailable");
+    },
+  };
+  const fallback = await Bloodshot.read(doc, unavailable);
+  assert.match(fallback.warning, /test.mp4.*codec unavailable/);
+  assert.equal(fallback.film.sound.length, 0);
+  for (const patch of [{ audio: true }, { video: false }, { audio_offset_samples: 0 }])
+    await assert.rejects(Bloodshot.read(movieEdit(patch), unavailable), /codec unavailable/);
+  assert.equal(attempts, 4);
+  await Bloodshot.read(movieEdit({ audio: false }), unavailable);
+  const child = await Bloodshot.read(movieEdit({ audio: true }), unavailable, true);
+  assert.equal("sound" in child.film, false);
+  assert.match(child.warning, /picture only/);
+  assert.equal(attempts, 4);
+});
+
+test("WAV gain curves, equal-power fades and signed offsets survive portable and native save", async () => {
+  const doc = { ...childEdit(), rate: 24 };
+  doc.media.level = "level.wav";
+  doc.clips.push(
+    clip("sound", "level", 1, {
+      duration: 6,
+      gain_db: envelope,
+      audio_offset_samples: -12,
+      fade_in: 1,
+      fade_out: 1,
+    }),
+  );
+  const project = await read(doc, [file("level.wav", oneSecondWav())]);
+  for (const { sequence, soundtrack } of [project, await pack(project)]) {
+    const out = FilmProject.write(sequence, 1, soundtrack);
+    const [strip] = JSON.parse(new TextDecoder().decode(out.bytes)).sound[0];
+    assert.deepEqual(strip.gain_db, envelope);
+    assert.equal(strip.equal_power_fades, true);
+    assert.equal(strip.audio_offset_samples, -12);
+    assert.equal(strip.fade_in, 1);
+    assert.equal(strip.fade_out, 1);
+  }
+});
+
+test("gain and offset validation covers silent pictures and offscreen keys", async () => {
+  const doc = childEdit();
+  doc.clips[0].gain_db = envelope;
+  await Bloodshot.read(doc, {});
+  for (const gain_db of [
+    [],
+    null,
+    [{ at: 0, value: 37 }],
+    [
+      { at: 1, value: 0 },
+      { at: 1, value: 0 },
+    ],
+    [{ at: 0, value: 0, ease: "bezier" }],
+  ]) {
+    doc.clips[0].gain_db = gain_db;
+    await assert.rejects(Bloodshot.read(doc, {}), /gain|key|bezier/i);
+  }
+  doc.clips[0].gain_db = 0;
+  doc.clips[0].audio_offset_samples = 1;
+  await assert.rejects(Bloodshot.read(doc, {}), /audio stream/);
+  for (const audio_offset_samples of [480001, -480001, 0.1, null])
+    await assert.rejects(
+      Bloodshot.read(movieEdit({ audio_offset_samples }), moviePool),
+      /audio_offset_samples/,
+    );
+  await assert.rejects(
+    Bloodshot.read(movieEdit({ audio_offset_samples: 0, speed: 2 }), moviePool),
+    /speed 1/,
+  );
+});
+
 test("linked films keep local shutter and markers but extend transparent tails without mixing child sound", async () => {
   const child = childEdit();
   Object.assign(child, {
@@ -554,10 +822,9 @@ test("linked films keep local shutter and markers but extend transparent tails w
   const parent = parentEdit();
   parent.clips = [clip("window", "unit", 0, { duration: 15 })];
   const { film, names, warning } = await link(parent, child, {
-    async model(name, audio) {
-      assert.equal(audio, true);
+    async wave(name) {
       assert.equal(name, "local.wav");
-      return { name, bytes: oneSecondWav() };
+      return new WaveAsset(name, oneSecondWav());
     },
   });
   const linked = film.compositions.unit;

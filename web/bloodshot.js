@@ -183,6 +183,73 @@ class Bloodshot {
       );
   }
 
+  static #ramp(c, asset, plate, clock) {
+    if (c.ramp == null) return null;
+    if (
+      c.speed != null ||
+      c.audio_offset_samples !== undefined ||
+      (c.clock ?? "time") !== "time" ||
+      c.video === false ||
+      !(asset.plate_files || plate?.video)
+    )
+      throw Error("A ramp needs moving video, the time clock and no speed or audio offset.");
+    const muted = c.audio === false && c.ramp.sound === undefined;
+    const varispeed = c.audio === true && plate?.video && c.ramp.sound === "varispeed";
+    if (!muted && !varispeed)
+      throw Error("Use audio:false or audio:true with ramp.sound set to varispeed on a movie.");
+
+    if (asset.plate_files && FrameRate.from(asset.plate_rate).toString() !== clock.toString())
+      throw Error("A ramp needs an image sequence at the project rate.");
+    if (typeof wasm_bindgen === "undefined" || typeof wasm_bindgen.ramp_clock !== "function")
+      throw Error("This viewer needs the WebAssembly ramp clock to load speed ramps.");
+    const count = asset.plate_files?.length ?? MovieClock.frames(plate, clock);
+    // Rust integrates rational speeds once per frame. The first entry covers
+    // the entire authored curve, even when the clip shows only a short trim.
+    const mapping = wasm_bindgen.ramp_clock(
+      JSON.stringify(c.ramp),
+      clock.n,
+      clock.d,
+      c.in,
+      c.duration,
+    );
+    if (mapping[0] > count)
+      throw Error(
+        "The ramp requires " + mapping[0] + " source frames, but only " + count + " are available.",
+      );
+    return mapping;
+  }
+
+  static async #soundSource({ pool, child, warnings }, c, asset, input, to) {
+    const offset = c.audio_offset_samples !== undefined;
+    if (!input || (c.audio === false && !offset)) return null;
+    // WAVs have their own trim limits. Movies follow the picture duration
+    // even when the embedded soundtrack ends earlier.
+    if (asset.input && to > (await pool.wave(input)).seconds + 1e-9)
+      throw Error("The requested range exceeds the WAV duration.");
+    if (child) {
+      if (c.audio !== false)
+        warnings.add("Linked compositions use picture only. Add sound to the parent film.");
+      return null;
+    }
+    if (asset.input) return input;
+    const required = c.audio === true || c.video === false || offset;
+    let wave;
+    try {
+      wave = await pool.wave(input);
+    } catch (error) {
+      const reason =
+        "Embedded movie audio unavailable for " + input + ". " + (error.message ?? error);
+      if (required) throw Error(reason + " Supply a separate WAV or disable audio.");
+      warnings.add(reason);
+      return null;
+    }
+    // A positive identification of a silent movie is routine. A decoding
+    // failure above must remain visible even for an implicit soundtrack.
+    if (!wave && required)
+      throw Error("Embedded movie audio requested but " + input + " has no audio track.");
+    return wave && c.audio !== false ? input : null;
+  }
+
   static #blend(mode) {
     if (mode === "over") return "normal";
     if (
@@ -393,14 +460,13 @@ class Bloodshot {
       pool,
       child,
     );
+    const mix = { pool, child, warnings };
     const ids = new Map(),
       tracks = new Map(),
-      sound = new Map(),
-      waves = new Map();
+      sound = new Map();
     let previous,
       length = 0,
-      pictureEnd = 0,
-      muted = false;
+      pictureEnd = 0;
     const append = (rows, track, shot) => {
       if (!rows.has(track)) rows.set(track, []);
       rows.get(track).push(shot);
@@ -417,12 +483,14 @@ class Bloodshot {
             "duration",
             "track",
             "speed",
+            "ramp",
             "clock",
             "audio",
             "video",
             "fade_in",
             "fade_out",
             "gain_db",
+            "audio_offset_samples",
             "opacity",
             "fit",
             "rect",
@@ -449,6 +517,7 @@ class Bloodshot {
           opacity = 1,
           fit = "contain",
           gain_db = 0,
+          audio_offset_samples,
         } = c;
         this.#id(id);
         if (ids.has(id)) throw Error("Duplicate clip ID.");
@@ -490,12 +559,27 @@ class Bloodshot {
             !c.curve_handles.every((x) => Number.isInteger(x) && x >= 0 && x <= 1e6))
         )
           throw Error("Invalid curve_handles.");
-        if (!Number.isFinite(gain_db) || gain_db < -120 || gain_db > 36)
-          throw Error("Use gain_db between −120 and +36.");
+        Soundtrack.validateGain(gain_db);
+        if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1)
+          throw Error("Use opacity from 0 to 1.");
+        const plate = asset.plate ? await pool.plate(asset.plate) : null;
+        const video = !asset.input && c.video !== false;
+        const input = asset.input ?? (plate?.video ? asset.plate : null);
+        const offset = audio_offset_samples !== undefined;
+        if (
+          offset &&
+          (!Number.isInteger(audio_offset_samples) || Math.abs(audio_offset_samples) > 480000)
+        )
+          throw Error("Use a whole audio_offset_samples value from −480000 to 480000.");
+        if (offset && (!input || n !== d))
+          throw Error("audio_offset_samples requires an audio stream at speed 1.");
+        const ramp = this.#ramp(c, asset, plate, clock);
         const common = { start, end, fade_in, fade_out };
         const from = clock.seconds(first),
           to = clock.seconds(first + (duration * n) / d);
-        if (asset.input) {
+        if (!video) {
+          if (!input || c.audio === false) throw Error("The clip has no enabled streams.");
+          if (n <= 0) throw Error("Audio clips require a positive speed.");
           if (
             c.parent != null ||
             c.matte != null ||
@@ -505,29 +589,42 @@ class Bloodshot {
             c.fit_align != null
           )
             throw Error("Picture controls require video.");
-          if (c.audio === false || n <= 0)
-            throw Error("WAV clips require audio and a positive speed.");
-          if (!waves.has(asset.input)) {
-            const file = await pool.model(asset.input, true);
-            waves.set(asset.input, new WaveAsset(file.name, file.bytes));
-          }
-          if (to > waves.get(asset.input).seconds + 1e-9)
-            throw Error("The requested range exceeds the WAV duration.");
-          append(sound, track, {
-            ...asset,
-            ...common,
-            gain_db,
-            keys: [
-              [0, from],
-              [duration, to],
-            ],
-          });
-          continue;
         }
-        if (c.video === false)
-          throw Error("No enabled picture. Use a separate WAV file for movie sound.");
-        if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1)
-          throw Error("Use opacity from 0 to 1.");
+        if (n <= 0 && c.audio !== false) throw Error("Reverse or freeze requires audio:false.");
+        if (plate?.video && !ramp) {
+          const last = clock.seconds(first + ((duration - 1) * n) / d);
+          if (
+            Math.min(from, last) < 0 ||
+            Math.max(from, last) >= plate.duration ||
+            (n > 0 && (!video || n !== d) && to > plate.duration + 1e-6)
+          )
+            throw Error(
+              "The source range exceeds " +
+                plate.name +
+                " at this speed. Adjust in, speed or duration.",
+            );
+        }
+        const audio = await this.#soundSource(mix, c, asset, input, to);
+        if (audio) {
+          if (!sound.has(track) && sound.size >= 8) throw Error("Use up to eight sound tracks.");
+          // The picture clock holds integer ordinals. Sound traverses the
+          // continuous curve, including its exclusive boundary sample.
+          const keys = ramp
+            ? Array.from({ length: duration + 1 }, (_, i) => [i, ramp[2 + 2 * i]])
+            : [
+                [0, from],
+                [duration, to],
+              ];
+          append(sound, track, {
+            ...common,
+            input: audio,
+            gain_db,
+            equal_power_fades: true,
+            keys,
+            ...(offset ? { audio_offset_samples } : {}),
+          });
+        }
+        if (!video) continue;
         if (!["contain", "cover", "stretch"].includes(fit))
           throw Error("Use contain, cover or stretch.");
         const shot = {
@@ -549,40 +646,19 @@ class Bloodshot {
             throw Error("Use an even [x,y,width,height] rectangle with positive size.");
           shot.plate_rect = c.rect.map((x, i) => x / size[i % 2]);
         }
-        const plate = asset.plate ? await pool.plate(asset.plate) : null;
-        if (asset.plate_files || asset.generator || asset.composition) {
-          if (n <= 0 && c.audio !== false) throw Error("Reverse or freeze requires audio:false.");
+        if (asset.plate_files || asset.generator || asset.composition || plate?.video) {
           if (n < 0 && BigInt(first) * BigInt(d) + BigInt(duration - 1) * BigInt(n) < 0n)
             throw Error("The reverse source range reaches before frame zero.");
           shot.plate_clock = { first, speed: [n, d], rate: byPicture ? asset.plate_rate : rate };
+          if (ramp) shot.plate_ramp = c.ramp;
           if (asset.composition)
             this.#compositionRange(shot, compositions.get(asset.composition), duration);
-        } else if (n <= 0 && (!plate?.video || c.audio !== false))
-          throw Error("Reverse or freeze needs moving pictures with audio:false.");
-        if (plate?.video) {
-          if (!child && (c.audio === true || (gain_db !== 0 && c.audio !== false)))
-            throw Error(
-              "Embedded movie audio requires native rendering. Use audio:false and add a separate WAV.",
-            );
-          muted ||= c.audio !== false;
-          const last = clock.seconds(first + ((duration - 1) * n) / d);
-          if (
-            Math.min(from, last) < 0 ||
-            Math.max(from, last) >= plate.duration ||
-            (n > 0 && n !== d && to > plate.duration + 1e-6)
-          )
-            throw Error(
-              "The source range exceeds " +
-                plate.name +
-                " at this speed. Adjust in, speed or duration.",
-            );
-          shot.plate_clock = { first, speed: [n, d], rate };
-        }
+        } else if (n <= 0) throw Error("Reverse or freeze needs moving pictures with audio:false.");
         names.set(shot, id);
         append(tracks, track, shot);
         pictureEnd = Math.max(pictureEnd, end);
       } catch (e) {
-        throw Error("Clip " + (c?.id ?? "?") + ". " + e.message);
+        throw Error("Clip " + (c?.id ?? "?") + ". " + (e.message ?? e));
       }
     }
     if (pictureEnd < length)
@@ -602,15 +678,7 @@ class Bloodshot {
       tracks: [...tracks.values()],
       markers: this.#markers(markers, ids),
     };
-    if (child) {
-      // The parent owns the mix. The transparent tail above still extends
-      // the child's picture range through its last audio-only frame.
-      if (sound.size || muted)
-        warnings.add("Linked compositions use picture only. Add sound to the parent film.");
-    } else {
-      film.sound = [...sound.values()];
-      if (muted) warnings.add("Movie audio stays muted. Add separate WAV clips for sound.");
-    }
+    if (!child) film.sound = [...sound.values()];
     if (compositions.size) film.compositions = Object.fromEntries(compositions);
     if (owners.size) {
       film.groups = Object.fromEntries(

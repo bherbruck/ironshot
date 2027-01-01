@@ -2,6 +2,7 @@
 mod effects;
 pub(crate) mod generator;
 pub(crate) mod groups;
+pub(crate) mod ramp;
 mod text;
 pub(crate) mod transform;
 pub(crate) use text::TextPlate;
@@ -15,8 +16,6 @@ mod child;
 mod host;
 #[cfg(not(target_arch = "wasm32"))]
 mod matte;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod ramp;
 #[cfg(not(target_arch = "wasm32"))]
 mod relight;
 #[cfg(not(target_arch = "wasm32"))]

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use ironshot::animation::FrameRate;
 use serde::Deserialize;
 use serde_json::Value;
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use std::time::Duration;
 
 #[derive(Deserialize)]
@@ -81,6 +82,15 @@ impl Ratio {
     fn nanos(self, fps: FrameRate) -> i128 {
         self.num * 1_000_000_000 * i128::from(fps.denominator())
             / (self.den * i128::from(fps.numerator()))
+    }
+
+    fn ordinal(self) -> u64 {
+        (self.num / self.den) as u64
+    }
+
+    fn seconds(self, fps: FrameRate) -> f64 {
+        (self.num * i128::from(fps.denominator())) as f64
+            / (self.den * i128::from(fps.numerator())) as f64
     }
 }
 
@@ -184,20 +194,27 @@ impl Ramp {
         self.segments[i - 1].position(at)
     }
 
+    /// The full curve's exclusive end, rounded up before any conversion to
+    /// seconds. A trimmed window still requires the tail of the source.
+    fn required_source_frames(&self) -> u64 {
+        // Segment construction bounds both positive terms by i64::MAX.
+        (self.source_end.num as u64).div_ceil(self.source_end.den as u64)
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl Ramp {
     /// Pictures hold the integer source ordinal for the entire shutter.
     /// Floor the rational position before rounding any timestamps.
     pub(crate) fn time(&self, delta: u32) -> Result<Duration> {
         ensure!(delta <= self.duration, "frame outside ramp window");
-        let p = self.position(delta);
-        Ok(self.fps.time((p.num / p.den) as u64))
+        Ok(self.fps.time(self.position(delta).ordinal()))
     }
 
     /// Source position for audio, with no intermediate frame or ns rounding.
     pub(crate) fn continuous_seconds(&self, delta: u32) -> Result<f64> {
         ensure!(delta <= self.duration, "frame outside ramp window");
-        let p = self.position(delta);
-        Ok((p.num * i128::from(self.fps.denominator())) as f64
-            / (p.den * i128::from(self.fps.numerator())) as f64)
+        Ok(self.position(delta).seconds(self.fps))
     }
 
     /// Source time of both visible boundaries, before holding pictures.
@@ -210,7 +227,7 @@ impl Ramp {
     pub(crate) fn check_source(&self, frames: u64) -> Result<()> {
         let end = self.source_end;
         ensure!(
-            end.num <= i128::from(frames) * end.den,
+            self.required_source_frames() <= frames,
             "ramp ends at source frame {}/{}, past {frames}",
             end.num,
             end.den
@@ -219,10 +236,106 @@ impl Ramp {
     }
 }
 
+/// Browser transfer format. Include the right boundary for continuous audio,
+/// but only the first `duration` ordinals describe displayable pictures.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn browser_clock(
+    json: &str,
+    n: u32,
+    d: u32,
+    first: u32,
+    duration: u32,
+) -> Result<Vec<f64>> {
+    ensure!(
+        (1..=72_000).contains(&duration),
+        "expected 1..72000 ramp frames"
+    );
+    let fps = FrameRate::new(n, d)?;
+    let spec = serde_json::from_str(json).context("invalid ramp JSON")?;
+    let ramp = Ramp::new(spec, fps, first, duration)?;
+    let mut out = Vec::with_capacity(1 + 2 * (ramp.duration as usize + 1));
+    // Even the maximum u32 source start plus i32::MAX frames at 16x
+    // lies below 2^53, so every integer picture index is exact in JS.
+    out.push(ramp.required_source_frames() as f64);
+    for delta in 0..=ramp.duration {
+        let p = ramp.position(delta);
+        out.push(p.ordinal() as f64);
+        out.push(p.seconds(ramp.fps));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn browser_pairs_match_native_boundaries_and_require_the_complete_source() -> Result<()> {
+        let spec = json!({"offset":1,"sound":"varispeed","keys":[
+            {"at":0,"speed":"1/2","hold":true},
+            {"at":3,"speed":"2"},
+            {"at":8,"speed":"1/2"}
+        ]});
+        let rate = FrameRate::new(30_000, 1001)?;
+        let table = browser_clock(&spec.to_string(), 30_000, 1001, 7, 4)?;
+        let ramp = Ramp::new(spec, rate, 7, 4)?;
+        // Full source end = 7 + 3 * 1/2 + 5 * (2 + 1/2) / 2 = 14.75.
+        assert_eq!(table.len(), 1 + 2 * 5);
+        assert_eq!(table[0], 15.);
+        assert!(ramp.check_source(14).is_err());
+        ramp.check_source(15)?;
+        for delta in 0..=4 {
+            let i = 1 + 2 * delta as usize;
+            assert_eq!(table[i], rate.frame_at(ramp.time(delta)?) as f64);
+            assert_eq!(table[i + 1], ramp.continuous_seconds(delta)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn browser_keeps_exact_ordinals_when_seconds_round_together() -> Result<()> {
+        // With a large start the two final positions round to the same f64.
+        // Their exact values straddle an integer by about 10^-12 frames.
+        for (a, b, ordinal, required) in [
+            ("999982/999983", "999985/999984", 65_537., 65_538.),
+            ("999983/999984", "999984/999983", 65_538., 65_539.),
+        ] {
+            let spec = json!({"keys":[
+                {"at":0,"speed":a,"hold":true},
+                {"at":1,"speed":b,"hold":true},
+                {"at":2,"speed":"1"}
+            ]});
+            let table = browser_clock(&spec.to_string(), 1, 1, 65_536, 2)?;
+            assert_eq!(table[0], required);
+            assert_eq!(table[5], ordinal);
+            assert_eq!(table[6], 65_538.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn browser_validates_window_clock_and_json_before_expanding() -> Result<()> {
+        let spec = json!({"keys":[{"at":0,"speed":"1"},{"at":72_001,"speed":"1"}]}).to_string();
+        for (n, d, duration) in [(24, 1, 0), (24, 1, 72_001), (24, 0, 1), (241, 1, 1)] {
+            assert!(browser_clock(&spec, n, d, 0, duration).is_err());
+        }
+        assert!(browser_clock("{", 24, 1, 0, 1).is_err());
+        assert!(browser_clock("{}", 24, 1, 0, 1).is_err());
+        let table = browser_clock(&spec, 24, 1, 0, 72_000)?;
+        assert_eq!(table.len(), 144_003);
+        assert_eq!(table[0], 72_001.);
+        assert_eq!(&table[144_001..], &[72_000., 3000.]);
+        // The exclusive endpoint may equal the number of available frames.
+        let last = json!({"offset":72_000,"keys":[
+            {"at":0,"speed":"1"},{"at":72_001,"speed":"1"}
+        ]});
+        assert_eq!(
+            browser_clock(&last.to_string(), 1, 1, 0, 1)?,
+            [72_001., 72_000., 72_000., 72_001., 72_001.]
+        );
+        Ok(())
+    }
 
     #[test]
     fn integrate_both_slopes_then_trim_without_rebasing() -> Result<()> {

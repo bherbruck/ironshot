@@ -145,7 +145,7 @@ Open [linked compositions](browser-compositions.md) with the parent and child fi
 
 For [motion blur](browser-shutter.md), choose **Shutter** on the timeline. Parent and linked clips can store separate shutter settings. Playback uses one sample. Pause or export for the full exposure.
 
-Embedded movie sound stays muted. Add a separate WAV track for preview and Opus export. Explicit embedded audio, picture-indexed movies, speed ramps and gain curves require the [native importer](bloodshot.md). The browser reports unsupported fields during import.
+[Edit a speed ramp](browser-retiming.md) on constant-rate movies or image sequences. Bloodshot v1 imports can use embedded movie audio, gain curves, equal-power fades and sample offsets. If the browser cannot decode a required track, provide a WAV or disable audio. Linked compositions remain picture-only.
 
 ## Exchange films with the native CLI
 
@@ -176,7 +176,7 @@ Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opaci
 
 Video sampling uses `plate_fps` or a separate `plate_rate` pair. An `offset` in seconds can precede normalized `keys` or `plate_keys` in source seconds. Alternatively, `"plate_clock": {"first": 117, "speed": [-2, 1], "rate": [30000, 1001]}` starts at source frame 117 and backs up two frames per output frame. This clock replaces the offset and keys. The viewer preserves unedited mappings, exports simple retimes as a rational clock and bakes more complex edits to source seconds. If a mapping requires more than 8,192 keys, split the shot or save a portable project.
 
-Local WAV strips in `sound` retain their track, `start`, `end`, `offset`, `gain_db`, `fade_in`, `fade_out`, `pan`, `gain_keys`, `pan_keys` and time remapping `keys`. Each curve accepts up to 8,192 keys. A remap spans the entire strip. Use **Clear remap** to return to normal playback before changing its duration. Advanced audio routing, triggers and effects need the native renderer.
+Local WAV and supported movie strips in `sound` retain their track, `start`, `end`, `offset`, `gain_db`, `fade_in`, `fade_out`, `pan`, `gain_keys`, `pan_keys` and time remapping `keys`. Gain and pan curves accept up to 65,536 keys and time remaps accept 72,001. A remap spans the entire strip. Use **Clear remap** to return to normal playback before changing its duration. Advanced audio routing, triggers and effects need the native renderer.
 
 Native JSON export rejects per-part finish overrides, active HDR lighting and nondefault environment strength, rotation or exposure. Use **Save project** to keep all viewer-specific settings, original key timing, assets and the editable source in a portable `.ironshot` file.
 
@@ -319,6 +319,7 @@ node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.
 npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 node web/tests/audio.mjs dist/ironshot.html
+node web/tests/ramps.mjs path/to/ironshot dist/ironshot.html
 node web/tests/plates.mjs dist/ironshot.html
 ```
 

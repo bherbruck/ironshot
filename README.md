@@ -46,6 +46,10 @@ With the same video and fonts, mean RGB error against Bloodshot 0.1.2 ranged fro
 
 Across those same eight frames, Chrome exports from the original MP4 edit differed from Bloodshot by 0.54 to 1.11 RGB levels on average out of 255, and from the Windows CLI by 0.37 to 0.62. These checks measure compositing with a shared movie. To repeat them, follow the [browser test setup](docs/browser-graphics.md#check-a-viewer-build) and run `node web/tests/graphics.mjs dist/ironshot.html --compare` with H.264 support.
 
+**[Edit a speed ramp](https://bherbruck.github.io/ironshot/#retime)** · [Watch the assembly](https://bherbruck.github.io/ironshot/compare/#retime/play) · [Compare with Bloodshot](https://bherbruck.github.io/ironshot/compare/#retime/frame48) · [Editing guide](docs/browser-retiming.md)
+
+Drag a point on the speed graph to retime the coupling and its on-screen chart together. The browser and CLI share the Rust timing code. Imported movie sound can follow the same curve with varispeed playback. The sample itself is silent.
+
 **[Try motion blur](https://bherbruck.github.io/ironshot/#shutter)** · [Compare sharp and blurred frames](docs/browser-shutter.md) · [Open the source project](examples/bloodshot/shutter.json) · [Download the project](https://github.com/bherbruck/ironshot/releases/download/guiding-preview/swipe.ironshot) · [Watch the swipe](https://github.com/bherbruck/ironshot/releases/download/guiding-preview/swipe.mp4) · [Compare with Bloodshot](https://bherbruck.github.io/ironshot/compare/#shutter/frame37)
 
 At the **swipe** marker, choose **Shutter** and switch between one and 16 samples. The viewer uses a single sample while playing and restores the saved exposure on pause and export. The [seven-frame comparison](docs/browser-shutter.md#reproduce-the-comparison) covers the original H.264 media in Chrome, native Ironshot and Bloodshot 0.1.2.

@@ -453,7 +453,14 @@ class ViewerProject {
       hdrs: hdrs.map((asset) => asset.length),
     };
     const wavs = [];
-    if (soundtrack?.clips.length) manifest.sound = soundtrack.pack(wavs);
+    if (soundtrack?.clips.length) {
+      // Reuse a picture's movie for native JSON export. The waveform itself
+      // stays portable even if the source is audio-only or the shot was cut.
+      manifest.sound = soundtrack.pack(wavs, (movie) => {
+        const id = movie?.type?.startsWith("video/") ? plates.indexOf(movie.bytes) : -1;
+        return id < 0 ? null : id;
+      });
+    }
     if (plates.length)
       manifest.plates = plates.map((data, i) => ({ size: data.length, name: names[i] }));
     if (children) manifest.resources = resources.map((bytes) => bytes.length);
@@ -540,8 +547,13 @@ class ViewerProject {
       const plates = sizes[4] ? await PlateAsset.unpack(state.plates, sections[4]) : [];
       if (!sizes[4] && state.plates) throw Error("Missing project plate section.");
       const project = this.#sequence(state, model, hdr, plates, version === 6 ? sections[5] : null);
-      if (sizes[3]) project.soundtrack = Soundtrack.unpack(state.sound, sections[3]);
-      else if (state.sound) throw Error("Missing project WAV section.");
+      if (sizes[3]) {
+        project.soundtrack = Soundtrack.unpack(state.sound, sections[3], (id) => {
+          if (!Number.isInteger(id) || !plates[id]?.video)
+            throw Error("Invalid movie reference for project audio.");
+          return plates[id];
+        });
+      } else if (state.sound) throw Error("Missing project WAV section.");
       return project;
     }
     this.#validate(state, model.length, hdr.length);

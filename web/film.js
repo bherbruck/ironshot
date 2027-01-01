@@ -75,6 +75,7 @@ class FilmFiles {
       projects,
       cache: new Map(),
       plates: new Map(),
+      waves: new Map(),
       models: 0,
       audio: 0,
       plateBytes: 0,
@@ -172,6 +173,34 @@ class FilmFiles {
     }
     return plates.get(bytes);
   }
+
+  // A parent and its children may reference one movie under several paths,
+  // or distinct movies with the same filename. Key the cache by file bytes.
+  async wave(input) {
+    const { waves } = this.#shared;
+    if (typeof input === "string" && /\.wav$/i.test(input)) {
+      const { name, bytes } = await this.model(input, true);
+      if (!waves.has(bytes)) waves.set(bytes, new WaveAsset(name, bytes));
+      return waves.get(bytes);
+    }
+    if (typeof input !== "string" || !/\.(webm|mp4|m4v|mov)$/i.test(input))
+      throw Error("Select a local WAV, WebM, MP4, M4V or MOV for audio.");
+    const movie = await this.plate(input);
+    // Install the pending decode before awaiting it. Cache confirmed silent
+    // movies too, so v1 detection and native sound strips agree.
+    if (!waves.has(movie.bytes)) waves.set(movie.bytes, this.#movieWave(movie));
+    return waves.get(movie.bytes);
+  }
+
+  async #movieWave(movie) {
+    const wave = await MovieAudio.decode(movie);
+    if (wave == null) return null;
+    this.#reserve("audio", wave.bytes.length);
+    wave.movie = movie;
+    wave.generated = true;
+    return wave;
+  }
+
   async sequence(files, clock) {
     if (!Array.isArray(files) || files.length < 1 || files.length > 256)
       throw Error("Use 1 to 256 stills in plate_files.");
@@ -220,6 +249,19 @@ class FilmFiles {
     return { file: matches[0], directory: path.slice(0, -1) };
   }
 
+  #reserve(key, size) {
+    const used = this.#shared[key] + size;
+    if (used > (key === "plateBytes" ? 128 : 64) << 20)
+      throw Error(
+        key === "plateBytes"
+          ? "Film plates exceed 128 MiB in total."
+          : key === "audio"
+            ? "WAV files exceed 64 MiB in total."
+            : "Film models exceed 64 MiB in total.",
+      );
+    this.#shared[key] = used;
+  }
+
   async model(input, audio = false, plate = false, resource = false) {
     if (input == null) return {};
     if (typeof input !== "string")
@@ -234,17 +276,7 @@ class FilmFiles {
     if (file.size > limit << 20) throw Error(file.name + " exceeds " + limit + " MiB.");
     const shared = this.#shared;
     if (!shared.cache.has(file)) {
-      const key = plate ? "plateBytes" : audio ? "audio" : "models";
-      const used = shared[key] + file.size;
-      if (used > (plate ? 128 : 64) << 20)
-        throw Error(
-          plate
-            ? "Film plates exceed 128 MiB in total."
-            : audio
-              ? "WAV files exceed 64 MiB in total."
-              : "Film models exceed 64 MiB in total.",
-        );
-      shared[key] = used;
+      this.#reserve(plate ? "plateBytes" : audio ? "audio" : "models", file.size);
       // Reserve before awaiting so parallel imports share the same read.
       const read = Promise.resolve(file.arrayBuffer()).then((bytes) => new Uint8Array(bytes));
       shared.cache.set(file, read);
@@ -275,7 +307,11 @@ class FilmProject {
     const soundtrack =
       film.sound == null
         ? undefined
-        : await Soundtrack.fromFilm(film.sound, (input) => pool.model(input, true));
+        : await Soundtrack.fromFilm(film.sound, async (input) => {
+            const wave = await pool.wave(input);
+            if (!wave) throw Error("No audio track in " + input + ".");
+            return wave;
+          });
     const { clock } = sequence;
     const source =
       sequence.items.find((item) => item.project) ??
@@ -431,6 +467,7 @@ class FilmProject {
             "plate_fps",
             "plate_rate",
             "plate_clock",
+            "plate_ramp",
             "plate_keys",
             "plate_exposure",
             "exr_pass",
@@ -730,7 +767,10 @@ class FilmProject {
         [...assets.keys()].some((key) => key.toLowerCase() === chosen.toLowerCase());
         n++
       ) {
-        chosen = n + "-" + name;
+        // Keep the extension and the 240-character import limit, even for
+        // duplicate WAVs extracted from long movie filenames.
+        const prefix = n + "-";
+        chosen = prefix + name.slice(prefix.length - 240).replace(/^[\uDC00-\uDFFF]/, "");
         notices.add("Duplicate names were numbered. Use the asset ZIP.");
       }
       assets.set(chosen, bytes);
@@ -751,7 +791,16 @@ class FilmProject {
       64 << 20
     )
       throw Error("Film models exceed 64 MiB in total.");
-    if (soundtrack?.clips.length) document.sound = soundtrack.film(input);
+    if (soundtrack?.clips.length) {
+      // Native JSON can refer to the original movie beside the edit. ZIP
+      // always stores the exact decoded waveform used by the browser.
+      document.sound = soundtrack.film((name, bytes, movie, generated) => {
+        if (!bundle && movie?.type?.startsWith("video/")) return input(movie.name, movie.bytes);
+        if (!bundle && generated)
+          notices.add("Use the asset ZIP to include extracted movie audio.");
+        return input(name, bytes);
+      });
+    }
     const bytes = new TextEncoder().encode(JSON.stringify(document, null, 2) + "\n");
     if (bytes.length > 4 << 20) throw Error("Film JSON exceeds 4 MiB. Trim long animated shots.");
     return { bytes, assets, notices: [...notices] };

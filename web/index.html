@@ -55,7 +55,7 @@
       <p id="projectAssets" hidden></p>
       <button type="button" id="filmToggle" aria-controls="filmIO" aria-expanded="false">Film JSON · Bloodshot v1<svg><use href="#down"/></svg></button>
       <div id="filmIO" hidden>
-        <p>Open a film with its media or try <button id="sampleFilm" type="button">titles</button>, <button id="sampleMotion" type="button">linked clips</button> or <button id="sampleShutter" type="button">motion blur</button>.</p>
+        <p>Open a film with its media or try <button id="sampleFilm" type="button">titles</button>, <button id="sampleMotion" type="button">linked clips</button>, <button id="sampleShutter" type="button">motion blur</button> or <button id="sampleRetime" type="button">speed ramps</button>.</p>
         <div id="filmShutter" hidden>
           <label title="One sample disables motion blur. More samples take longer to render.">Shutter samples<input type="number" min="1" max="16" step="1" value="1" id="shutterSamples"></label>
           <label title="Exposure duration as a fraction of one frame. 180° covers half a frame.">Angle °<input type="number" min="0" max="360" step="1" value="180" id="shutterAngle"></label>
@@ -257,6 +257,7 @@
   <div id="plateControls" class="shot-options" hidden>
     <button id="editChild" hidden title="Edit this composition in all of its shots">Edit composition</button>
     <output id="plateSize"></output>
+    <button id="editRamp" hidden aria-haspopup="dialog" aria-controls="rampDialog">Speed ramp</button>
     <label hidden>Text <textarea id="titleText" aria-label="Title text" maxlength="2048" rows="1" spellcheck="false"></textarea></label>
     <label hidden>Size <input id="titleSize" aria-label="Type size" type="number" min="6" max="1024" step="any">px</label>
     <label hidden>Ink <input id="titleColor" aria-label="Text color" type="color"></label>
@@ -290,10 +291,12 @@
         <label title="First sequence frame">Start<input type="number" id="soundStart" min="0" max="71999"></label>
         <label title="Exclusive end in sequence frames">End<input type="number" id="soundEnd" min="1" max="72000"></label>
         <label title="Trim the source by this many seconds">Offset<input type="number" id="soundOffset" min="0" max="86400" step="0.001">s</label>
+        <label title="Shift the source at 48 kHz. Clear for time-based playback.">Samples<input type="number" id="soundSampleOffset" min="-480000" max="480000" step="1" placeholder="Off"></label>
         <label>Gain<input type="number" id="soundGain" min="-120" max="36" step="0.5">dB</label>
         <button id="soundAutomate" aria-controls="soundKeys" aria-expanded="false" title="Automate clip gain and stereo balance at the playhead">Keys</button>
         <label title="Fade in over this many frames">Fade in<input type="number" id="soundFadeIn" min="0" max="72000"></label>
         <label title="Fade out over this many frames">Out<input type="number" aria-label="Sound fade out" id="soundFadeOut" min="0" max="72000"></label>
+        <label title="Use a sine envelope for fades"><input type="checkbox" id="soundEqualPower">Equal power</label>
         <label title="Empty preserves stereo. Set −1 for left, 0 for center, 1 for right.">Pan<input type="number" id="soundPan" min="-1" max="1" step="0.1" placeholder="Off"></label>
         <button id="soundReset" title="Clear imported time remap" hidden>Clear remap</button>
         <button id="soundCopy" title="Duplicate at the playhead">Copy</button>
@@ -368,6 +371,34 @@
   <div class="divider"></div>
   <label class="pick backend"><i id="led"></i><select aria-label="Rendering backend" id="backend"><option value="gpu">WebGPU</option><option value="cpu">CPU</option></select><svg class="chevron"><use href="#down"/></svg></label>
 </footer>
+<dialog id="rampDialog" aria-labelledby="rampName">
+  <form id="rampForm">
+    <div class="rampHeading"><h2 id="rampName">Speed ramp</h2><span id="rampSource"></span></div>
+    <div class="rampHeading"><span id="rampDuration"></span><output id="rampReadout"></output></div>
+    <canvas id="rampChart" width="640" height="210" aria-label="Speed over clip frames. Use Key, Frame and Speed below to edit the curve."></canvas>
+    <p>Drag a point to edit it. Double-click the graph to add a key. Use a fraction like 3/2 for an exact speed.</p>
+    <div class="rampRow">
+      <label>Key<select id="rampKey"></select></label>
+      <label>Frame<input id="rampAt" type="number" step="1" min="0" required></label>
+      <label>Speed ×<input id="rampSpeed" type="text" required spellcheck="false" maxlength="19"></label>
+      <label>To next<select id="rampEase"><option value="linear">Linear</option><option value="hold">Hold</option></select></label>
+      <button type="button" id="rampAdd">+ Key</button>
+      <button type="button" id="rampDelete">Remove</button>
+    </div>
+    <div class="rampRow rampTiming">
+      <label>Source in<input id="rampFirst" type="number" step="1" min="0" max="4294967295" required></label>
+      <label title="Start this many frames into the authored speed curve">Curve offset<input id="rampOffset" type="number" step="1" min="0" required></label>
+      <label id="rampLink" hidden><input id="rampSound" type="checkbox">Retime matching sound</label>
+      <label id="rampArtwork" hidden><input id="rampChartLink" type="checkbox">Update chart layers</label>
+    </div>
+    <p id="rampStatus" role="status"></p>
+    <div class="rampActions">
+      <button type="button" id="rampClear">Reset to 1×</button>
+      <button type="button" id="rampCancel">Cancel</button>
+      <button id="rampApply">Apply ramp</button>
+    </div>
+  </form>
+</dialog>
 <script>/* script */</script>
 </body>
 </html>

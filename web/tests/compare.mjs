@@ -32,20 +32,22 @@ try {
     "coated",
     "title",
     "motion",
+    "retime",
     "shutter",
     "sweep",
   ]) {
     const title = scene === "title";
     const shutter = scene === "shutter";
     const sweep = scene === "sweep";
-    const motion = scene === "motion" || title || shutter;
+    const retime = scene === "retime";
+    const motion = scene === "motion" || title || shutter || retime;
     const cpuReference = ["volume", "rings", "coated"].includes(scene);
     await page.click(`button[data-id="${scene}"]`);
     await page.waitForSelector(
-      `#native[src="${scene}-${sweep ? "frame26-guided" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
+      `#native[src="${scene}-${sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
     );
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
-    assert.equal(keys.length, sweep ? 3 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
+    assert.equal(keys.length, sweep ? 3 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
     const poses = sweep
       ? ["frame0", "frame26", "frame47", "frame72", "frame95", "frame120", "frame143"]
       : [null];
@@ -125,6 +127,17 @@ try {
   assert(await slider.isVisible());
   assert(await page.locator("video").isHidden());
   await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto(url + "#retime/play");
+  await page.waitForFunction(() => {
+    const video = document.querySelector("video");
+    return !video.hidden && video.currentTime > 0 && video.currentSrc.includes("retime.");
+  });
+  await page.locator("video").evaluate((v) => {
+    v.pause();
+    v.currentTime = 2;
+  });
+  await page.click("#watch");
+  await page.waitForSelector('#native[src="retime-frame48.png"]');
   await page.goto(url + "#shutter/play");
   await page.waitForFunction(() => {
     const video = document.querySelector("video");

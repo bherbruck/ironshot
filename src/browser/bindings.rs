@@ -6,6 +6,21 @@ use crate::{Camera, Frame, Rasterizer};
 use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::{HtmlCanvasElement, ImageData};
 
+/// Return `[required_source_frames, ordinal0, seconds0, ordinal1, seconds1, ...]`.
+/// The final pair is the exclusive end of the clip. Its ordinal can equal
+/// the source length and must not be used to decode an image.
+#[wasm_bindgen]
+pub fn ramp_clock(
+    json: &str,
+    n: u32,
+    d: u32,
+    first: u32,
+    duration: u32,
+) -> Result<Vec<f64>, JsValue> {
+    crate::plate::ramp::browser_clock(json, n, d, first, duration)
+        .map_err(|e| JsValue::from_str(&format!("{e:#}")))
+}
+
 /// Absolute fractional positions of the box shutter taps, in frame order.
 /// Average all taps in linear light, including repeated timestamps at zero.
 #[wasm_bindgen]

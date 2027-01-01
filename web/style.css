@@ -1324,6 +1324,79 @@ body[data-editor] {
 #soundBar #soundOffset {
   width: 78px;
 }
+#editor #editRamp[data-active] {
+  color: #ffb096;
+  border-color: #704236;
+  background: #352622;
+}
+#soundBar #soundSampleOffset { width: 85px; }
+#soundBar #soundEqualPower { width: auto; }
+#rampDialog {
+  width: min(710px, 96vw);
+  max-height: 94dvh;
+  padding: clamp(15px, 3vw, 25px);
+  background: #151b25;
+  border: 1px solid #394351;
+  border-radius: 14px;
+  color: var(--text);
+  box-shadow: 0 20px 90px #0009;
+}
+#rampDialog::backdrop { background: #05080ebb; }
+#rampForm { display: grid; gap: 14px; }
+#rampForm .rampHeading, .rampActions, .rampRow {
+  display: flex;
+  gap: 10px;
+  align-items: end;
+  flex-wrap: wrap;
+}
+#rampForm .rampHeading {
+  align-items: baseline;
+  justify-content: space-between;
+  color: var(--dim);
+}
+#rampName { margin: 0; font-size: 20px; letter-spacing: -.04em; color: var(--text); }
+#rampSource { max-width: 60%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#rampReadout { color: #ffac90; font: 13px var(--mono); }
+#rampChart {
+  position: static;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: clamp(154px, 28vh, 225px);
+  cursor: crosshair;
+  touch-action: none;
+  border-radius: 8px;
+  background: #0b1018;
+}
+#rampForm p { font-size: 13px; line-height: 1.45; margin: 0; color: #aebcce; }
+#rampForm #rampStatus[data-error] { color: #ffa084; }
+#rampForm label { display: grid; gap: 5px; min-width: 74px; flex: 1; color: #bcc6d4; font-size: 12px; }
+#rampForm :is(select,input,button) {
+  font: inherit;
+  border-radius: 6px;
+  background: #222b38;
+  border: 1px solid #404b5d;
+  color: var(--text);
+  height: 34px;
+  padding: 5px 9px;
+}
+#rampForm :is(select,input) { min-width: 0; width: 100%; font-size: 14px; }
+#rampForm button { cursor: pointer; font-size: 13px; font-weight: 600; }
+#rampForm button:hover { border-color: #f59578; }
+#rampForm :disabled { opacity: .46; cursor: default; }
+#rampForm .rampTiming { align-items: end; }
+#rampForm .rampTiming label { max-width: 146px; }
+#rampForm :is(#rampLink,#rampArtwork) { display: flex; align-items: center; min-height: 34px; min-width: 176px; }
+#rampForm input[type="checkbox"] { width: auto; height: auto; }
+#rampForm .rampActions { justify-content: end; border-top: 1px solid var(--line); padding-top: 16px; }
+#rampForm #rampApply { background: var(--accent); color: #251512; border-color: transparent; }
+#rampForm #rampClear { margin-right: auto; }
+@media(max-width: 500px) {
+  #rampForm { gap: 10px; }
+  #rampForm label { min-width: 38%; }
+  #rampForm .rampActions { gap: 6px; }
+  #rampForm .rampActions button { padding-inline: 6px; }
+}
 #soundBar #soundRemove:hover {
   color: #ff907a;
 }
