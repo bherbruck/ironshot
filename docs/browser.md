@@ -18,6 +18,9 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Wheel, pinch, + or − | Zoom |
 | R, double click or fit button | Reset view |
 | Projection | Perspective or orthographic |
+| K or diamond beside zoom | Add or update a camera key at the displayed frame |
+| Timeline diamonds | Jump to recorded views |
+| Camera keyframes | Edit transitions, framing and key timing, or save and reopen a camera track |
 | Backend | Switch between available renderers |
 | Studio | Change materials, lighting, environment strength, rotation, ground plane and exposure |
 | Pick part | Select one visible instance to edit its finish |
@@ -49,6 +52,19 @@ The aperture diameter and axial focus distance use the camera-to-target distance
 Two bounces is the default. Try four or more for glass and multiple reflections, or zero to examine direct lighting. **Environment** scales ambient illumination and the studio dome or imported panorama. It leaves the light cards and directional lights unchanged. **Exposure** adjusts the final image in stops.
 
 Choose **Strip lights** for narrow reflections on machined edges. A tall warm light faces the front of the model and a cooler light catches the opposite rim. Use **Rotation** to move the highlights across the surface.
+
+## Animate the camera
+
+1. Select a scene or animation clip. For a static imported model, open **Studio → Camera keyframes** and uncheck **Turntable** if the camera should move independently of the automatic rotation.
+2. Go to frame zero, orbit and zoom, then press **K** or click the diamond beside the zoom controls. A diamond appears on the timeline.
+3. Seek to another frame, change the view and press **K** again. Try a closer shot with **Zoom**, offset the image with **Shift X** or **Shift Y**, and use **Roll** to tilt the image. Shifts are percentages of the frame width and height at the orbit target.
+4. Play or scrub to preview the move. GIF and WebM sample the same camera track. The first and last views hold outside the keyed range. For a seamless loop, finish with the starting view.
+
+Each key stores orbit angles, optical zoom, shifts, roll, projection, focus distance and aperture. Lens blur appears during perspective path tracing. Projection switches at the next key. **Transition** controls the move leaving the selected key. Choose **Ease in and out** for a smooth start and stop, **Linear** for steady movement or **Hold** for a cut. Zoom interpolates by magnification ratio. Full orbit turns are preserved.
+
+Click a timeline diamond or use **Jump to**. Change the target frame and choose **Move** to retime a key. **Delete key** removes one view. **Clear keys** removes the track. **Undo** reverses the last camera edit, including a JSON import. After adjusting a keyed view, the amber diamond means the change is pending. Press **K** to record it before exporting an animation. Playing or seeking discards a pending change. PNG can capture the pending view directly.
+
+Each scene and each clip has its own track in the current tab. Use **Save JSON** before refreshing the page or replacing a local model. **Open JSON** restores the camera keys and turntable setting on a timeline with the same last frame number. Camera files contain no geometry, lighting or materials. The viewer accepts up to 2,048 keys and 1 MiB of JSON. An invalid file leaves the current track intact.
 
 ## Save a still
 
@@ -102,6 +118,8 @@ await wasm_bindgen({module_or_path: "./ironshot_bg.wasm"});
 const player = new wasm_bindgen.Player("bearing");
 const gpu = await wasm_bindgen.WebGpu.attach(canvas);
 const [width, height] = [960, 540];
+// Horizontal and vertical shifts use viewport fractions. Roll uses radians.
+player.framing(0.1, 0, 0, false);
 player.pose(0.25, width / height, 0, 0, 1, false);
 // Lens settings follow pose. A center pick falls back to the target.
 const focus = player.focus_at(width / height, 0.5, 0.5) ?? 1;
@@ -116,6 +134,8 @@ player.free();
 ```
 
 For a CPU-only canvas, pass `player.pixels(width, height)` to `context.putImageData(image, 0, 0)`. For local import use `player.open(file.name, new Uint8Array(await file.arrayBuffer()))`, then call `pose(phase, aspect, yaw, pitch, zoom, orthographic)` before drawing. Angles are radians and one complete loop spans phases 0 to 1. For `focus_at`, viewport coordinates start at the top left and run from 0 to 1. Call `lens` after each pose. Call `bounces` only before starting a new accumulation because it clears the previous sample count.
+
+Call `player.framing(x, y, roll, turntable)` before `pose` to change framing. The last argument enables the automatic orbit for static imports. To reuse a saved camera track, load [timeline.js](../web/timeline.js) as a classic script and call `CameraTrack.read(jsonText, lastFrame)`. Sample with `track.sample(frameIndex)`. The viewer converts shifts, focus and aperture percentages to fractions and roll from degrees to radians. Yaw and pitch already use radians.
 
 Use `player.part_at(aspect, x, y)` with the same normalized coordinates as `focus_at`. On a hit, pass the returned instance ID to `player.part_finish(id, "copper")`. Use `"original"` for the authored finish or `"inherit"` to remove that override. Call `player.clear_part_finishes()` to reset every part.
 
@@ -133,4 +153,6 @@ npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 ```
 
-To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run or `CPU_ONLY=1` to skip that run. The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, GLB and glTF clip selection, exact seeking, failure recovery, timeline controls, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page. Tests ran on Chromium under Windows, including a simulated portrait viewport.
+To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run or `CPU_ONLY=1` to disable GPU acceleration and skip that run.
+
+The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, GLB and glTF clip selection, exact seeking, failure recovery, camera editing and JSON round trips, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page. The CPU run also compares a decoded GIF frame to the keyed preview. Tests ran on Chromium under Windows, including a simulated portrait viewport.

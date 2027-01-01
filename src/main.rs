@@ -1,5 +1,6 @@
 //! Headless still, sequence, and video renderer.
 mod audio;
+mod batch;
 mod blend;
 mod inspect;
 mod output;
@@ -68,6 +69,15 @@ impl Finish {
 struct Args {
     #[command(subcommand)]
     command: Option<inspect::Command>,
+    /// Resume an independent-frame directory render and repair missing or changed files.
+    #[arg(long, conflicts_with_all=["temporal","bench","qa_report","cycles","pick"])]
+    resume: bool,
+    /// Render a 1-based shard I/N, e.g. 2/4. Implies verified resume.
+    #[arg(long, conflicts_with_all=["temporal","bench","qa_report","cycles","pick"])]
+    shard: Option<batch::Shard>,
+    /// Override a project field with a JSON value, e.g. tracks.0.0.pitch=[5,15].
+    #[arg(long = "set", requires = "project", value_name = "PATH=JSON")]
+    overrides: Vec<String>,
     /// Write per-frame hashes, luma changes and part bounds to a new JSONL file.
     #[arg(long)]
     qa_report: Option<PathBuf>,
@@ -91,7 +101,7 @@ struct Args {
     /// Local TrueType or OpenType font for --title.
     #[arg(long, requires = "title")]
     font: Option<PathBuf>,
-    /// Mix a supplied local audio track into MP4 or MOV. Repeat for layers.
+    /// Mix a supplied local audio track into MP4, MOV or WAV. Repeat for layers.
     #[arg(long)]
     audio: Vec<PathBuf>,
     #[arg(skip)]
@@ -521,6 +531,15 @@ fn main() -> Result<()> {
         !args.exr_sequence || args.output.extension().is_none(),
         "--exr-sequence requires a directory without an extension"
     );
+    let checkpointed = args.resume || args.shard.is_some();
+    ensure!(
+        !checkpointed || args.output.extension().is_none(),
+        "verified rendering requires a sequence directory"
+    );
+    ensure!(
+        checkpointed || !args.output.join(batch::STORE).exists(),
+        "use --resume or a new directory for a checkpointed sequence"
+    );
     let save_blend = ext.eq_ignore_ascii_case("blend");
     let save_glb = ext.eq_ignore_ascii_case("glb");
     ensure!(
@@ -575,10 +594,7 @@ fn main() -> Result<()> {
         "--lufs requires a soundtrack and audio or video output"
     );
     if wav {
-        ensure!(
-            !args.bench && args.qa_report.is_none() && !args.hevc,
-            "WAV only supports audio output"
-        );
+        ensure!(!args.bench && !args.hevc, "WAV only supports audio output");
         return audio::wave(&args);
     }
     let title = match (&args.title, &args.font) {
@@ -734,9 +750,18 @@ fn main() -> Result<()> {
     };
     let mut denoiser = Denoiser::default();
 
+    let batch = checkpointed
+        .then(|| batch::Batch::open(&args, &matches))
+        .transpose()?;
+    let mut rendered = 0u32;
     let mut elapsed = Duration::ZERO;
     for i in 0..count {
         let index = u64::from(args.at) + u64::from(i);
+        if let Some(job) = &batch
+            && (!job.assigned(i) || job.verified(index)?)
+        {
+            continue;
+        }
         let start = Instant::now();
         let seed = if args.temporal { index as u32 } else { 0 };
         let mut draw = |time: Duration, target: &mut Frame| -> Result<()> {
@@ -814,11 +839,26 @@ fn main() -> Result<()> {
             qa.push(&frame, index)?;
         }
         out.write(&frame, index, args.fps)?;
+        if let Some(job) = &batch {
+            job.record(index)?;
+        }
+        rendered += 1;
     }
     out.finish()?;
     if let Some(qa) = report {
         qa.finish()?;
     }
+    if let Some(job) = batch {
+        let assigned = job.len(count);
+        eprintln!(
+            "{} verified, {rendered} rendered, {assigned} assigned of {count}",
+            assigned - rendered
+        );
+        if rendered == 0 {
+            return Ok(());
+        }
+    }
+    let count = rendered;
     let seconds = elapsed.as_secs_f64();
     let unit = if count == 1 { "frame" } else { "frames" };
     eprintln!(

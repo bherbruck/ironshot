@@ -12,13 +12,21 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 
 [Parity checklist](docs/parity.md) · [Render a Blender file](docs/blend.md) · [Check frames](docs/verification.md) · [Character animation](examples/character.rs)
 
+## Animation and lighting
+
+[![Procedural maple, lake and branching lightning from the Rust example](docs/storm.png)](examples/nature.rs)
+
+[Watch the 48-frame storm](https://github.com/bherbruck/ironshot/releases/download/lighting-preview/ironshot-storm.gif) · [Animate trees and arcs](docs/nature.md) · [Simulate shallow water](docs/water.md) · [Sculpt sparse fields](docs/sparse.md)
+
+Use [emissive meshes](docs/gpu-lights.md) to light a shot on the GPU. The CPU tracer also supports [glass dispersion](docs/dispersion.md). Read the [glTF material notes](docs/import.md) for transfer limits. For longer edits, [partition and resume a render](docs/batch.md) or [mix and measure audio](docs/audio.md).
+
 ## Open in a browser
 
 Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, select an animation clip, orbit, scrub the timeline, select individual parts, change finishes and export PNGs, animated GIFs or seekable WebM movies. Pause to path trace with WebGPU. Change the material, load an HDR environment or adjust the exposure in Studio. Both WebGPU and the CPU raster fallback run offline. [Browser controls, build and embedding](docs/browser.md)
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/workflows-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/lighting-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 

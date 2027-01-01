@@ -43,8 +43,67 @@ pub enum EditError {
     Source(usize),
     #[error("sample rates must be positive")]
     SampleRate,
+    #[error("tempo must be positive and beat positions nonnegative")]
+    Tempo,
     #[error(transparent)]
     Film(#[from] FilmError),
+}
+
+/// A shared absolute clock for picture cues and sample triggers.
+/// Fractional beats are subdivisions. Each timestamp is computed directly
+/// from beat zero, so rounding a sample never shifts any later event.
+#[derive(Clone, Copy, Debug)]
+pub struct BeatGrid {
+    seconds_per_beat: f64,
+    pub origin: Duration,
+}
+
+impl BeatGrid {
+    pub fn new(bpm: f64) -> Result<Self, EditError> {
+        let seconds_per_beat = 60. / bpm;
+        if !seconds_per_beat.is_finite() || seconds_per_beat <= 0. {
+            return Err(EditError::Tempo);
+        }
+        Ok(Self {
+            seconds_per_beat,
+            origin: Duration::ZERO,
+        })
+    }
+
+    fn seconds(self, beat: f64) -> Result<f64, EditError> {
+        if !beat.is_finite() || beat < 0. {
+            return Err(EditError::Tempo);
+        }
+        Ok(self.seconds_per_beat * beat)
+    }
+
+    /// Animation timestamp for an absolute beat number.
+    pub fn time(self, beat: f64) -> Result<Duration, EditError> {
+        let dt = Duration::try_from_secs_f64(self.seconds(beat)?).map_err(|_| EditError::Time)?;
+        self.origin.checked_add(dt).ok_or(EditError::Time)
+    }
+
+    /// Nearest sample boundary, rounded once at the destination rate.
+    pub fn sample(self, beat: f64, rate: u32) -> Result<u64, EditError> {
+        if rate == 0 {
+            return Err(EditError::SampleRate);
+        }
+        let sample = ((self.origin.as_secs_f64() + self.seconds(beat)?) * f64::from(rate)).round();
+        if sample >= u64::MAX as f64 {
+            return Err(EditError::Time);
+        }
+        Ok(sample as u64)
+    }
+
+    /// Fraction through the current beat. Zero before the origin.
+    pub fn phase(self, time: Duration) -> f64 {
+        let position = time.saturating_sub(self.origin).as_secs_f64() / self.seconds_per_beat;
+        if !position.is_finite() || self.time(position.round()).is_ok_and(|t| t == time) {
+            0.
+        } else {
+            position.fract()
+        }
+    }
 }
 
 /// Independent linear ramps measured from the start and end of a clip.
@@ -196,6 +255,24 @@ impl Track {
         self.active(time, 0.0).into_iter().flatten()
     }
 
+    /// As [`Self::samples`] with sub-nanosecond precision for PCM reads.
+    /// The index is absolute, including when sampling a partial export.
+    pub fn audio_samples(
+        &self,
+        index: u64,
+        rate: u32,
+    ) -> Result<impl Iterator<Item = Sample>, EditError> {
+        if rate == 0 {
+            return Err(EditError::SampleRate);
+        }
+        let clock = u128::from(index) * NS;
+        let rate = u128::from(rate);
+        let ns = clock / rate;
+        let now = Duration::new((ns / NS) as u64, (ns % NS) as u32);
+        let fraction = (clock % rate) as f64 / rate as f64;
+        Ok(self.active(now, fraction).into_iter().flatten())
+    }
+
     fn active(&self, time: Duration, fraction: f64) -> [Option<Sample>; 2] {
         let next = self.clips.partition_point(|clip| clip.span.start <= time);
         if next == 0 {
@@ -229,7 +306,8 @@ pub struct Pcm<'a> {
 }
 
 impl Pcm<'_> {
-    fn read(&self, sample: Sample) -> [f32; 2] {
+    /// Read the interpolated stereo sample, including clip gain and fades.
+    pub fn read(&self, sample: Sample) -> [f32; 2] {
         let position = (sample.time.as_nanos() as f64 + sample.sub_ns)
             * f64::from(self.sample_rate)
             / NS as f64;
@@ -274,15 +352,10 @@ impl Timeline {
         if !out.is_empty() && start.checked_add((out.len() - 1) as u64).is_none() {
             return Err(EditError::Time);
         }
-        let rate = u128::from(sample_rate);
         for (offset, dst) in out.iter_mut().enumerate() {
-            let clock = (u128::from(start) + offset as u128) * NS;
-            let ns = clock / rate;
-            let now = Duration::new((ns / NS) as u64, (ns % NS) as u32);
-            let fraction = (clock % rate) as f64 / rate as f64;
             *dst = [0.0; 2];
             for track in &self.tracks {
-                for sample in track.active(now, fraction).into_iter().flatten() {
+                for sample in track.audio_samples(start + offset as u64, sample_rate)? {
                     if sample.gain == 0.0 {
                         continue;
                     }
@@ -368,6 +441,18 @@ fn dissolve(a: &mut Frame, wa: f32, b: &Frame, wb: f32) {
 mod tests {
     use super::*;
     const ZERO: Duration = Duration::ZERO;
+
+    #[test]
+    fn fractional_beats_align_with_the_sample_clock_without_drift() {
+        let mut grid = BeatGrid::new(123.).unwrap();
+        grid.origin = Duration::from_millis(50);
+        assert_eq!(grid.sample(123., 48_000).unwrap(), 2_882_400);
+        assert_eq!(grid.phase(grid.time(42.).unwrap()), 0.);
+        assert!((grid.phase(grid.time(3.75).unwrap()) - 0.75).abs() < 1e-8);
+        assert_eq!(grid.phase(ZERO), 0.);
+        assert!(BeatGrid::new(0.).is_err());
+        assert!(grid.sample(-1., 48_000).is_err());
+    }
 
     fn ms(t: u64) -> Duration {
         Duration::from_millis(t)

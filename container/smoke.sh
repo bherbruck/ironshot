@@ -29,6 +29,12 @@ inspect() {
 }
 inspect measure test.png test.png --max-mae 0 | grep -F '"pass":true'
 inspect qa frames --loop | grep -F '"pass":true'
+render --frames 4 --shard 2/2 -o split
+test -s "$tmp/split/f000001.png"
+test ! -e "$tmp/split/f000000.png"
+render --frames 4 --resume -o split
+test "$(find "$tmp/split" -name '*.png' | wc -l)" -eq 4
+cmp "$tmp/split/f000000.png" "$tmp/test.png"
 render --frames 3 --hevc -o test.mp4
 docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ffprobe "$image" \
     -v error -select_streams v:0 -show_entries stream=codec_name,nb_frames \

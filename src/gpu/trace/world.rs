@@ -1,6 +1,6 @@
 //! World-space BVH serialized in depth-first order. Internal nodes carry
 //! an escape index, so traversal requires no fixed-size stack in WGSL.
-use super::{GpuError, atlas::Atlas, importance::Distribution};
+use super::{GpuError, atlas::Atlas, emitters, importance::Distribution};
 use crate::Scene;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
@@ -93,6 +93,7 @@ pub(super) struct World {
     pub atlas: Buffer,
     pub dome: Buffer,
     pub distribution: Distribution,
+    pub emitters: emitters::Table,
     pub node_count: u32,
 }
 
@@ -175,6 +176,7 @@ impl World {
         let mut objects = Vec::new();
         let limit = device.limits().max_storage_buffer_binding_size as usize;
         let mut atlas = Atlas::new(limit);
+        let mut emission = emitters::Builder::new(scene);
         let max_triangles =
             device.limits().max_storage_buffer_binding_size as usize / size_of::<Triangle>();
         for inst in scene.instances.iter().filter(|i| i.visible) {
@@ -210,9 +212,16 @@ impl World {
                 if !e.cross(f).length_squared().is_normal() {
                     continue;
                 }
-                let normals = mesh.normals().map_or([[0.; 4]; 3], |ns| {
+                let mut normals = mesh.normals().map_or([[0.; 4]; 3], |ns| {
                     indices.map(|j| (normal * ns[j as usize]).extend(0.).into())
                 });
+                if m.emission.max_element() > 0. {
+                    let cells = emission.push(inst, indices, 0.5 * e.cross(f).length())?;
+                    // These spare lanes follow the triangle through BVH sorting.
+                    // All integer cell offsets below 2^23 fit exactly in f32.
+                    normals[0][3] = cells.first as f32;
+                    normals[1][3] = cells.side as f32;
+                }
                 triangles.push(Triangle {
                     p: p.into(),
                     e: e.into(),
@@ -228,6 +237,14 @@ impl World {
         if !triangles.is_empty() {
             build(&mut nodes, &mut triangles, 0);
         }
+        let emitters = emission.upload(
+            device,
+            queue,
+            triangles.iter().map(|t| emitters::Cells {
+                first: t.normals[0][3] as usize,
+                side: t.normals[1][3] as usize,
+            }),
+        )?;
         let mut lights: Vec<_> = scene
             .lighting
             .lights
@@ -263,6 +280,7 @@ impl World {
                 (buffer, Distribution::new(device, queue, sky.as_deref())?)
             };
         Ok(Self {
+            emitters,
             distribution,
             atlas: upload(device, "trace texture atlas", &atlas.data)?,
             dome,

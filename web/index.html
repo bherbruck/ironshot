@@ -23,6 +23,7 @@
   <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
   <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
   <symbol id="adjust" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></symbol>
+  <symbol id="diamond" viewBox="0 0 24 24"><path d="M12 2 22 12 12 22 2 12Z"/></symbol>
 </svg>
 <header>
   <div class="brand">
@@ -67,6 +68,33 @@
       </div>
       <p id="imageSize" hidden></p>
       <p id="qualityHelp">Pause to refine the image with WebGPU.</p>
+      <button id="motion" aria-controls="keyframes" aria-expanded="false"><span>Camera keyframes</span><output id="keyCount">0 keys</output><svg><use href="#down"/></svg></button>
+      <form id="keyframes" hidden>
+        <div class="key-actions">
+          <button type="button" id="recordKey"><svg><use href="#diamond"/></svg><span>Add key</span></button>
+          <button type="button" id="removeKey">Delete key</button>
+        </div>
+        <label>Jump to<select id="keyList" aria-label="Camera keyframes"></select></label>
+        <div id="moveRow" hidden>
+          <label for="moveFrame">Key frame</label>
+          <input id="moveFrame" type="number" min="0" step="1" required>
+          <button type="submit" id="moveKey">Move</button>
+        </div>
+        <label>Transition<select id="ease"><option value="smooth">Ease in and out</option><option value="linear">Linear</option><option value="hold">Hold</option></select></label>
+        <label id="turntableRow">Turntable<input type="checkbox" id="turntable" checked></label>
+        <label>Zoom<input type="range" id="scale" min="35" max="450" value="100"><output for="scale" id="scaleText">100%</output></label>
+        <label>Shift X<input type="range" id="panX" min="-75" max="75" value="0"><output for="panX" id="panXText">0%</output></label>
+        <label>Shift Y<input type="range" id="panY" min="-75" max="75" value="0"><output for="panY" id="panYText">0%</output></label>
+        <label>Roll<input type="range" id="roll" min="-180" max="180" value="0"><output for="roll" id="rollText">0°</output></label>
+        <div class="key-actions">
+          <button type="button" id="undoKey">Undo</button>
+          <button type="button" id="clearKeys">Clear keys</button>
+          <button type="button" id="loadKeys">Open JSON</button>
+          <button type="button" id="saveKeys">Save JSON</button>
+        </div>
+        <input id="keyFile" type="file" accept=".json,application/json" hidden>
+        <p id="keyHelp">Frame the model, press K to save the view, then move along the timeline and repeat.</p>
+      </form>
       <button id="tune" aria-controls="optics" aria-expanded="false">Camera &amp; light paths<svg><use href="#down"/></svg></button>
       <form id="optics" hidden>
         <label>Bounces<input type="range" id="bounces" min="0" max="12" value="2"><output for="bounces" id="depth">2</output></label>
@@ -127,6 +155,7 @@
       <button id="out" title="Zoom out" aria-label="Zoom out"><svg><use href="#minus"/></svg></button>
       <button id="fitView" title="Reset view (R)" aria-label="Reset view"><svg><use href="#fit"/></svg></button>
       <button id="in" title="Zoom in" aria-label="Zoom in"><svg><use href="#plus"/></svg></button>
+      <button id="quickKey" title="Add camera key (K)" aria-label="Add camera key"><svg><use href="#diamond"/></svg></button>
     </div>
   </div>
   <div class="hint">Drag to orbit <i></i> Scroll to zoom</div>
@@ -145,6 +174,7 @@
   <div class="time"><output id="frame">000</output><span id="total"> / 095</span></div>
   <div class="timeline">
     <div id="marks" aria-hidden="true"></div>
+    <div id="keyMarkers" aria-label="Camera keys"></div>
     <input type="range" min="0" max="95" value="0" step="1" id="seek" aria-label="Animation frame">
   </div>
   <label class="pick speed"><select aria-label="Playback speed" id="speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select><svg class="chevron"><use href="#down"/></svg></label>

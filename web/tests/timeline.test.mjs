@@ -5,6 +5,81 @@ import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../timeline.js", import.meta.url), "utf8");
 const Timeline = runInNewContext(source + "\nTimeline");
+const CameraTrack = runInNewContext(source + "\nCameraTrack");
+const home = {
+  yaw: 0,
+  pitch: 0,
+  zoom: 1,
+  panX: 0,
+  panY: 0,
+  roll: 0,
+  focus: 100,
+  aperture: 0,
+  ortho: false,
+};
+
+test("camera keys ease in frame space, retain full spins and switch projection at the key", () => {
+  const camera = new CameraTrack(95);
+  assert.equal(camera.sample(0), undefined);
+  camera.set(80, {
+    ...home,
+    yaw: Math.PI * 2,
+    zoom: 4,
+    aperture: 4,
+    focus: 60,
+    panX: 40,
+    ortho: true,
+  });
+  camera.set(0, home);
+  assert.equal(camera.sample(20).panX, 6.25);
+  assert.equal(camera.sample(40).yaw, Math.PI);
+  assert.equal(camera.sample(40).zoom, 2);
+  assert.equal(camera.sample(40).focus, 80);
+  assert.equal(camera.sample(40).aperture, 2);
+  assert.equal(camera.sample(79).ortho, false);
+  assert.equal(camera.sample(80).ortho, true);
+  assert.equal(camera.sample(95).yaw, Math.PI * 2);
+  camera.set(0, home, "hold");
+  assert.equal(camera.sample(79).panX, 0);
+  camera.set(0, home, "linear");
+  assert.equal(camera.sample(20).panX, 10);
+  assert.equal(camera.keys.length, 2);
+  assert.throws(() => camera.move(80, 0), /already/);
+  assert.throws(() => camera.move(80, 96), /outside/);
+  assert.equal(camera.at(80).zoom, 4);
+  camera.move(80, 40);
+  assert.equal(camera.at(80), undefined);
+  assert.equal(camera.sample(20).panX, 20);
+  camera.remove(0);
+  assert.equal(camera.sample(0).panX, 40);
+});
+
+test("camera JSON round trips exactly and rejects broken or incompatible keys", () => {
+  const camera = new CameraTrack(191);
+  camera.turntable = false;
+  camera.set(11, home, "linear");
+  camera.set(110, { ...home, pitch: 0.6, zoom: 3.2, roll: -54, panY: 22 });
+  const text = JSON.stringify(camera);
+  const loaded = CameraTrack.read(text, 191);
+  assert.equal(JSON.stringify(loaded), text);
+  for (let i = 0; i <= 191; i++) assert.deepEqual(loaded.sample(i), camera.sample(i));
+  assert.throws(() => CameraTrack.read(text, 95), /timeline/);
+  for (const patch of [
+    { frame: 110 },
+    { frame: 222 },
+    { frame: 0.25 },
+    { zoom: 0 },
+    { roll: Infinity },
+    { pitch: null },
+    { ortho: 0 },
+    { ease: "unknown" },
+  ]) {
+    const invalid = JSON.parse(text);
+    Object.assign(invalid.keys[0], patch);
+    assert.throws(() => CameraTrack.read(JSON.stringify(invalid), 191));
+  }
+  assert.throws(() => CameraTrack.read("{}", 191));
+});
 
 test("clips preserve authored duration, partial frames and the final pose", () => {
   const t = Timeline.clip(1.03);

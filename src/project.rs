@@ -99,8 +99,12 @@ pub(super) struct Edit {
 
 impl Edit {
     pub fn load(path: &Path, args: &Args, aspect: f32) -> Result<Self> {
-        let file: Project = serde_json::from_slice(&std::fs::read(path)?)
-            .with_context(|| format!("parsing project {}", path.display()))?;
+        let file: Project = if args.overrides.is_empty() {
+            serde_json::from_slice(&std::fs::read(path)?)
+        } else {
+            serde_json::from_value(super::batch::project(path, &args.overrides)?)
+        }
+        .with_context(|| format!("parsing project {}", path.display()))?;
         let rate = FrameRate::new(args.fps, 1)?;
         let mut timeline = Timeline::default();
         let mut sources = Vec::new();

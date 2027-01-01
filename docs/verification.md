@@ -32,3 +32,17 @@ Offline `qa` reads numbered files such as `a9.png` and `a10.png` in numeric orde
 The step is the mean absolute change in display luma between consecutive frames. `rising` and `falling` are the fractions of pixels that rose or fell by at least 26 levels. `previous_pop` measures the middle frame's mean excursion outside the luma range of its two neighbors. A monotone ramp contributes zero. The step threshold also checks the last-to-first transition with `--loop`. These diagnostics have no motion compensation and do not constitute a flash-safety certification.
 
 Run the tests with `cargo test --locked --test qa`. The [backend notes](backends.md) include the frozen project and the [Cycles comparison](cycles.md) gives complete render settings.
+
+## Check clearance during animation
+
+Use part IDs from the imported scene. Measure in model units. The optional clip time is in seconds.
+
+```sh
+ironshot --bake-motion -o motion.glb
+ironshot clearance motion.glb 1 2 --clip 0 --time 1
+ironshot clearance motion.glb 1 2 --clip 0 --time 2 --minimum 0.39
+```
+
+The [world-space hierarchy](../src/clearance.rs) tests edge crossings, closest edge pairs and vertex-to-face distances in double precision. A positive value is a gap. A negative value means that sampling found penetration. Zero includes touch and intersections with no sampled interior. The reported depth is an estimate. Two incident triangles per exactly welded edge enable an even-odd interior test. Open meshes have unsigned distances. Self-intersections, tiny cracks or near-degenerate input can invalidate signs. Use a positive threshold to flag uncertain contact. This is a visual QA aid.
+
+The [tests](../tests/clearance.rs) adapt the [Bloodshot clearance fixtures](https://github.com/anomalyco/bloodshot/blob/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2/src/verify/scene/clearance3d_tests.blood). They cover face and corner distances, contact, separation, penetration, crossing rods with no interior vertices and a one-frame vertex spike. Hosts can pass three matching world-space poses to `clearance::motion` for peak speed and acceleration.

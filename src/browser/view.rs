@@ -3,7 +3,37 @@
 use std::f32::consts::TAU;
 
 use crate::{Camera, Projection, Scene, demo};
-use glam::Quat;
+use glam::{Quat, Vec2};
+
+/// Translation in screen widths and heights, and roll about the optical axis.
+/// Applied after orbit and zoom so framing is independent of CAD units.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Framing {
+    pub shift: Vec2,
+    pub roll: f32,
+    pub fixed: bool,
+}
+
+impl Framing {
+    pub fn apply(self, camera: &mut Camera, aspect: f32) {
+        if self.shift == Vec2::ZERO && self.roll == 0. {
+            return;
+        }
+        let forward = camera.forward();
+        let up = Quat::from_axis_angle(forward, self.roll) * camera.up;
+        let right = forward.cross(up).normalize();
+        camera.up = right.cross(forward);
+        let height = match camera.projection {
+            Projection::Perspective { fov_y } => {
+                2. * camera.eye.distance(camera.target) * (0.5 * fov_y).tan()
+            }
+            Projection::Orthographic { height } => height,
+        };
+        let shift = (right * self.shift.x * aspect + camera.up * self.shift.y) * height;
+        camera.eye -= shift;
+        camera.target -= shift;
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct View {
@@ -82,6 +112,32 @@ mod tests {
         ortho: false,
     };
 
+    #[test]
+    fn framing_uses_the_rolled_camera_axes_and_preserves_distance() {
+        for ortho in [false, true] {
+            let mut camera = adjust(demo::camera(1.5), View { ortho, ..HOME });
+            let original = camera;
+            let height = match camera.projection {
+                Projection::Perspective { fov_y } => {
+                    2. * camera.eye.distance(camera.target) * (0.5 * fov_y).tan()
+                }
+                Projection::Orthographic { height } => height,
+            };
+            Framing {
+                shift: Vec2::new(0.25, -0.125),
+                roll: TAU / 4.,
+                fixed: true,
+            }
+            .apply(&mut camera, 1.5);
+            let delta = original.target - camera.target;
+            let right = camera.forward().cross(camera.up).normalize();
+            assert!(camera.forward().abs_diff_eq(original.forward(), 1e-5));
+            assert!(camera.up.dot(original.up).abs() < 1e-5);
+            assert!((delta.dot(right) / height - 0.375).abs() < 1e-5);
+            assert!((delta.dot(camera.up) / height + 0.125).abs() < 1e-5);
+            assert!(camera.is_valid());
+        }
+    }
     #[test]
     fn drag_follows_the_banked_shot_and_seeking_restores_it() {
         let mut scene = demo::scene().unwrap();

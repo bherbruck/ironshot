@@ -56,15 +56,35 @@ fn main() -> Result<(), Box<dyn Error>> {
         target: vec3(0.0, 0.80, 0.0),
         ..Default::default()
     };
-    let mut frame = Frame::new(320, 180)?;
-    frame.enable_linear();
-    PathTracer {
-        samples,
-        bounces: 2,
-        seed: 42,
+    let backend = args.next().unwrap_or_else(|| "cpu".to_owned());
+    let scale: u32 = args.next().as_deref().unwrap_or("1").parse()?;
+    if !(1..=16).contains(&scale) {
+        return Err("scale must be in 1..=16".into());
     }
-    .render_frame(&scene, &camera, &mut frame)?;
-    Denoiser::default().spatial(&mut frame, &scene, &camera)?;
+    let mut frame = Frame::new(320 * scale, 180 * scale)?;
+    frame.enable_linear();
+    let mut renderer: Box<dyn Renderer> = match backend.as_str() {
+        "cpu" => Box::new(PathTracer {
+            samples,
+            bounces: 2,
+            seed: 42,
+        }),
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        "gpu" => Box::new(ironshot::gpu::trace::GpuPathTracer::headless(samples, 2)?),
+        #[cfg(all(feature = "cycles", not(target_arch = "wasm32")))]
+        "cycles" => Box::new(ironshot::cycles::Cycles::new(ironshot::cycles::Settings {
+            samples,
+            bounces: 2,
+            gpu: true,
+            denoise: true,
+            ..Default::default()
+        })),
+        _ => return Err("use cpu, gpu or cycles with the corresponding Cargo feature".into()),
+    };
+    renderer.render_frame(&scene, &camera, &mut frame)?;
+    if backend != "cycles" {
+        Denoiser::default().spatial(&mut frame, &scene, &camera)?;
+    }
     let mut file = BufWriter::new(File::create(&path)?);
     writeln!(file, "P6\n{} {}\n255", frame.width(), frame.height())?;
     for pixel in frame.rgba().as_chunks::<4>().0 {

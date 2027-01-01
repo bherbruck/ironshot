@@ -26,6 +26,7 @@ struct Shot {
     original: Scene,
     environment: Option<crate::shading::Hdri>,
     materials: look::Materials,
+    framing: view::Framing,
     source: Source,
 }
 
@@ -37,13 +38,17 @@ impl Shot {
             scene,
             environment: None,
             materials: Default::default(),
+            framing: Default::default(),
             source,
         }
     }
     fn sample(&mut self, phase: f32, view: View) -> Camera {
         let mut camera = match &self.source {
             Source::Bearing => view::pose(&mut self.scene, true, phase, view),
-            Source::Model => view::pose(&mut self.original, false, phase, view),
+            Source::Model => {
+                let rotation = if self.framing.fixed { 0. } else { phase };
+                view::pose(&mut self.original, false, rotation, view)
+            }
             Source::Animated(clip, lo, hi) => {
                 clip.motion
                     .pose(&mut self.scene, phase * clip.motion.duration());
@@ -64,6 +69,7 @@ impl Shot {
                 view::adjust(camera, view)
             }
         };
+        self.framing.apply(&mut camera, view.aspect);
         if let Some(floor) = self.scene.instances.get_mut(self.original.instances.len()) {
             floor.visible = if camera.is_orthographic() {
                 camera.forward().y < 0.
@@ -130,6 +136,21 @@ impl Shot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_import_camera_ignores_the_default_turntable() {
+        let mut shot = Shot::open("part.obj", b"v 0 0 0\nv 2 0 0\nv 0 0 1\nf 1 2 3").unwrap();
+        let view = View {
+            aspect: 1.5,
+            yaw: 0.,
+            pitch: 0.,
+            zoom: 1.,
+            ortho: false,
+        };
+        let initial = shot.sample(0., view);
+        assert_ne!(shot.sample(0.25, view), initial);
+        shot.framing.fixed = true;
+        assert_eq!(shot.sample(0.25, view), initial);
+    }
     #[test]
     fn browser_scenes_are_seekable() {
         for mut shot in [

@@ -21,6 +21,7 @@
 pub mod animation;
 pub mod cad;
 pub mod camera;
+pub mod clearance;
 #[cfg(feature = "graphics")]
 pub mod compositor;
 #[cfg(all(feature = "cycles", not(target_arch = "wasm32")))]
@@ -43,6 +44,7 @@ pub mod hair;
 #[cfg(feature = "import")]
 pub mod import;
 pub mod master;
+pub mod nature;
 pub mod nodes;
 pub mod post;
 pub mod product;
@@ -58,6 +60,7 @@ pub mod smoke;
 pub mod texture;
 pub mod trace;
 pub mod tracking;
+pub mod water;
 
 pub use camera::{Camera, Projection};
 pub use exposure::Exposure;

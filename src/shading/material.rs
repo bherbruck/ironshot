@@ -16,8 +16,13 @@ pub struct Material {
     pub metallic: f32,
     /// Radiance added independently of incident light.
     pub emission: Vec3,
-    /// Refractive index of the dielectric fraction.
+    /// Refractive index of the dielectric fraction at the helium d line (587.6 nm).
     pub base_ior: f32,
+    /// Abbe number Vd for CPU glass dispersion. Zero disables it.
+    /// Typical crown glass has Vd near 60, while flint glass is nearer 30.
+    /// Applies to transmitting solids with [Self::base_ior] above one.
+    /// The GPU tracer and rasterizer use the reference index only.
+    pub abbe: f32,
     /// Fraction of the surface covered by a dielectric coating.
     pub clearcoat: f32,
     pub coat_roughness: f32,
@@ -51,6 +56,7 @@ impl Default for Material {
             metallic: 0.0,
             emission: Vec3::ZERO,
             base_ior: 1.5,
+            abbe: 0.0,
             clearcoat: 0.0,
             coat_roughness: 0.187,
             coat_ior: 1.5,
@@ -157,6 +163,9 @@ impl Material {
             && self.scattering.is_finite()
             && self.scattering >= 0.0
             && self.phase_g.abs() < 1.0
+            && self.abbe.is_finite()
+            && self.abbe >= 0.0
+            && (self.transmission == 0.0 || self.cauchy_b() <= 0.1)
             && self.tangent.try_normalize().is_some()
             && (-1.0..=1.0).contains(&self.anisotropy)
             && [
@@ -172,6 +181,30 @@ impl Material {
             && [self.base_ior, self.coat_ior]
                 .into_iter()
                 .all(|x| x.is_finite() && x >= 1.0)
+    }
+
+    /// Second Cauchy coefficient in square micrometres, derived from
+    /// the hydrogen F and C lines. Values above 0.1 exceed the supported
+    /// range for two-term dispersion in transmitting glass.
+    pub(crate) fn cauchy_b(&self) -> f32 {
+        const FC: f32 = 1.0 / (0.4861 * 0.4861) - 1.0 / (0.6563 * 0.6563);
+        if self.abbe > 0.0 && self.base_ior > 1.0 {
+            (self.base_ior - 1.0) / self.abbe / FC
+        } else {
+            0.0
+        }
+    }
+
+    /// Two-term Cauchy model for visible wavelengths in nanometres.
+    /// The returned index never drops below air. Invalid wavelengths
+    /// fall back to the reference index.
+    pub fn ior_at(&self, wavelength_nm: f32) -> f32 {
+        if !(380.0..=780.0).contains(&wavelength_nm) {
+            return self.base_ior;
+        }
+        let um = 0.001 * wavelength_nm;
+        let delta = 1.0 / (um * um) - 1.0 / (0.5876 * 0.5876);
+        (self.base_ior + self.cauchy_b() * delta).max(1.0)
     }
 
     /// Beer–Lambert absorption along a straight segment inside a homogeneous solid.

@@ -14,6 +14,7 @@ fn path(start: Ray) -> vec3f {
     var opaque_bounces = 0u;
     for (var depth = 0u; depth <= globals.counts.z; depth++) {
         var absorption = vec3f(0.);
+        var extinction = vec3f(0.);
         var incident_ior = 1.;
         var flight = FAR;
         var g = 0.;
@@ -22,6 +23,7 @@ fn path(start: Ray) -> vec3f {
             absorption = medium.glass.rgb;
             incident_ior = medium.material.surface.x;
             let sigma = medium.material.medium.y;
+            extinction=absorption+sigma;
             if sigma>0. {
                 flight = -log(random())/sigma;
                 g = medium.material.medium.z;
@@ -42,7 +44,6 @@ fn path(start: Ray) -> vec3f {
             if depth == 0u { return globals.background.rgb; }
             return result + weight * (environment(ray.d)+dome_escape(ray.d,pdf));
         }
-        pdf=0.;
         weight *= exp(-absorption*hit.t);
         let tri = triangles[hit.index];
         let obj = objects[tri.object];
@@ -64,7 +65,7 @@ fn path(start: Ray) -> vec3f {
             let uv=pair(a)*w.x+pair(a+2u)*w.y+pair(a+4u)*w.z;
             let data=sample_map(obj.maps.y,uv,false);
             m.albedo *= vec4f(sample_map(obj.maps.x,uv,true),data.z);
-            m.emission *= vec4f(sample_map(obj.maps.z,uv,true),data.y);
+            m.emission.w *= data.y;
             transmission *= sample_map(obj.maps.w,uv,false).x;
             if obj.keys.y!=0u {
                 let mapped=mapped_normal(tri,obj,w,uv,n);
@@ -75,7 +76,9 @@ fn path(start: Ray) -> vec3f {
         let p = ray.o + ray.d * hit.t;
         let bias = max(peak(abs(p))+hit.t,0.001)*0.000001;
         let origin = p + geo * bias;
-        result += weight * m.emission.rgb;
+        if peak(m.emission.rgb)>0. {
+            result += weight * mesh_hit(tri,hit,ray.d,pdf);
+        }
         let min_slope=filter_slope(min_pdf);
         if transmission > 0. && random() < transmission {
             var eta = incident_ior/m.surface.x;
@@ -94,7 +97,7 @@ fn path(start: Ray) -> vec3f {
             let through = min_slope>0. && !entering && count<=1u;
             if rough {
                 m.medium.w = eta;
-                result += weight * direct(Surface(origin,p-geo*bias,geo,through),m,b);
+                result += weight * direct(Surface(origin,p-geo*bias,geo,through,extinction,hit.index),m,b);
             }
             let event = cross_boundary(b,eta,rough,origin,geo,depth==0u && entering);
             result += weight * event.reflection;
@@ -121,7 +124,7 @@ fn path(start: Ray) -> vec3f {
             if transmission>0. {m.albedo.w=min(m.albedo.w/(1.-transmission),1.);}
             let f0 = mix(vec3f(dielectric(m.surface.x)),m.albedo.rgb,m.albedo.w);
             let b = lobe(m,n,v,f0,min_slope);
-            result += weight * direct(Surface(origin,origin,geo,false),m,b);
+            result += weight * direct(Surface(origin,origin,geo,false,extinction,hit.index),m,b);
             let event = scatter(m,b);
             if event.pdf<=0. || dot(event.direction,geo)<=0. { break; }
             pdf = event.pdf;
@@ -133,14 +136,17 @@ fn path(start: Ray) -> vec3f {
         // a path trapped by total internal reflection cannot see the sky.
         if depth==globals.counts.z {
             let blocker=intersect(ray,0.,FAR,false);
-            var extinction=vec3f(0.);
+            var outgoing_extinction=vec3f(0.);
             if count>0u {
                 let medium=objects[media[count-1u]];
-                extinction=medium.glass.rgb+medium.material.medium.y;
+                outgoing_extinction=medium.glass.rgb+medium.material.medium.y;
             }
-            result+=weight*cards(ray,blocker.t,pdf,extinction);
+            result+=weight*cards(ray,blocker.t,pdf,outgoing_extinction);
             if blocker.index==MISS {
                 result+=weight*(environment(ray.d)+dome_escape(ray.d,pdf));
+            } else {
+                let lamp=triangles[blocker.index];
+                result+=weight*exp(-outgoing_extinction*blocker.t)*mesh_hit(lamp,blocker,ray.d,pdf);
             }
             break;
         }

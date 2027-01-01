@@ -1,11 +1,16 @@
 //! Frame-timed project audio backed by the Rust timeline mixer.
+mod sampler;
+mod sidechain;
+
 use super::Args;
 use anyhow::{Context, Result, ensure};
 use ironshot::{
     animation::FrameRate,
     edit::{Clip, Fades, Pcm, Timeline, Track},
 };
+use sampler::{Trigger, Voice};
 use serde::Deserialize;
+use sidechain::{Duck, Sidechain};
 use std::{
     collections::HashMap,
     fs::File,
@@ -15,6 +20,16 @@ use std::{
     time::Duration,
 };
 pub const RATE: u32 = 48_000;
+
+fn boundary(frame: u32, fps: u32) -> u64 {
+    (u64::from(frame) * u64::from(RATE)).div_ceil(u64::from(fps))
+}
+
+fn gain(db: f32) -> Result<f32> {
+    ensure!((-120.0..=36.).contains(&db), "gain_db must be in -120..36");
+    Ok(10_f32.powf(db / 20.))
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Strip {
@@ -25,6 +40,12 @@ pub struct Strip {
     offset: f64,
     #[serde(default)]
     gain_db: f32,
+    pan: Option<f32>,
+    bpm: Option<f64>,
+    triggers: Option<Vec<Trigger>>,
+    #[serde(default)]
+    align_onset: bool,
+    duck: Option<Duck>,
     #[serde(default)]
     fade_in: u32,
     #[serde(default)]
@@ -40,7 +61,7 @@ fn seconds(v: f64) -> Result<Duration> {
     );
     Ok(Duration::from_secs_f64(v))
 }
-fn decode(source: &Path, dir: &Path, budget: &mut usize) -> Result<Vec<[f32; 2]>> {
+pub(super) fn decode(source: &Path, dir: &Path, budget: &mut usize) -> Result<Vec<[f32; 2]>> {
     let path = dir.join("input.pcm");
     let duration = *budget as f64 / RATE as f64;
     ensure!(duration > 0., "project audio decoding budget exceeded");
@@ -99,6 +120,34 @@ fn decode(source: &Path, dir: &Path, budget: &mut usize) -> Result<Vec<[f32; 2]>
     Ok(decoded)
 }
 
+struct Mixer {
+    timeline: Timeline,
+    voices: Vec<Voice>,
+    buffers: Vec<Vec<[f32; 2]>>,
+}
+
+impl Mixer {
+    fn sample(&self, index: u64, duck: &mut [Option<Sidechain>]) -> Result<[f32; 2]> {
+        let mut output = [0.; 2];
+        for track in &self.timeline.tracks {
+            for sample in track.audio_samples(index, RATE)? {
+                let value = self.voices[sample.source].read(&self.buffers, index, sample);
+                let level = match &mut duck[sample.source] {
+                    Some(sidechain) => sidechain.gain(index, self)?,
+                    None => 1.,
+                };
+                output[0] += value[0] * level;
+                output[1] += value[1] * level;
+            }
+        }
+        ensure!(
+            output.iter().all(|v| v.is_finite()),
+            "nonfinite mix at sample {index}"
+        );
+        Ok(output)
+    }
+}
+
 pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> Result<()> {
     let rate = FrameRate::new(args.fps, 1)?;
     let root = args
@@ -108,9 +157,11 @@ pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> 
         .context("project location")?;
     let mut buffers = Vec::new();
     let mut timeline = Timeline::default();
+    let mut voices = Vec::new();
+    let mut duck = Vec::new();
     let mut ids = HashMap::new();
     let mut budget = 512 * 1024 * 1024 / 8;
-    for playlist in &args.sound {
+    for (track_id, playlist) in args.sound.iter().enumerate() {
         let mut track = Track::default();
         for strip in playlist {
             let path = root.join(&strip.input);
@@ -125,19 +176,15 @@ pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> 
                 strip.start < strip.end && strip.end <= 1_000_000,
                 "invalid sound interval"
             );
-            ensure!(
-                (-120.0..=36.).contains(&strip.gain_db),
-                "gain_db must be in -120..36"
-            );
             let mut clip = Clip::new(
-                0,
+                voices.len(),
                 rate.time(strip.start.into())..rate.time(strip.end.into()),
             );
             clip.audio_fades = Fades {
                 fade_in: rate.time(strip.fade_in.into()),
                 fade_out: rate.time(strip.fade_out.into()),
             };
-            clip.gain = 10_f32.powf(strip.gain_db / 20.);
+            clip.gain = gain(strip.gain_db)?;
             let offset = seconds(strip.offset)?;
             if strip.keys.is_empty() {
                 let duration = clip.span.end - clip.span.start;
@@ -149,7 +196,7 @@ pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> 
                     clip.remap.push((local, offset + seconds(t)?));
                 }
             }
-            clip.source = if let Some(&id) = ids.get(&key) {
+            let source = if let Some(&id) = ids.get(&key) {
                 id
             } else {
                 let id = buffers.len();
@@ -157,27 +204,31 @@ pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> 
                 ids.insert(key, id);
                 id
             };
+            voices.push(
+                Voice::compile(strip, source, &buffers[source], args.fps)
+                    .with_context(|| format!("preparing {}", path.display()))?,
+            );
+            duck.push(
+                strip
+                    .duck
+                    .as_ref()
+                    .map(|config| Sidechain::new(config, track_id, args, strip.start))
+                    .transpose()?,
+            );
             track.push(clip)?;
         }
         timeline.tracks.push(track);
     }
-    let sources: Vec<_> = buffers
-        .iter()
-        .map(|b| Pcm {
-            samples: b,
-            sample_rate: RATE,
-        })
-        .collect();
+    let mixer = Mixer {
+        timeline,
+        voices,
+        buffers,
+    };
     let mut writer = BufWriter::new(File::create(dest)?);
-    let mut chunk = [[0.; 2]; 4096];
-    let mut position = 0;
-    while position < count {
-        let n = (count - position).min(chunk.len() as u64) as usize;
-        timeline.mix_into(&sources, RATE, start + position, &mut chunk[..n])?;
-        for value in chunk[..n].iter().flatten() {
+    for index in start..start + count {
+        for value in mixer.sample(index, &mut duck)? {
             writer.write_all(&value.to_le_bytes())?;
         }
-        position += n as u64;
     }
     writer.flush()?;
     Ok(())

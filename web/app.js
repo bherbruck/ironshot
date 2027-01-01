@@ -29,6 +29,11 @@
     current,
     raf = 0;
   let localModel = null;
+  const cameras = new Map();
+  let track,
+    undoTrack,
+    cameraDraft = false;
+  let activeMarker;
   const pad = (n) => String(n).padStart(3, "0");
   function notify(message) {
     clearTimeout(timer);
@@ -206,7 +211,7 @@
     if (Number($("aperture").value) === 0) $("aperture").value = "2";
     optics();
     notify("Focus set to " + $("distance").value + " of the model distance.");
-    queueDraw();
+    cameraChanged();
   }
   function reportSamples(samples, limit) {
     progress.hidden = false;
@@ -225,17 +230,141 @@
     backend.options[0].disabled = true;
     useBackend("cpu");
   }
+  function cameraControls() {
+    return {
+      yaw: orbit.yaw,
+      pitch: orbit.pitch,
+      zoom: orbit.zoom,
+      panX: Number($("panX").value),
+      panY: Number($("panY").value),
+      roll: Number($("roll").value),
+      aperture: Number($("aperture").value),
+      focus: Number($("focus").value),
+      ortho: $("projection").selectedIndex === 1,
+    };
+  }
+  function syncFraming() {
+    $("scale").value = orbit.zoom * 100;
+    for (const field of ["scale", "panX", "panY", "roll"]) {
+      $(field + "Text").value = $(field).value + (field === "roll" ? "°" : "%");
+    }
+  }
+  function followCamera(view) {
+    orbit.yaw = view.yaw;
+    orbit.pitch = view.pitch;
+    orbit.zoom = view.zoom;
+    for (const field of ["panX", "panY", "roll", "aperture", "focus"]) $(field).value = view[field];
+    if ($("projection").selectedIndex !== Number(view.ortho)) {
+      $("projection").selectedIndex = Number(view.ortho);
+      syncTracingControls();
+    }
+    syncFraming();
+    optics();
+  }
+  function cameraChanged(change) {
+    if (change === "reset") {
+      for (const field of ["panX", "panY", "roll"]) $(field).value = "0";
+    }
+    syncFraming();
+    cameraDraft = track.keys.length > 0;
+    if (cameraDraft && timeline.playing) toggle(false);
+    else queueDraw();
+  }
+  function trackId() {
+    return current === "local" ? "local-" + (engine.clip_index() ?? "static") : current;
+  }
+  function syncKeyActions(frame) {
+    const key = track.at(frame);
+    const label = key ? "Update key" : "Add key";
+    $("recordKey").querySelector("span").textContent = label;
+    $("quickKey").toggleAttribute("data-key", Boolean(key));
+    $("quickKey").toggleAttribute("data-draft", cameraDraft);
+    $("quickKey").title = label + " at frame " + pad(frame) + " (K)";
+    $("quickKey").setAttribute("aria-label", $("quickKey").title);
+    $("removeKey").disabled = !key;
+    $("moveRow").hidden = !key;
+    $("moveFrame").disabled = !key;
+    if (document.activeElement !== $("moveFrame")) $("moveFrame").value = frame;
+    $("keyList").value = key ? String(frame) : "";
+    if (key && !cameraDraft) $("ease").value = key.ease;
+    activeMarker?.removeAttribute("aria-current");
+    activeMarker = key ? $("key-" + frame) : null;
+    if (activeMarker) activeMarker.setAttribute("aria-current", "true");
+    $("keyHelp").textContent = cameraDraft
+      ? "Press K to record this view. Seeking or playing discards the unsaved change."
+      : "Press K to save the current view. Each transition leads to the next key.";
+  }
+  function rebuildKeys() {
+    const count = track.keys.length;
+    $("keyCount").value = count + (count === 1 ? " key" : " keys");
+    $("keyList").replaceChildren(new Option("Choose a key", ""));
+    $("keyMarkers").replaceChildren();
+    for (const { frame } of track.keys) {
+      const label = "Frame " + pad(frame);
+      $("keyList").add(new Option(label, String(frame)));
+      const marker = document.createElement("button");
+      marker.id = "key-" + frame;
+      marker.title = "Camera key · " + label;
+      marker.setAttribute("aria-label", marker.title);
+      marker.style.left = (100 * frame) / Math.max(1, timeline.maxFrame) + "%";
+      marker.onclick = () => jump(frame);
+      $("keyMarkers").append(marker);
+    }
+    for (const id of ["saveKeys", "clearKeys", "keyList"]) $(id).disabled = !count;
+    $("undoKey").disabled = !undoTrack;
+    $("turntableRow").hidden = current !== "local" || timeline.duration !== null;
+    $("turntable").checked = track.turntable;
+    $("moveFrame").max = timeline.maxFrame;
+    syncKeyActions(timeline.frame);
+  }
+  function commitTrack(next, previous = JSON.stringify(track)) {
+    undoTrack = previous;
+    track = next;
+    cameras.set(trackId(), track);
+    cameraDraft = false;
+    rebuildKeys();
+    toggle(false);
+  }
+  function editTrack(edit) {
+    const previous = JSON.stringify(track);
+    try {
+      edit(track);
+      commitTrack(track, previous);
+    } catch (error) {
+      notify(error);
+    }
+  }
+  function recordKey() {
+    if (busy) return;
+    const view = cameraDraft
+      ? cameraControls()
+      : (track.sample(timeline.frame) ?? cameraControls());
+    timeline.seek(timeline.frame);
+    editTrack((keys) => keys.set(timeline.frame, view, $("ease").value));
+  }
+  async function openTrack(file) {
+    if (!file) return;
+    if (file.size > 1024 * 1024) return notify("Choose a camera JSON file up to 1 MiB.");
+    const shot = timeline;
+    try {
+      const text = await file.text();
+      if (timeline !== shot) return;
+      commitTrack(CameraTrack.read(text, timeline.maxFrame));
+    } catch (error) {
+      notify("Cannot load camera keys. " + error);
+    }
+  }
   function pose(aspect, index) {
-    engine.pose(
-      timeline.phase(index),
-      aspect,
-      orbit.yaw,
-      orbit.pitch,
-      orbit.zoom,
-      $("projection").selectedIndex === 1,
-    );
-    if (!$("aperture").disabled) {
-      engine.lens(Number($("aperture").value) / 100, Number($("focus").value) / 100);
+    // An export samples absolute indices without moving the editing controls.
+    const sampled =
+      cameraDraft && index === undefined ? null : track.sample(index ?? timeline.frame);
+    const view = sampled ?? cameraControls();
+    if (sampled && index === undefined) followCamera(view);
+    engine.framing(view.panX / 100, view.panY / 100, (view.roll * Math.PI) / 180, track.turntable);
+    const frame = index ?? (timeline.playing ? timeline.frame : undefined);
+    engine.pose(timeline.phase(frame), aspect, view.yaw, view.pitch, view.zoom, view.ortho);
+    if (!view.ortho && !quality.disabled && Number(quality.value) > 0) {
+      engine.lens(view.aperture / 100, view.focus / 100);
     }
     if (!$("bounces").disabled) device.bounces(Number($("bounces").value));
   }
@@ -292,8 +421,9 @@
       (100 * index) / Math.max(1, timeline.maxFrame) + "%",
     );
     $("frame").value = pad(index);
+    if (frame === undefined) syncKeyActions(index);
     if (timeline.duration !== null && document.activeElement !== elapsed) {
-      elapsed.value = timeline.seconds(frame).toFixed(3);
+      elapsed.value = timeline.seconds(timeline.playing ? index : frame).toFixed(3);
     }
   }
   function syncPlay() {
@@ -304,14 +434,20 @@
       .setAttribute("href", play ? "#pause" : "#start");
   }
   function toggle(play) {
-    if (play) timeline.play(performance.now());
-    else timeline.pause();
+    if (play) {
+      cameraDraft = false;
+      timeline.play(performance.now());
+    } else {
+      if (timeline.playing) timeline.seek(timeline.frame);
+      timeline.pause();
+    }
     syncPlay();
     cancelAnimationFrame(raf);
     raf = 0;
     queueDraw();
   }
   function jump(frame) {
+    cameraDraft = false;
     toggle(false);
     timeline.seek(frame);
   }
@@ -322,6 +458,11 @@
     baseFinish = "original";
     clearParts();
     $("optics").reset();
+    $("keyframes").reset();
+    orbit.yaw = name === "planetary" ? 0.12 : 0;
+    orbit.pitch = name === "planetary" ? 0.19 : 0;
+    orbit.zoom = 1;
+    syncFraming();
     optics();
     $("gain").value = "1.00×";
     viewport.classList.remove("picking");
@@ -344,11 +485,6 @@
     const triangles = engine.triangles();
     $("tris").textContent =
       triangles.toLocaleString("en-US") + (triangles === 1 ? " triangle" : " triangles");
-    orbit.reset();
-    if (name === "planetary") {
-      orbit.pitch = 0.19;
-      orbit.yaw = 0.12;
-    }
   }
   function setupTimeline() {
     const duration = engine.clip_duration();
@@ -363,6 +499,10 @@
       timeline = new Timeline(current === "planetary" ? 288 : current === "bearing" ? 96 : 192, 24);
     }
     timeline.setSpeed(Number($("speed").value), performance.now());
+    cameraDraft = false;
+    undoTrack = null;
+    track = cameras.get(trackId()) ?? new CameraTrack(timeline.maxFrame);
+    rebuildKeys();
     exportOptions();
     for (const id of ["prev", "nextFrame", "seek", "play", "loop", "elapsed"]) {
       $(id).disabled = !timeline.maxFrame;
@@ -387,6 +527,7 @@
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       engine.open(file.name, bytes);
+      for (const key of cameras.keys()) if (key.startsWith("local-")) cameras.delete(key);
       localModel = { name: file.name, bytes };
       if (scene.options.length > 2) scene.remove(2);
       scene.add(new Option(file.name, "local"));
@@ -450,6 +591,7 @@
     return current === "local" ? localModel.name.split(".").slice(0, -1).join(".") : current;
   }
   function renderAnimation() {
+    if (cameraDraft) return notify("Press K to record this camera change or seek to discard it.");
     $("notice").hidden = true;
     toggle(false);
     cancelAnimationFrame(raf);
@@ -619,7 +761,7 @@
       module_or_path: Uint8Array.from(atob("__WASM__"), (c) => c.charCodeAt(0)),
     });
     engine = new wasm_bindgen.Player("bearing");
-    orbit = new OrbitControls(viewport, queueDraw);
+    orbit = new OrbitControls(viewport, cameraChanged);
     useBackend("cpu");
     setup("bearing");
     backend.disabled = true;
@@ -634,7 +776,7 @@
     $("out").onclick = () => orbit.zoomBy(0.8);
     $("projection").onchange = () => {
       syncTracingControls();
-      queueDraw();
+      cameraChanged();
     };
     WebMovie.supported().then((available) => {
       $("webm").disabled = !available;
@@ -656,13 +798,65 @@
         exportOptions();
       };
     }
-    $("tune").onclick = () => {
-      $("optics").hidden = !$("optics").hidden;
-      $("tune").setAttribute("aria-expanded", String(!$("optics").hidden));
+    for (const id of ["tune", "motion"]) {
+      const button = $(id);
+      const panel = $(button.getAttribute("aria-controls"));
+      button.onclick = () => {
+        panel.hidden = !panel.hidden;
+        button.setAttribute("aria-expanded", String(!panel.hidden));
+      };
+    }
+    $("quickKey").onclick = $("recordKey").onclick = recordKey;
+    $("removeKey").onclick = () => editTrack((keys) => keys.remove(timeline.frame));
+    $("keyframes").onsubmit = (event) => {
+      event.preventDefault();
+      const target = $("moveFrame").valueAsNumber;
+      editTrack((keys) => {
+        keys.move(timeline.frame, target);
+        timeline.seek(target);
+      });
     };
-    $("optics").oninput = () => {
+    $("clearKeys").onclick = () => {
+      const empty = new CameraTrack(timeline.maxFrame);
+      empty.turntable = track.turntable;
+      commitTrack(empty);
+    };
+    $("undoKey").onclick = () => {
+      if (undoTrack) commitTrack(CameraTrack.read(undoTrack, timeline.maxFrame), null);
+    };
+    $("keyList").onchange = (event) => {
+      if (event.target.value) jump(Number(event.target.value));
+    };
+    $("ease").onchange = () => {
+      const key = track.at(timeline.frame);
+      if (key && !cameraDraft) editTrack((keys) => keys.set(key.frame, key, $("ease").value));
+    };
+    $("turntable").onchange = () =>
+      editTrack((keys) => {
+        keys.turntable = $("turntable").checked;
+      });
+    $("keyframes").oninput = (event) => {
+      if (event.target.type !== "range") return;
+      if (event.target.id === "scale") orbit.zoom = Number(event.target.value) / 100;
+      cameraChanged();
+    };
+    $("loadKeys").onclick = () => $("keyFile").click();
+    $("keyFile").onchange = (event) => {
+      const file = event.target.files[0];
+      event.target.value = "";
+      openTrack(file);
+    };
+    $("saveKeys").onclick = () => {
+      if (cameraDraft) return notify("Press K to record this camera change or seek to discard it.");
+      downloadBlob(
+        new Blob([JSON.stringify(track, null, 2)], { type: "application/json" }),
+        basename() + "-camera.json",
+      );
+    };
+    $("optics").oninput = (event) => {
       optics();
-      queueDraw();
+      if (event.target.id === "bounces") queueDraw();
+      else cameraChanged();
     };
     function startPick(kind) {
       toggle(false);
@@ -748,6 +942,7 @@
     };
     elapsed.onfocus = () => toggle(false);
     elapsed.onchange = () => {
+      cameraDraft = false;
       if (Number.isFinite(elapsed.valueAsNumber)) timeline.seekSeconds(elapsed.valueAsNumber);
       elapsed.value = timeline.seconds().toFixed(3);
       toggle(false);
@@ -778,6 +973,11 @@
       }
     };
     window.addEventListener("keydown", (e) => {
+      if (e.code === "KeyK" && !e.ctrlKey && !e.metaKey && !e.altKey && e.target !== elapsed) {
+        if (!e.repeat) recordKey();
+        e.preventDefault();
+        return;
+      }
       if (e.code === "Escape" && (busy || viewport.classList.contains("picking"))) {
         viewport.classList.remove("picking");
         $("notice").hidden = true;

@@ -10,6 +10,7 @@ use crate::{Mesh, Scene};
 use glam::{Mat3, Mat4, Vec3};
 use std::{collections::HashMap, sync::Arc};
 use tree::{Bounds, Tree};
+#[derive(Clone, Copy)]
 pub(super) struct Ray {
     pub origin: Vec3,
     pub direction: Vec3,
@@ -37,6 +38,7 @@ struct Triangle {
     face: usize,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Hit {
     pub distance: f32,
     pub instance: usize,

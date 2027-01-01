@@ -2,6 +2,8 @@ use super::*;
 use crate::{Instance, Material, geometry};
 use glam::{Mat4, Vec3};
 
+mod emitters;
+
 #[test]
 #[ignore = "requires a GPU"]
 fn progressive_paths_preserve_keys_and_reset_on_edits() {

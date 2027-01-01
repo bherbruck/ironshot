@@ -11,8 +11,11 @@
 //! Rectangular lights and RGBE panoramas combine direct light samples with
 //! scattered directions via the power heuristic. The dome distribution
 //! accounts for the solid angle of each texel, including at the poles.
+//! Visible emissive meshes are two-sided lights. Direct samples favor
+//! bright, large triangles and bright regions of their emission maps.
 
 mod atlas;
+mod emitters;
 mod importance;
 mod pipeline;
 #[cfg(all(test, not(target_arch = "wasm32")))]

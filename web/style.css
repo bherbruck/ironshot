@@ -502,7 +502,7 @@ body[data-backend="cpu"] #led {
     padding: 0;
     width: 37px;
   }
-  header button span {
+  header > button span {
     display: none;
   }
   .brand {
@@ -843,23 +843,28 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
   font: 11px var(--mono);
   margin-bottom: 6px;
 }
+#motion,
 #tune {
   justify-content: space-between;
   background: #222f40;
   padding: 0 10px;
   margin-bottom: 12px;
 }
+#motion svg,
 #tune svg {
   width: 14px;
   height: 14px;
 }
+#motion[aria-expanded="true"] svg,
 #tune[aria-expanded="true"] svg {
   transform: rotate(180deg);
 }
+#keyframes,
 #optics {
   border: none;
   padding-top: 2px;
 }
+#keyframes p,
 #optics p {
   margin-top: 0;
 }
@@ -917,4 +922,85 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
 }
 .panel {
   overscroll-behavior: contain;
+}
+#motion output {
+  margin-left: auto;
+  font-size: 11px;
+}
+#moveRow {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) 70px;
+  gap: 5px;
+  align-items: center;
+}
+#moveFrame {
+  height: 32px;
+  padding: 0 7px;
+  background: #252f3c;
+  border-radius: 5px;
+  border: 1px solid #414b5b;
+  color: var(--text);
+  font: 12px var(--mono);
+  cursor: text;
+}
+#moveKey {
+  height: 32px;
+}
+.key-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.key-actions button {
+  gap: 7px;
+  height: 32px;
+  padding: 0 4px;
+}
+#recordKey {
+  background: var(--accent);
+  color: #240e08;
+}
+#recordKey svg {
+  width: 14px;
+}
+#quickKey {
+  border-left: 1px solid #ffffff22;
+  border-radius: 0 6px 6px 0;
+}
+#quickKey[data-key] svg {
+  color: var(--accent);
+  fill: currentColor;
+}
+#quickKey[data-draft] svg {
+  color: #ffd197;
+  fill: none;
+}
+#keyMarkers {
+  position: absolute;
+  inset: 12px 6px auto;
+  z-index: 1;
+  pointer-events: none;
+}
+#keyMarkers button {
+  pointer-events: auto;
+  position: absolute;
+  transform: translateX(-50%);
+  width: 16px;
+  height: 15px;
+  padding: 0;
+}
+#keyMarkers button::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  background: #ffd197;
+  box-shadow: 0 0 0 1px #151c26;
+}
+#keyMarkers button[aria-current]::before {
+  background: var(--accent);
+  box-shadow: 0 0 0 1px #fff;
+}
+#keyMarkers button:hover::before {
+  background: white;
 }

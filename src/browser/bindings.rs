@@ -58,6 +58,20 @@ impl Player {
     pub fn parts(&self) -> usize {
         self.shot.original.instances.len()
     }
+
+    /// Set image shifts as fractions of the viewport and roll in radians.
+    /// The turntable switch affects only static local models. Call before pose.
+    pub fn framing(&mut self, x: f32, y: f32, roll: f32, turntable: bool) -> Result<(), JsValue> {
+        if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) || !roll.is_finite() {
+            return Err("Invalid camera framing".into());
+        }
+        self.shot.framing = super::view::Framing {
+            shift: glam::vec2(x, y),
+            roll,
+            fixed: !turntable,
+        };
+        Ok(())
+    }
     pub fn environment(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         self.shot.load_environment(bytes)?;
         Ok(())

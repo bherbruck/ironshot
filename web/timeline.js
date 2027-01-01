@@ -130,6 +130,119 @@ class Timeline {
   }
 }
 
+// The same immutable key data drives timeline scrubbing and offline renders.
+// Angles are unwrapped so a deliberate multi-turn orbit remains a full spin.
+class CameraTrack {
+  #keys = [];
+  #lastFrame;
+  turntable = true;
+  static #channels = {
+    yaw: [-1e6, 1e6],
+    pitch: [-2, 1.1],
+    zoom: [0.35, 4.5],
+    panX: [-75, 75],
+    panY: [-75, 75],
+    roll: [-180, 180],
+    aperture: [0, 12],
+    focus: [10, 200],
+  };
+
+  constructor(lastFrame) {
+    this.#lastFrame = lastFrame;
+  }
+
+  get keys() {
+    return this.#keys;
+  }
+
+  at(frame) {
+    return this.#keys.find((key) => key.frame === frame);
+  }
+
+  set(frame, camera, ease = "smooth") {
+    if (!Number.isSafeInteger(frame) || frame < 0 || frame > this.#lastFrame)
+      throw RangeError("Keyframe is outside this timeline.");
+    if (!["smooth", "linear", "hold"].includes(ease) || typeof camera?.ortho !== "boolean")
+      throw TypeError("Invalid camera or easing mode.");
+    const key = { frame, ease, ortho: camera.ortho };
+    for (const [field, [min, max]] of Object.entries(CameraTrack.#channels)) {
+      const value = camera[field];
+      if (!Number.isFinite(value) || value < min || value > max)
+        throw RangeError(`Invalid camera value for ${field}.`);
+      key[field] = value;
+    }
+    const index = this.#keys.findIndex((other) => other.frame >= frame);
+    const replace = this.#keys[index]?.frame === frame;
+    if (!replace && this.#keys.length >= 2048) throw RangeError("Use at most 2048 camera keys.");
+    this.#keys.splice(index < 0 ? this.#keys.length : index, replace ? 1 : 0, Object.freeze(key));
+  }
+
+  remove(frame) {
+    this.#keys = this.#keys.filter((key) => key.frame !== frame);
+  }
+
+  move(from, to) {
+    const key = this.at(from);
+    if (!key) throw RangeError("Choose a camera key to move.");
+    if (from === to) return;
+    if (!Number.isSafeInteger(to) || to < 0 || to > this.#lastFrame)
+      throw RangeError("Keyframe is outside this timeline.");
+    if (this.at(to)) throw RangeError("There is already a key at that frame.");
+    this.remove(from);
+    this.set(to, key, key.ease);
+  }
+
+  sample(frame) {
+    const next = this.#keys.findIndex((key) => key.frame > frame);
+    if (next === -1) return this.#keys.at(-1);
+    if (!next) return this.#keys[0];
+    const a = this.#keys[next - 1],
+      b = this.#keys[next];
+    if (a.frame === frame || a.ease === "hold") return a;
+    const t = (frame - a.frame) / (b.frame - a.frame);
+    const s = a.ease === "smooth" ? t * t * (3 - 2 * t) : t;
+    const camera = { ortho: a.ortho };
+    for (const name of Object.keys(CameraTrack.#channels)) {
+      // Constant relative magnification produces a steady zoom.
+      camera[name] =
+        name === "zoom" ? a.zoom * (b.zoom / a.zoom) ** s : a[name] + (b[name] - a[name]) * s;
+    }
+    return camera;
+  }
+
+  toJSON() {
+    return {
+      format: "ironshot.camera",
+      version: 1,
+      lastFrame: this.#lastFrame,
+      turntable: this.turntable,
+      keys: this.#keys,
+    };
+  }
+
+  static read(text, lastFrame) {
+    const file = JSON.parse(text);
+    if (
+      file?.format !== "ironshot.camera" ||
+      file.version !== 1 ||
+      typeof file.turntable !== "boolean" ||
+      !Array.isArray(file.keys) ||
+      file.keys.length > 2048
+    )
+      throw TypeError("Choose an Ironshot camera JSON file.");
+    if (file.lastFrame !== lastFrame)
+      throw RangeError("Camera file requires a matching timeline length.");
+    const track = new CameraTrack(lastFrame);
+    track.turntable = file.turntable;
+    for (const key of file.keys) {
+      if (!key || !key.ease || track.at(key.frame))
+        throw TypeError("Invalid or duplicate camera key.");
+      track.set(key.frame, key, key.ease);
+    }
+    return track;
+  }
+}
+
 // Submit at most one new sample per display refresh, after controls settle.
 // Rendering owns GPU backpressure and returns the actual accumulated count.
 class IdleTrace {

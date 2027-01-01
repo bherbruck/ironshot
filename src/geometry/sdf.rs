@@ -12,13 +12,19 @@
 //! # Ok::<(), ironshot::geometry::GeometryError>(())
 //! ```
 
+mod sculpt;
+mod sparse;
+pub use sculpt::{Brush, BrushMode, Sculpt};
+pub use sparse::{SparseMesh, SparseMesher, SparseOptions, SparsePlan, SparseStats};
+
 use super::{GeometryError, Invalid, Mesh, Vec3, positive, vec2, vec3};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use std::{collections::HashMap, sync::Arc};
 
 /// Uniform sample domain. Leave a margin between the solid and every
-/// boundary. At most 4,194,304 cells may be evaluated per mesh.
+/// boundary. [`Sdf::mesh`] accepts at most 4,194,304 cells. For larger
+/// grids, [`Sdf::mesh_sparse`] supports up to 1,024 cells per axis.
 #[derive(Clone, Copy, Debug)]
 pub struct Grid {
     pub min: Vec3,
@@ -189,6 +195,8 @@ impl Sdf {
 struct Samples {
     grid: Grid,
     stride: [usize; 3],
+    /// Global lattice coordinate at the start of this dense block.
+    origin: [usize; 3],
     step: Vec3,
     values: Vec<f32>,
 }
@@ -210,6 +218,7 @@ impl Samples {
             grid,
             step,
             stride,
+            origin: [0; 3],
             values: Vec::new(),
         };
         let sample = |(i, v): (usize, &mut f32)| {
@@ -236,7 +245,31 @@ impl Samples {
 
     fn lattice(&self, i: usize) -> [usize; 3] {
         let [_, row, plane] = self.stride;
-        [i % row, (i % plane) / row, i / plane]
+        [
+            self.origin[0] + i % row,
+            self.origin[1] + (i % plane) / row,
+            self.origin[2] + i / plane,
+        ]
+    }
+
+    fn global(&self, i: usize) -> usize {
+        let [x, y, z] = self.lattice(i);
+        let [nx, ny, _] = self.grid.cells.map(|n| n as usize + 1);
+        x + nx * (y + ny * z)
+    }
+
+    fn offsets(&self) -> [usize; 8] {
+        let [_, row, plane] = self.stride;
+        [
+            0,
+            1,
+            row,
+            row + 1,
+            plane,
+            plane + 1,
+            plane + row,
+            plane + row + 1,
+        ]
     }
 
     fn position(&self, i: usize) -> Vec3 {
@@ -267,16 +300,7 @@ impl Surface {
     fn extract(mut self, field: &Samples) -> Result<Mesh, GeometryError> {
         let [nx, ny, nz] = field.grid.cells.map(|n| n as usize);
         let [_, row, plane] = field.stride;
-        let offsets = [
-            0,
-            1,
-            row,
-            row + 1,
-            plane,
-            plane + 1,
-            plane + row,
-            plane + row + 1,
-        ];
+        let offsets = field.offsets();
         for z in 0..nz {
             // Only in-plane edges on the next slab can be reused.
             self.edges.retain(|&(a, _), _| a >= z * plane);
@@ -288,32 +312,44 @@ impl Surface {
                     if signs.iter().all(|&s| s == signs[0]) {
                         continue;
                     }
-                    // Six tetrahedra around the low-to-high body diagonal.
-                    for [a, b] in [[1, 3], [3, 2], [2, 6], [6, 4], [4, 5], [5, 1]] {
-                        self.tetrahedron(field, [origin, corners[a], corners[b], corners[7]])?;
-                    }
+                    self.cell(field, corners)?;
                 }
             }
         }
+        self.finish()
+    }
+
+    fn cell(&mut self, field: &Samples, corners: [usize; 8]) -> Result<(), GeometryError> {
+        // Six tetrahedra around the low-to-high body diagonal.
+        for [a, b] in [[1, 3], [3, 2], [2, 6], [6, 4], [4, 5], [5, 1]] {
+            self.tetrahedron(field, [corners[0], corners[a], corners[b], corners[7]])?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Mesh, GeometryError> {
         Ok(Mesh::new(self.positions, self.faces)?.with_normals(self.normals)?)
     }
 
     fn crossing(&mut self, field: &Samples, i: usize, j: usize) -> u32 {
         let (a, b) = (i.min(j), i.max(j));
-        *self.edges.entry((a, b)).or_insert_with(|| {
-            let (da, db) = (field.values[a], field.values[b]);
-            // Keep exact lattice zeros from collapsing distinct edges.
-            let t = (da / (da - db)).clamp(0.0001, 0.9999);
-            let index = self.positions.len() as u32;
-            let (p, q) = (field.position(a), field.position(b));
-            self.positions.push(p.lerp(q, t));
-            let n = field.gradient(a).lerp(field.gradient(b), t);
-            self.normals.push(
-                n.try_normalize()
-                    .unwrap_or_else(|| (q - p).normalize() * (db - da).signum()),
-            );
-            index
-        })
+        *self
+            .edges
+            .entry((field.global(a), field.global(b)))
+            .or_insert_with(|| {
+                let (da, db) = (field.values[a], field.values[b]);
+                // Keep exact lattice zeros from collapsing distinct edges.
+                let t = (da / (da - db)).clamp(0.0001, 0.9999);
+                let index = self.positions.len() as u32;
+                let (p, q) = (field.position(a), field.position(b));
+                self.positions.push(p.lerp(q, t));
+                let n = field.gradient(a).lerp(field.gradient(b), t);
+                self.normals.push(
+                    n.try_normalize()
+                        .unwrap_or_else(|| (q - p).normalize() * (db - da).signum()),
+                );
+                index
+            })
     }
 
     fn tetrahedron(&mut self, field: &Samples, corners: [usize; 4]) -> Result<(), GeometryError> {

@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
+    path::Path,
     process::Command,
 };
 use tempfile::TempDir;
@@ -16,6 +17,12 @@ pub(super) fn wave(args: &Args) -> Result<()> {
         !args.audio.is_empty() || !args.sound.is_empty(),
         "WAV export requires --audio or project sound tracks"
     );
+    if let Some(report) = &args.qa_report {
+        ensure!(
+            !report.try_exists()?,
+            "choose a new path for the audio QA report"
+        );
+    }
     let dir = render(args)?;
     let file = dir.path().join("stereo.f32le");
     let status = Command::new("ffmpeg")
@@ -27,7 +34,71 @@ pub(super) fn wave(args: &Args) -> Result<()> {
         .arg(std::path::absolute(&args.output)?)
         .status()?;
     ensure!(status.success(), "could not write WAV output");
+    if let Some(report) = &args.qa_report {
+        let data = decoded_report(&args.output)?;
+        let mut file = File::create_new(report)
+            .context("QA report needs a new path distinct from all media")?;
+        serde_json::to_writer_pretty(&mut file, &data)?;
+        writeln!(file)?;
+    }
     Ok(())
+}
+
+/// Decode the delivered file again so encoder changes are included in QA.
+pub(super) fn decoded_report(path: &Path) -> Result<serde_json::Value> {
+    ensure!(path.is_file(), "expected a local file with an audio stream");
+    let dir = tempfile::tempdir()?;
+    let mut budget = 512 * 1024 * 1024 / 8;
+    let samples = super::sound::decode(path, dir.path(), &mut budget)?;
+    ensure!(!samples.is_empty(), "audio stream has no decoded samples");
+    let meter = ironshot::master::measure(&samples)?;
+    let frames = samples.len() as f64;
+    let mut sum = [0_f64; 2];
+    let mut energy = [0_f64; 2];
+    let mut cross = 0.;
+    let mut first_signal = None;
+    let mut largest_step = 0_f32;
+    let mut step_index = None;
+    for (i, frame) in samples.iter().enumerate() {
+        for channel in 0..2 {
+            let value = f64::from(frame[channel]);
+            sum[channel] += value;
+            energy[channel] += value * value;
+            if value.abs() >= 0.001 {
+                first_signal.get_or_insert(i);
+            }
+            if i > 0 {
+                let step = (frame[channel] - samples[i - 1][channel]).abs();
+                if step > largest_step {
+                    largest_step = step;
+                    step_index = Some(i);
+                }
+            }
+        }
+        cross += f64::from(frame[0]) * f64::from(frame[1]);
+    }
+    let dc = sum.map(|s| s / frames);
+    let sigma = |i: usize| (energy[i] / frames - dc[i].powi(2)).max(0.).sqrt();
+    let denominator = sigma(0) * sigma(1);
+    let correlation = (denominator > 1e-18)
+        .then(|| ((cross / frames - dc[0] * dc[1]) / denominator).clamp(-1., 1.));
+    let seam = |i: usize| (samples[0][i] - samples[samples.len() - 1][i]).abs();
+    Ok(serde_json::json!({
+        "sample_rate": RATE,
+        "frames": samples.len(),
+        "seconds": frames / f64::from(RATE),
+        "integrated_lufs": meter.integrated_lufs,
+        "sample_peak_dbfs": meter.sample_peak_dbfs,
+        "true_peak_dbtp": meter.true_peak_dbtp,
+        "clipped_samples": meter.clipped_samples,
+        "rms_dbfs": energy.map(|e| 10. * (e / frames).log10()),
+        "dc_offset": dc,
+        "stereo_correlation": correlation,
+        "first_signal_sample": first_signal,
+        "largest_step": largest_step,
+        "largest_step_sample": step_index,
+        "loop_seam_delta": seam(0).max(seam(1)),
+    }))
 }
 
 pub(super) fn prepare(args: &Args, encoder: &mut Command, prores: bool) -> Result<Option<TempDir>> {

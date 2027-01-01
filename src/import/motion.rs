@@ -46,7 +46,11 @@ pub fn gltf_animated(bytes: &[u8], clip_index: usize) -> Result<(Scene, Motion),
 }
 
 fn load(bytes: &[u8], index: usize, root: Option<&Path>) -> Result<(Scene, Motion), ImportError> {
-    let gltf::Gltf { document, blob } = parse(bytes)?;
+    let super::Parsed {
+        document,
+        blob,
+        surfaces,
+    } = parse(bytes)?;
     let clip = document.animations().nth(index).ok_or(ImportError::Clip {
         requested: index,
         available: document.animations().len(),
@@ -60,7 +64,14 @@ fn load(bytes: &[u8], index: usize, root: Option<&Path>) -> Result<(Scene, Motio
     })?;
     let mut budget = Budget::default();
     let mut motion = Motion::decode(&document, clip, &buffers, &mut budget)?;
-    let scene = scene::assemble(&document, &buffers, root, Some(&mut motion), &mut budget)?;
+    let scene = scene::assemble(
+        &document,
+        &surfaces,
+        &buffers,
+        root,
+        Some(&mut motion),
+        &mut budget,
+    )?;
     Ok((scene, motion))
 }
 
@@ -74,6 +85,7 @@ pub struct Motion {
     tracks: Vec<Tracks>,
     order: Vec<Node>,
     bindings: HashMap<u32, usize>,
+    rotations: HashMap<u32, f32>,
     deformations: HashMap<u32, Arc<Deformation>>,
 }
 
@@ -164,6 +176,7 @@ impl Motion {
             tracks,
             order: Vec::new(),
             bindings: HashMap::new(),
+            rotations: HashMap::new(),
             deformations: HashMap::new(),
         })
     }
@@ -176,8 +189,11 @@ impl Motion {
         });
     }
 
-    pub(super) fn bind_instance(&mut self, id: u32, node: usize) {
+    pub(super) fn bind_instance(&mut self, id: u32, node: usize, rotation: Option<f32>) {
         self.bindings.insert(id, node);
+        if let Some(angle) = rotation {
+            self.rotations.insert(id, angle);
+        }
     }
 
     pub(super) fn bind_deformation(&mut self, id: u32, deformation: Deformation) {
@@ -239,6 +255,9 @@ impl Motion {
                         part.transform = Mat4::ZERO;
                         return Err(error);
                     }
+                }
+                if let Some(&rotation) = self.rotations.get(&part.id) {
+                    super::materials::orient(part, rotation);
                 }
             }
         }

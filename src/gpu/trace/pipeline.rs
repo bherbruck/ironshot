@@ -75,7 +75,8 @@ impl Globals {
                 [w as f32, h as f32, d.rotation(), d.strength()]
             }),
             sampling: [
-                u32::from(world.distribution.enabled),
+                // Low bit indicates dome sampling, upper bits count mesh cells.
+                (world.emitters.count << 1) | u32::from(world.distribution.enabled),
                 0, // band origin, set per dispatch
                 (1.0 / size.width as f32).to_bits(),
                 (1.0 / size.height as f32).to_bits(),
@@ -113,6 +114,8 @@ impl Pipelines {
                     include_str!("cards.wgsl"),
                     "\n",
                     include_str!("importance.wgsl"),
+                    "\n",
+                    include_str!("emitters.wgsl"),
                     "\n",
                     include_str!("integrate.wgsl")
                 )
@@ -242,6 +245,10 @@ impl Pipelines {
                         wgpu::BindGroupEntry {
                             binding: 12,
                             resource: wgpu::BindingResource::TextureView(&self.sobol),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: wgpu::BindingResource::TextureView(&world.emitters.view),
                         },
                     ],
                 });

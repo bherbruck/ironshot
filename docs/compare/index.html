@@ -20,7 +20,7 @@ small,p,footer{font-size:14px;color:#aab6c3}
 button{border:1px solid #333e4a;border-radius:7px;color:#dae2eb;background:#141a21;padding:9px 15px;cursor:pointer;font:inherit;font-size:14px}
 button[aria-pressed=true]{color:#19130d;background:#ffae71;border-color:#ffae71}
 button:hover{border-color:#ffae71}
-#choices{display:flex;gap:6px}
+#choices{display:flex;gap:6px;flex-wrap:wrap}
 figure{margin:21px 0 12px;position:relative;aspect-ratio:16/9;border-radius:11px;overflow:hidden;background:#0b1121;--pos:50%;box-shadow:0 0 0 1px #303845}
 figure img,figure input{position:absolute;width:100%;height:100%;inset:0;margin:0}
 #native{clip-path:inset(0 calc(100% - var(--pos)) 0 0)}
@@ -46,6 +46,7 @@ figure{margin-top:14px}
 <button data-id="bearing" aria-pressed="true">Bearing</button>
 <button data-id="dial" aria-pressed="false">Machined dial</button>
 <button data-id="glass" aria-pressed="false">Glass</button>
+<button data-id="mesh" aria-pressed="false">Mesh lights</button>
 </div></header>
 <div id="versions">
 <label>Left image <select id="version"><option value="native">Current build</option><option value="previous">Film preview</option></select></label>
@@ -58,13 +59,14 @@ figure{margin-top:14px}
 <figcaption><span id="label">Ironshot · GPU</span><span>Cycles · OptiX</span></figcaption>
 <input type="range" aria-label="Ironshot image coverage" min="0" max="100" step=".1" value="50">
 </figure>
-<small>Drag the divider or focus it and use the arrow keys. Both images are 1280 × 720 with 128 samples per pixel and eight bounces.</small>
+<small>Drag the divider or focus it and use the arrow keys. Both images are 1280 × 720 with 128 samples per pixel and <span id="depth">eight</span> bounces.</small>
 <p id="note" aria-live="polite"></p>
 <footer><span><a id="a" href="bearing-native.png">Ironshot PNG</a> &nbsp; · &nbsp; <a id="b" href="bearing-cycles.png">Cycles PNG</a></span>
 <a href="https://github.com/bherbruck/ironshot/blob/main/docs/cycles.md">How these were rendered ↗</a></footer>
 </main>
 <script>
 const notes = {
+ mesh:"Two triangular lights illuminate a steel sphere. Compare the reflected highlights and shadows at the foot of each light. Switch the left image between CPU and GPU.",
  bearing:"Strip lights reveal the edges of the races and reflections in the steel balls. Look closely at the bronze cage and the holes on the right.",
  dial:"The machined dial uses the same baked color, roughness, metalness and normal maps in both renderers. Compare the circular tooling marks.",
  glass:"The same dial in glass tests multi-bounce transmission and a ground shadow. Watch the inner rim and the contact with the floor."
@@ -72,13 +74,19 @@ const notes = {
 const slider=document.querySelector("input");
 slider.oninput=()=>slider.parentElement.style.setProperty("--pos",slider.value+"%");
 const version=document.getElementById("version");
-const errors={bearing:[0.775,0.919],dial:[2.126,2.130],glass:[1.538,4.310]};
+const errors={mesh:[1.099,1.256],bearing:[0.775,0.919],dial:[2.126,2.130],glass:[1.538,4.310]};
 let selected="bearing";
 version.onchange=()=>select(selected);
 function select(id){
+ const mesh=id==="mesh";
+ if (mesh !== (selected==="mesh")) version.selectedIndex=0;
  selected=id;
- const previous=version.value==="previous";
- document.getElementById("label").textContent=previous?"Ironshot · Film preview":"Ironshot · GPU";
+ version.options[0].textContent=mesh?"GPU":"Current build";
+ version.options[1].value=mesh?"cpu":"previous";
+ version.options[1].textContent=mesh?"CPU":"Film preview";
+ document.getElementById("depth").textContent=mesh?"two":"eight";
+ const previous=version.selectedIndex===1;
+ document.getElementById("label").textContent=previous?(mesh?"Ironshot · CPU":"Ironshot · Film preview"):"Ironshot · GPU";
  const error=errors[id][previous?1:0].toFixed(3);
  document.getElementById("metric").innerHTML="Mean RGB error vs Cycles &nbsp;<b>"+error+"</b> / 255";
  for(const button of document.querySelectorAll("button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));

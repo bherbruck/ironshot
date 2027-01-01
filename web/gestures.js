@@ -75,6 +75,6 @@ window.OrbitControls = class OrbitControls {
   reset() {
     this.yaw = this.pitch = 0;
     this.zoom = 1;
-    this.#onChange();
+    this.#onChange("reset");
   }
 };

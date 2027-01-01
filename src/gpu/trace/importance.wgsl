@@ -54,7 +54,7 @@ fn sample_direction(cell:vec2u)->vec3f {
 }
 
 fn dome_direct(s:Surface,m:Material,b:Lobe)->vec3f {
-    if globals.sampling.x==0u {return vec3f(0.);}
+    if (globals.sampling.x&1u)==0u {return vec3f(0.);}
     let size=vec2u(globals.panorama.xy);
     let y=select_bin(0u,size.y);
     let x=select_bin(size.y+y*size.x,size.x);
@@ -62,7 +62,7 @@ fn dome_direct(s:Surface,m:Material,b:Lobe)->vec3f {
     let dir=sample_direction(cell);
     let radiance=dome_value(cell);
     if peak(radiance)<=0. {return vec3f(0.);}
-    return radiance*light_transfer(s,m,b,dir,FAR,light_pdf(cell));
+    return radiance*light_transfer(s,m,b,dir,FAR,light_pdf(cell),MISS);
 }
 
 // Only the HDR image competes with the direct dome sample. Ambient fill
@@ -77,6 +77,6 @@ fn dome_escape(d:vec3f,pdf:f32)->vec3f {
     let y=min(u32(atan2(length(d.xz),d.y)*INV_PI*p.y),u32(p.y)-1u);
     let cell=vec2u(x,y);
     let color=dome_value(cell);
-    if globals.sampling.x==0u || pdf<=0. {return color;}
+    if (globals.sampling.x&1u)==0u || pdf<=0. {return color;}
     return color*mis(pdf,light_pdf(cell));
 }

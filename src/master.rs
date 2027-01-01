@@ -205,6 +205,88 @@ impl Default for DuckConfig {
     }
 }
 
+/// Stateful 48 kHz detector for streaming ducking. Advance it in sidechain
+/// order, including the lookahead samples before emitting the first bed frame.
+/// Preserve the detector across blocks. The gain applies to both channels.
+#[derive(Debug, Clone)]
+pub struct Ducker {
+    depth: f64,
+    threshold: f64,
+    lookahead: usize,
+    attack: f64,
+    release: f64,
+    rise: f64,
+    fall: f64,
+    envelope: f64,
+    attenuation: f64,
+}
+
+impl Ducker {
+    pub fn new(settings: DuckConfig) -> Result<Self, MasterError> {
+        let DuckConfig {
+            depth_db,
+            threshold_dbfs,
+            lookahead_ms,
+            attack_ms,
+            release_ms,
+        } = settings;
+        if !depth_db.is_finite()
+            || !threshold_dbfs.is_finite()
+            || [lookahead_ms, attack_ms, release_ms]
+                .iter()
+                .any(|&ms| !ms.is_finite() || ms < 0.)
+        {
+            return Err(MasterError::Ducking);
+        }
+        let pole = |ms: f32| {
+            if ms == 0. {
+                0.
+            } else {
+                (-1. / (f64::from(ms) * SLICE as f64)).exp()
+            }
+        };
+        Ok(Self {
+            depth: f64::from(depth_db.abs()),
+            threshold: f64::from(threshold_dbfs),
+            lookahead: (f64::from(lookahead_ms) * SLICE as f64).round() as usize,
+            attack: pole(attack_ms),
+            release: pole(release_ms),
+            rise: pole(1.),
+            fall: pole(18.),
+            envelope: 0.,
+            attenuation: 0.,
+        })
+    }
+
+    /// Number of 48 kHz stereo frames to read ahead.
+    pub fn lookahead(&self) -> usize {
+        self.lookahead
+    }
+
+    /// Consume one detector frame and return the linear gain for the bed.
+    /// Missing or non-finite frames are treated as silence.
+    pub fn advance(&mut self, [l, r]: [f32; 2]) -> f64 {
+        let power = 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2));
+        let power = if power.is_finite() { power } else { 0. };
+        let coeff = if power > self.envelope {
+            self.rise
+        } else {
+            self.fall
+        };
+        self.envelope = power + coeff * (self.envelope - power);
+        let db = 10. * self.envelope.log10();
+        let t = ((db - self.threshold + 3.) / 9.).clamp(0., 1.);
+        let reduction = self.depth * t * t * (3. - 2. * t);
+        let coeff = if reduction > self.attenuation {
+            self.attack
+        } else {
+            self.release
+        };
+        self.attenuation = reduction + coeff * (self.attenuation - reduction);
+        10_f64.powf(-self.attenuation / 20.)
+    }
+}
+
 /// Lower a stereo bed in response to a separate voice or effects track.
 /// The tracks start together. Missing sidechain frames count as silence.
 /// No sidechain audio is mixed into the bed.
@@ -216,57 +298,18 @@ pub fn duck(
     sidechain: &[[f32; 2]],
     settings: DuckConfig,
 ) -> Result<(), MasterError> {
-    let DuckConfig {
-        depth_db,
-        threshold_dbfs,
-        lookahead_ms,
-        attack_ms,
-        release_ms,
-    } = settings;
-    if !depth_db.is_finite()
-        || !threshold_dbfs.is_finite()
-        || [lookahead_ms, attack_ms, release_ms]
-            .iter()
-            .any(|&ms| !ms.is_finite() || ms < 0.0)
-    {
-        return Err(MasterError::Ducking);
-    }
+    let mut detector = Ducker::new(settings)?;
     validate(bed)?;
     validate(sidechain)?;
-    if depth_db == 0.0 || sidechain.is_empty() {
+    if settings.depth_db == 0. || sidechain.is_empty() {
         return Ok(());
     }
-    let pole = |ms: f32| {
-        if ms == 0.0 {
-            0.0
-        } else {
-            (-1.0 / (f64::from(ms) * SLICE as f64)).exp()
-        }
-    };
-    let (attack, release) = (pole(attack_ms), pole(release_ms));
-    let (rise, fall) = (pole(1.0), pole(18.0));
-    let offset = ((f64::from(lookahead_ms) * SLICE as f64).round() as usize).min(sidechain.len());
-    let mut envelope = 0.0;
-    let mut attenuation = 0.0;
-    // Prime both detector and gain before the first bed frame. Each
-    // sidechain sample is consumed once, including the initial lookahead.
-    for i in 0..offset + bed.len() {
-        let [l, r] = sidechain.get(i).copied().unwrap_or_default();
-        let power = 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2));
-        let coeff = if power > envelope { rise } else { fall };
-        envelope = power + coeff * (envelope - power);
-        let db = 10.0 * envelope.log10();
-        let t = ((db - f64::from(threshold_dbfs) + 3.) / 9.).clamp(0., 1.);
-        let reduction = f64::from(depth_db.abs()) * t * t * (3. - 2. * t);
-        let coeff = if reduction > attenuation {
-            attack
-        } else {
-            release
-        };
-        attenuation = reduction + coeff * (attenuation - reduction);
-        if i >= offset {
-            scale(&mut bed[i - offset], 10_f64.powf(-attenuation / 20.));
-        }
+    let mut keys = sidechain.iter().copied();
+    for _ in 0..detector.lookahead().min(sidechain.len()) {
+        detector.advance(keys.next().unwrap());
+    }
+    for frame in bed {
+        scale(frame, detector.advance(keys.next().unwrap_or_default()));
     }
     Ok(())
 }

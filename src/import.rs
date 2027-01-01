@@ -1,6 +1,7 @@
 //! CAD interchange. glTF keeps world transforms and shares meshes.
 //! glTF supports PNG/JPEG material maps on TEXCOORD_0, authored tangents,
-//! transmission, IOR and volume absorption. Positive thickness selects volume
+//! transmission, IOR, volume absorption, dispersion, clearcoat and approximate
+//! anisotropy and specular factors. Positive thickness selects volume
 //! attenuation over the actual traced distance. Thickness maps, vertex colors,
 //! and alpha are ignored. Both loaders evaluate rest weights and skins.
 //! Use [load_animated] for node transforms, joint motion and morph weights.
@@ -13,6 +14,7 @@ mod budget;
 mod buffers;
 mod deform;
 mod images;
+mod materials;
 mod motion;
 mod obj;
 mod scene;
@@ -36,6 +38,10 @@ pub enum ImportError {
     Io(#[from] std::io::Error),
     #[error("glTF parse error: {0}")]
     Gltf(#[from] gltf::Error),
+    #[error("unsupported required glTF extension or property: {0}")]
+    UnsupportedExtension(String),
+    #[error("invalid glTF material property: {0}")]
+    Property(&'static str),
     #[error("glTF clip {requested} does not exist ({available} clips available)")]
     Clip { requested: usize, available: usize },
     #[error("glTF texture decode failed: {0}")]
@@ -114,7 +120,13 @@ pub fn gltf_scene_with_buffers(
     scene::import(parse(bytes)?, external, None)
 }
 
-fn parse(bytes: &[u8]) -> Result<gltf::Gltf, ImportError> {
+struct Parsed {
+    document: gltf::Document,
+    blob: Option<Vec<u8>>,
+    surfaces: Vec<materials::Surface>,
+}
+
+fn parse(bytes: &[u8]) -> Result<Parsed, ImportError> {
     if bytes.len() > budget::SOURCE_LIMIT {
         return Err(ImportError::Invalid("glTF file is too large"));
     }
@@ -129,8 +141,8 @@ fn parse(bytes: &[u8]) -> Result<gltf::Gltf, ImportError> {
         }
     }
     let gltf::Gltf { document, blob } = gltf::Gltf::from_slice_without_validation(bytes)?;
-    let raw = document.into_json();
-    if raw.nodes.len()
+    let mut raw = document.into_json();
+    if raw.nodes.len().max(raw.materials.len())
         > if cfg!(target_arch = "wasm32") {
             32_768
         } else {
@@ -168,6 +180,10 @@ fn parse(bytes: &[u8]) -> Result<gltf::Gltf, ImportError> {
     if raw.scenes.is_empty() {
         return Err(ImportError::Invalid("glTF has no scene"));
     }
+    // gltf-json 1.4's extension allowlist omits volume and the material
+    // extensions we interpret. Check our set before inspecting resources
+    // that may only be meaningful to an unsupported decoder.
+    let required = materials::requirements(std::mem::take(&mut raw.extensions_required))?;
     // Image::source assumes exactly one source and a MIME type for views.
     for image in &raw.images {
         if image.buffer_view.is_some() == image.uri.is_some()
@@ -185,9 +201,12 @@ fn parse(bytes: &[u8]) -> Result<gltf::Gltf, ImportError> {
             return Err(ImportError::Invalid("glTF attribute index is out of range"));
         }
     }
-    Ok(gltf::Gltf {
-        document: gltf::Document::from_json(raw)?,
+    let document = gltf::Document::from_json(raw)?;
+    let surfaces = materials::read(&document, &required)?;
+    Ok(Parsed {
+        document,
         blob,
+        surfaces,
     })
 }
 

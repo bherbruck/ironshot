@@ -100,6 +100,40 @@ fn slab_conserves_incident_flux_across_budgets_and_shared_sources() {
 }
 
 #[test]
+fn dispersive_prism_bends_blue_photons_farther_than_red() {
+    let mut scene = studio(false, 1.6, 1.0);
+    let prism = &mut scene.instances[1];
+    let angle = 30_f32.to_radians();
+    let shape = geometry::cuboid(Vec3::new(1.0, 1.0, 0.8)).unwrap();
+    let mut positions = shape.positions().to_vec();
+    for point in &mut positions {
+        if point.z < 0.0 {
+            point.z += angle.tan() * point.x;
+        }
+    }
+    prism.mesh = crate::Mesh::new(positions, shape.indices().to_vec())
+        .unwrap()
+        .into();
+    prism.transform = Mat4::from_translation(Vec3::Z * 4.4);
+    prism.material.abbe = 20.0;
+    let prepared = prepare(&scene, 16_384, 0.1);
+    let mut flux = Vec3::ZERO;
+    let mut center = Vec3::ZERO;
+    for photon in &prepared.caustics.unwrap().points {
+        flux += photon.flux;
+        center += photon.flux * photon.position.x;
+    }
+    // The entrance area is one. Two air/glass crossings lose around
+    // twelve percent of the beam to Fresnel reflection.
+    assert!(
+        flux.min_element() > 0.78 && flux.max_element() < 0.97,
+        "{flux:?}"
+    );
+    let x = center / flux;
+    assert!(x.x > x.y + 0.02 && x.y > x.z + 0.04, "{x:?}");
+}
+
+#[test]
 fn scale_and_parallel_schedule_preserve_the_kernel() {
     let probe = |workers, scale| {
         let pool = ThreadPoolBuilder::new()

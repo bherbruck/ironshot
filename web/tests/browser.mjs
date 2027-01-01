@@ -69,7 +69,12 @@ function animationFixture(glb) {
 }
 const input = process.argv[2] ?? "target/viewer/index.html";
 const source = /^https?:/.test(input) ? new URL(input).href : pathToFileURL(resolve(input)).href;
-const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
+const cpuOnly = process.env.CPU_ONLY === "1";
+const browser = await chromium.launch({
+  executablePath: process.env.CHROMIUM,
+  headless: true,
+  args: cpuOnly ? ["--disable-gpu"] : [],
+});
 try {
   const unsupported = await browser.newPage();
   await unsupported.addInitScript(() => {
@@ -82,7 +87,7 @@ try {
   assert.ok(await unsupported.isDisabled("#webm"));
   assert.ok(await unsupported.isEnabled('#format option[value="gif"]'));
   await unsupported.close();
-  for (const fallback of process.env.CPU_ONLY === "1" ? [true] : [true, false]) {
+  for (const fallback of cpuOnly ? [true] : [true, false]) {
     const page = await browser.newPage({ viewport: { width: 980, height: 690 } });
     const errors = [];
     page.on("pageerror", (error) => {
@@ -346,6 +351,95 @@ try {
     await page.waitForFunction(() => document.querySelector("#scene").value === "local");
     assert.equal(await page.textContent("#parts"), "1 part");
     assert.ok(await page.isHidden("#clipControls"));
+    await page.click("#studio summary");
+    await page.click("#motion");
+    await page.uncheck("#turntable");
+    await page.click("#recordKey");
+    await page.locator("#seek").fill("96");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "096");
+    await page.locator("#scale").fill("144");
+    await page.locator("#panX").fill("40");
+    await page.locator("#roll").fill("30");
+    await page.keyboard.press("k");
+    assert.equal(await page.textContent("#keyCount"), "2 keys");
+    const cameraDownload = page.waitForEvent("download");
+    await page.click("#saveKeys");
+    const cameraFile = await cameraDownload;
+    assert.equal(cameraFile.suggestedFilename(), "triangle-camera.json");
+    const cameraBytes = await readFile(await cameraFile.path());
+    const track = JSON.parse(cameraBytes);
+    assert.equal(track.turntable, false);
+    assert.deepEqual(
+      track.keys.map((k) => k.frame),
+      [0, 96],
+    );
+    assert.equal(track.keys[1].zoom, 1.44);
+    await page.fill("#moveFrame", "80");
+    await page.click("#moveKey");
+    await page.waitForSelector("#key-80");
+    await page.click("#undoKey");
+    await page.selectOption("#keyList", "96");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "096");
+    await page.click("#removeKey");
+    assert.equal(await page.locator("#keyMarkers button").count(), 1);
+    await page.click("#undoKey");
+    assert.equal(await page.locator("#keyMarkers button").count(), 2);
+    await page.click("#clearKeys");
+    await page.setInputFiles("#keyFile", {
+      name: "camera.json",
+      mimeType: "application/json",
+      buffer: cameraBytes,
+    });
+    await page.waitForSelector("#key-0");
+    await page.click("#key-0");
+    await page.waitForFunction(() => document.querySelector("#scale").value === "100");
+    await page.locator("#seek").fill("48");
+    await page.waitForFunction(() => document.querySelector("#scale").value === "120");
+    assert.equal(await page.inputValue("#panX"), "20");
+    assert.equal(await page.inputValue("#roll"), "15");
+    if (mode === "cpu") {
+      const preview = await page.evaluate(() => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 80;
+        canvas.height = 44;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(document.getElementById("cpu"), 0, 0, 80, 44);
+        return Array.from(ctx.getImageData(0, 0, 80, 44).data);
+      });
+      await page.click("#studio summary");
+      await page.selectOption("#format", "gif");
+      const cameraGif = page.waitForEvent("download");
+      await page.click("#export");
+      const encoded = (await readFile(await (await cameraGif).path())).toString("base64");
+      const errors = await page.evaluate(
+        async ({ encoded, preview }) => {
+          const decoder = new ImageDecoder({
+            type: "image/gif",
+            data: Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)),
+          });
+          const canvas = document.createElement("canvas");
+          canvas.width = 80;
+          canvas.height = 44;
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          const distance = async (frameIndex) => {
+            const { image } = await decoder.decode({ frameIndex });
+            ctx.drawImage(image, 0, 0, 80, 44);
+            image.close();
+            const data = ctx.getImageData(0, 0, 80, 44).data;
+            return data.reduce((sum, v, i) => sum + Math.abs(v - preview[i]), 0) / data.length;
+          };
+          const errors = [await distance(0), await distance(24)];
+          decoder.close();
+          return errors;
+        },
+        { encoded, preview },
+      );
+      assert.ok(
+        errors[1] < 4 && errors[1] < errors[0] / 2,
+        "Export should match the keyed preview",
+      );
+      await page.waitForFunction(() => document.querySelector("#frame").value === "048");
+    }
     for (const glb of [false, true]) {
       await model(glb ? "clips.glb" : "clips.gltf", animationFixture(glb));
       await page.waitForFunction(() => document.querySelector("#duration").value === "1.000 s");

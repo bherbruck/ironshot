@@ -129,6 +129,13 @@ impl Materials {
         {
             extensions.insert("KHR_materials_transmission".into(), transmission);
         }
+        let dispersive = m.transmission > 0. && m.base_ior > 1. && m.abbe > 0.;
+        if dispersive {
+            extensions.insert(
+                "KHR_materials_dispersion".into(),
+                json!({"dispersion":20. / m.abbe}),
+            );
+        }
         if m.absorption != Vec3::ZERO {
             // Use approximately one optical depth to keep exp() well conditioned.
             let d = m
@@ -139,6 +146,12 @@ impl Materials {
             extensions.insert("KHR_materials_volume".into(),json!({
                 "thicknessFactor":1.0,"attenuationDistance":d,"attenuationColor":m.transmittance(d).to_array()
             }));
+        } else if dispersive {
+            // Dispersion operates on a volume even when the glass is clear.
+            extensions.insert(
+                "KHR_materials_volume".into(),
+                json!({"thicknessFactor":1.0}),
+            );
         }
         if !extensions.is_empty() {
             for key in extensions.keys() {
@@ -146,7 +159,12 @@ impl Materials {
             }
             value["extensions"] = Value::Object(extensions);
         }
-        if m.anisotropy != 0. || m.subsurface != 0. || m.scattering != 0. || m.coat_ior != 1.5 {
+        if m.anisotropy != 0.
+            || m.subsurface != 0.
+            || m.scattering != 0.
+            || m.phase_g != 0.
+            || m.coat_ior != 1.5
+        {
             value["extras"] = json!({"ironshot":{
                 "anisotropy":m.anisotropy,"tangent":m.tangent.to_array(),
                 "subsurface":m.subsurface,"scattering":m.scattering,"phaseG":m.phase_g,"coatIOR":m.coat_ior

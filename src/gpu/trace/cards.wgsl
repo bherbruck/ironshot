@@ -39,28 +39,34 @@ fn cards(ray:Ray,far:f32,pdf:f32,absorption:vec3f)->vec3f {
 
 // Shadow rays on opposite sides need opposite geometric offsets. Check
 // both the geometric and smooth normal, as in continuation sampling.
-struct Surface { origin:vec3f, other:vec3f, geo:vec3f, through:bool }
+struct Surface {
+    origin:vec3f, other:vec3f, geo:vec3f, through:bool,
+    extinction:vec3f, triangle:u32,
+}
 
-fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32)->vec3f {
+fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32,skip:u32)->vec3f {
     let local=transpose(b.basis)*l;
     let front=dot(s.geo,l);
     var e:Evaluation;
+    var attenuation=vec3f(1.);
     if local.z>0. && front>0. {
-        if intersect(Ray(s.origin,l),0.,t,true).index!=MISS {return vec3f(0.);}
+        if trace_except(Ray(s.origin,l),0.,t,true,skip).index!=MISS {return vec3f(0.);}
+        attenuation=exp(-s.extinction*t);
         e=evaluate(m,b,local);
     } else if s.through && local.z<0. && front<0. {
-        if intersect(Ray(s.other,l),0.,t,true).index!=MISS {return vec3f(0.);}
+        if trace_except(Ray(s.other,l),0.,t,true,skip).index!=MISS {return vec3f(0.);}
         e=evaluate_transmission(b,local,m.medium.w);
     } else {return vec3f(0.);}
     let cosine=abs(local.z);
-    if pdf==0. {return e.value*cosine;}
-    return e.value*(cosine*mis(pdf,e.pdf)/pdf);
+    if pdf==0. {return e.value*cosine*attenuation;}
+    return e.value*(cosine*mis(pdf,e.pdf)/pdf)*attenuation;
 }
 
 // Sample each rectangle uniformly in area, converting the pdf to inverse
 // steradians. Every depth also draws a BSDF sample for direct visibility.
 fn direct(s:Surface,m:Material,b:Lobe)->vec3f {
     var result=dome_direct(s,m,b);
+    if mesh_cells()>0u {result+=mesh_direct(s,m,b);}
     for (var i=0u;i<globals.counts.x;i++) {
         let light=lights[i];
         var l=light.direction.xyz;
@@ -78,7 +84,7 @@ fn direct(s:Surface,m:Material,b:Lobe)->vec3f {
             if projected<=0. {continue;}
             pdf=r2/projected;
         }
-        result+=light.radiance.rgb*light_transfer(s,m,b,l,distance_to_light,pdf);
+        result+=light.radiance.rgb*light_transfer(s,m,b,l,distance_to_light,pdf,MISS);
     }
     return result;
 }

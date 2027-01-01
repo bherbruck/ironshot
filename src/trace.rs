@@ -19,6 +19,9 @@
 //! The medium stack assumes nested solids. It does not resolve overlapping
 //! boundaries. Use [PreparedScene::with_caustics] to focus directional,
 //! rectangular and emissive mesh lights through glass onto opaque surfaces.
+//! A positive [Material::abbe](crate::Material::abbe) enables Cauchy
+//! dispersion in both camera and photon paths. Each affected camera path
+//! samples one wavelength per RGB band, reusing its lens and BSDF draws.
 //!
 //! For opaque wax or resin set [Material::subsurface](crate::Material::subsurface)
 //! and [Material::scattering](crate::Material::scattering) above zero on a
@@ -29,6 +32,7 @@
 mod bvh;
 mod caustics;
 mod dielectric;
+mod dispersion;
 mod emitters;
 mod sampling;
 mod subsurface;

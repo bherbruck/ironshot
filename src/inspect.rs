@@ -14,6 +14,22 @@ use std::{
 
 #[derive(Debug, Clone, Subcommand)]
 pub(super) enum Command {
+    /// Measure a world-space gap between two picking IDs in an assembly.
+    Clearance {
+        file: PathBuf,
+        a: u32,
+        b: u32,
+        /// Require at least this much separation in model units.
+        #[arg(long, default_value_t = 0.)]
+        minimum: f64,
+        #[arg(long)]
+        clip: Option<usize>,
+        /// Seek the selected clip to this many seconds.
+        #[arg(long, requires = "clip")]
+        time: Option<f32>,
+    },
+    /// Inspect decoded audio levels and timing in a movie or sound file.
+    Listen { file: PathBuf },
     /// Print PNG/JPEG measurements and an optional reference comparison as JSON.
     Measure {
         image: PathBuf,
@@ -78,6 +94,46 @@ fn numbered(path: &Path) -> Option<(u64, String)> {
 impl Command {
     pub fn run(self) -> Result<()> {
         match self {
+            Self::Clearance {
+                file,
+                a,
+                b,
+                minimum,
+                clip,
+                time,
+            } => {
+                use ironshot::{clearance::Surface, import};
+                ensure!(
+                    a != b && minimum.is_finite() && minimum >= 0.,
+                    "use distinct part IDs and a finite nonnegative minimum"
+                );
+                let scene = if let Some(clip) = clip {
+                    let (mut scene, motion) = import::load_animated(file, clip)?;
+                    let t = time.unwrap_or_default();
+                    ensure!((0.0..=motion.duration()).contains(&t), "time outside clip");
+                    motion.try_pose(&mut scene, t)?;
+                    scene
+                } else {
+                    import::load(file)?
+                };
+                let surface = |id| -> Result<Surface> {
+                    let part = scene
+                        .instances
+                        .iter()
+                        .find(|p| p.visible && p.id == id)
+                        .with_context(|| format!("missing part {id}"))?;
+                    Ok(Surface::new(part)?)
+                };
+                let (left, right) = (surface(a)?, surface(b)?);
+                let check = left.clearance(&right);
+                let pass = check.minimum >= minimum;
+                println!(
+                    "{}",
+                    json!({"ids":[a,b],"closed":[left.is_closed(),right.is_closed()],"gap":check.minimum,"penetrating_vertices":check.penetrating_vertices,"pass":pass})
+                );
+                ensure!(pass, "clearance below minimum");
+            }
+            Self::Listen { file } => println!("{}", super::audio::decoded_report(&file)?),
             Self::Measure {
                 image,
                 reference,

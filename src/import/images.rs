@@ -47,6 +47,7 @@ impl<'a> Maps<'a> {
     pub fn get(
         &mut self,
         material: &gltf::Material<'_>,
+        normal_transform: super::materials::NormalTransform,
     ) -> Result<Option<Arc<TextureSet>>, ImportError> {
         let Some(index) = material.index() else {
             return Ok(None);
@@ -67,7 +68,12 @@ impl<'a> Maps<'a> {
             )?,
             normal_scale: normal.as_ref().map_or(1.0, |n| n.scale()),
             normal: normal
-                .map(|n| self.map(n.texture(), n.tex_coord()))
+                .map(|n| {
+                    let mut map =
+                        self.map(n.texture(), normal_transform.set.unwrap_or(n.tex_coord()))?;
+                    map.transform = normal_transform.affine;
+                    Ok::<_, ImportError>(map)
+                })
                 .transpose()?,
         };
         if !set.is_valid() {

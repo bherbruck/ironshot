@@ -7,6 +7,7 @@ use super::{
     PreparedScene,
     bvh::{Hit, Ray},
     dielectric::{self, Media},
+    dispersion::Band,
     sampling::{self, Sample},
     subsurface,
 };
@@ -228,7 +229,13 @@ impl PreparedScene<'_> {
         sum
     }
 
-    pub(super) fn path(&self, mut ray: Ray, mut next: Option<Hit>, sample: Sample) -> Vec3 {
+    pub(super) fn trace_band(
+        &self,
+        mut ray: Ray,
+        mut next: Option<Hit>,
+        sample: Sample,
+        band: &mut Band,
+    ) -> Vec3 {
         let lights = &self.scene.lighting;
         let mut weight = Vec3::ONE;
         let mut sum = Vec3::ZERO;
@@ -238,9 +245,10 @@ impl PreparedScene<'_> {
         if let Some(hit) = &next
             && !hit.front_face
         {
-            let mat = &self.scene.instances[hit.instance].material;
+            let mut mat = self.scene.instances[hit.instance].material;
             if mat.transmission == 1.0 && mat.metallic == 0.0 {
-                media.enter(mat);
+                band.tune(&mut mat, sample);
+                media.enter(&mat);
             }
         }
         let mut eta_compensation = 1.0;
@@ -317,6 +325,9 @@ impl PreparedScene<'_> {
             // both estimators use the same conditional directional density.
             let glass_fraction = material.transmission * (1.0 - material.metallic);
             let glass = glass_fraction > 0.0 && sample.draw(dim) < glass_fraction;
+            if glass {
+                band.tune(&mut material, sample);
+            }
             weight *= if !media.inside() && !hit.front_face && glass {
                 material.transmittance(hit.distance)
             } else {

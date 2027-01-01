@@ -8,7 +8,7 @@ use crate::shading::Hdri;
 use std::f64::consts::PI;
 use wgpu::{Device, Queue, TextureView, util::DeviceExt};
 
-const TICKETS: usize = 1 << 23;
+pub(super) const TICKETS: usize = 1 << 23;
 
 #[derive(Clone)]
 pub(super) struct Distribution {
@@ -16,7 +16,7 @@ pub(super) struct Distribution {
     pub enabled: bool,
 }
 
-fn cdf(weights: &[f64], output: &mut [u32]) -> f64 {
+pub(super) fn cdf(weights: &[f64], output: &mut [u32]) -> f64 {
     let total = weights.iter().sum::<f64>();
     if total == 0. {
         for (i, end) in output.iter_mut().enumerate() {

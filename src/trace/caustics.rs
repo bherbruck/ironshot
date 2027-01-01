@@ -2,7 +2,7 @@
 //! stores first diffuse hits. Querying it does not depend on camera order.
 
 mod source;
-use super::{PreparedScene, Ray, Sample, dielectric::Media};
+use super::{PreparedScene, Ray, Sample, dielectric::Media, dispersion::PhotonSpectrum};
 use crate::Material;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -81,6 +81,7 @@ impl PreparedScene<'_> {
         );
         let (target, mut ray, mut flux) = sources.emit(self, sample, options.photons)?;
         let mut media = Media::default();
+        let mut spectrum = PhotonSpectrum::default();
         for depth in 0..=options.max_interfaces {
             let hit = self.bvh.intersect(&ray, 0.0, f32::INFINITY, false)?;
             if depth == 0 && (hit.instance != target || !hit.front_face) {
@@ -89,7 +90,7 @@ impl PreparedScene<'_> {
             let incoming = -ray.direction;
             let position = ray.origin + hit.distance * ray.direction;
             let smooth = self.bvh.smooth_normal(self.scene, &hit, incoming);
-            let (mat, mapped) =
+            let (mut mat, mapped) =
                 self.scene.instances[hit.instance].surface(hit.face, hit.weights, smooth);
             let glass = mat.transmission * (1.0 - mat.metallic);
             flux *= media.unscattered(hit.distance);
@@ -117,6 +118,7 @@ impl PreparedScene<'_> {
                 hit.normal
             };
             let inside = media.inside();
+            spectrum.tune(&mut mat, &mut flux, sample);
             let event = media.cross(
                 &mat,
                 normal,

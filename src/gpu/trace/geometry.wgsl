@@ -29,6 +29,12 @@ struct Ray { o: vec3f, d: vec3f }
 struct Hit { t: f32, index: u32, uv: vec2f }
 
 fn intersect(ray: Ray, near: f32, far: f32, shadow: bool) -> Hit {
+    return trace_except(ray,near,far,shadow,MISS);
+}
+
+// A mesh-light endpoint is part of the BVH. Ignore exactly that triangle
+// instead of shortening the shadow segment and losing close occluders.
+fn trace_except(ray: Ray, near: f32, far: f32, shadow: bool, skip:u32) -> Hit {
     var best = Hit(far, MISS, vec2f(0.));
     let inv = 1. / select(ray.d, vec3f(1e-25), abs(ray.d) < vec3f(1e-25));
     var i = 0u;
@@ -48,6 +54,7 @@ fn intersect(ray: Ray, near: f32, far: f32, shadow: bool) -> Hit {
         i++;
         if branch { continue; }
         for (var j = node.first; j < node.end; j++) {
+            if j==skip {continue;}
             let tri = triangles[j];
             let p = cross(ray.d,tri.f);
             let det = dot(tri.e,p);

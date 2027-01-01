@@ -68,3 +68,25 @@ The GPU tracer broadens glossy lobes after earlier scattering and samples area l
 - [Rigid bodies](../src/rigid.rs) bind scene parts to moving boxes and spheres. Use release times and impulses for staged disassembly. For convex parts, [generate capped fragments](../examples/fracture.rs) and bind them to sphere proxies. Fast motion may require more simulation steps.
 - [Liquid simulation](../src/fluid.rs) provides emitters, obstacles and surface meshing for short pours. It approximates liquid motion with particles. It has no volumetric pressure solver.
 - [Animated import](../src/import/motion.rs) applies morph targets before skinning. Use `Motion::try_pose` to handle invalid poses explicitly. Geometry and animation data have a 128 MiB allocation budget on WebAssembly and 512 MiB natively.
+
+## Two triangular lights
+
+[Compare the CPU, GPU and Cycles renders](https://bherbruck.github.io/ironshot/compare/#mesh) of a steel sphere and matte floor. All three use the same Rust scene, two bounces, 128 samples and denoising. The only lights are two emissive triangles. The reference uses Blender 4.2 on OptiX. The Rust paths use the spatial filter and Cycles uses Open Image Denoise. The [GPU sampling test](gpu-lights.md) separately checks convergence without denoising.
+
+```sh
+cargo run --locked --release --features gpu --example mesh_light -- mesh-native.ppm 128 gpu 4
+cargo run --locked --release --features gpu --example mesh_light -- mesh-cpu.ppm 128 cpu 4
+cargo run --locked --release --features gpu --example mesh_light -- mesh-cycles.ppm 128 cycles 4
+ffmpeg -i mesh-native.ppm mesh-native.png
+ffmpeg -i mesh-cpu.ppm mesh-cpu.png
+ffmpeg -i mesh-cycles.ppm mesh-cycles.png
+ironshot measure mesh-native.png mesh-cycles.png
+ironshot measure mesh-cpu.png mesh-cycles.png
+```
+
+| Ironshot renderer | RGB mean absolute error | RGB RMS error | Largest channel error | Block SSIM |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 4090 Vulkan | 1.099 | 2.465 | 133 | 0.9964 |
+| CPU | 1.256 | 2.907 | 204 | 0.9866 |
+
+These comparisons include the dark background. Near the triangle edges and around reflected highlights, individual pixels differ substantially. [Definitions](verification.md)
