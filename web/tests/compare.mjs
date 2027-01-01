@@ -24,6 +24,7 @@ try {
     "bearing",
     "coupling",
     "patina",
+    "flux",
     "dial",
     "glass",
     "mesh",
@@ -39,29 +40,32 @@ try {
   ]) {
     const title = scene === "title";
     const shutter = scene === "shutter";
-    const sweep = scene === "sweep";
+    const flux = scene === "flux";
+    const sweep = scene === "sweep" || flux;
     const retime = scene === "retime";
     const motion = scene === "motion" || title || shutter || retime;
     const cpuReference = ["volume", "rings", "coated"].includes(scene);
     await page.click(`button[data-id="${scene}"]`);
     await page.waitForSelector(
-      `#native[src="${scene}-${sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
+      `#native[src="${scene}-${flux ? "frame72-native" : sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
     );
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
-    assert.equal(keys.length, scene === "patina" ? 5 : sweep ? 3 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
-    const poses = sweep
+    assert.equal(keys.length, scene === "patina" || flux ? 5 : sweep ? 3 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
+    const poses = flux
+      ? ["frame0", "frame24", "frame48", "frame72", "frame96", "frame120"]
+      : sweep
       ? ["frame0", "frame26", "frame47", "frame72", "frame95", "frame120", "frame143"]
       : [null];
     for (const pose of poses) {
       if (sweep) {
         await page.selectOption("#pose", pose);
-        await page.waitForSelector(`#native[src^="sweep-${pose}-"]`);
+        await page.waitForSelector(`#native[src^="${scene}-${pose}-"]`);
       }
       for (const key of keys) {
         await menu.selectOption(key);
-        const left = sweep ? `sweep-${pose}-${key}.png` : `${scene}-${key}.png`;
+        const left = sweep ? `${scene}-${pose}-${key}.png` : `${scene}-${key}.png`;
         const right = sweep
-          ? `sweep-${pose}-cycles.png`
+          ? `${scene}-${pose}-cycles.png`
           : motion
             ? `${scene}-${key}-bloodshot.png`
             : `${scene}-${cpuReference ? "cpu" : "cycles"}.png`;

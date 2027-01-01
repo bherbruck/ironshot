@@ -50,7 +50,7 @@ Across those same eight frames, Chrome exports from the original MP4 edit differ
 
 Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Static maps are shared across frames. Animated inputs update at the clip time. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
 
-**[Animate the enamel in Flux](https://bherbruck.github.io/ironshot/#flux)** · [Keyframe tutorial](docs/blender-shaders.md#animate-material-inputs) · [Subframe checks against Cycles](docs/blender-shaders.md#check-animated-frames-against-cycles)
+**[Animate the enamel in Flux](https://bherbruck.github.io/ironshot/#flux)** · [Keyframe tutorial](docs/blender-shaders.md#animate-material-inputs) · [Subframe checks against Cycles](docs/blender-shaders.md#check-animated-frames-against-cycles) · [Compare six lit frames](https://bherbruck.github.io/ironshot/compare/#flux/frame72/web)
 
 ![Six poses of Flux with animated Blender shader inputs](docs/compare/flux.png)
 
