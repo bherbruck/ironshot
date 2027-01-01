@@ -49,6 +49,21 @@ fn sample_map(offset:u32, uv:vec2f, srgb:bool)->vec3f {
     return sample_rgba(offset,uv,srgb).rgb;
 }
 
+// KHR_materials_iridescence. Missing maps sample as one, selecting the
+// uniform factor and upper endpoint. Each data map has its own transform.
+fn sample_film_maps(params:vec4f, maps:vec2u, uv:vec2f)->vec3f {
+    if params.x<=0. || params.y<=1. { return vec3f(0.); }
+    let strength = params.x * sample_map(maps.x,uv,false).r;
+    let g = sample_map(maps.y,uv,false).g;
+    return vec3f(strength, params.y, params.z*(1.-g)+params.w*g);
+}
+
+fn sample_film(offset:u32, uv:vec2f)->vec3f {
+    if offset==0u { return vec3f(0.); }
+    let maps = vec2u(atlas[offset+4u],atlas[offset+5u]);
+    return sample_film_maps(read_tangent(offset),maps,uv);
+}
+
 // Encoded by gpu::coverage. Alpha is linear even in an sRGB texture.
 fn coverage(params:vec2f, alpha:f32)->f32 {
     let a=params.x*alpha;

@@ -1,8 +1,13 @@
 //! Local stills, numbered sequences and video for a timeline clip.
 //! Pixels are premultiplied and scene-linear until the final frame write.
 mod child;
+pub(crate) mod generator;
+pub(crate) mod groups;
+pub(crate) mod ramp;
+mod text;
+pub(crate) use text::TextPlate;
 mod effects;
-mod transform;
+pub(crate) mod transform;
 pub(crate) use child::{Child, Children, Clock};
 use ironshot::glam::Affine2;
 use std::{cell::RefCell, rc::Rc};
@@ -12,6 +17,11 @@ pub(super) use matte::Selection;
 mod relight;
 pub(super) mod studio;
 mod video;
+pub(crate) fn custom_font(spec: &serde_json::Value) -> Option<&str> {
+    spec["font"]
+        .as_str()
+        .filter(|s| spec["type"] == "text" && !matches!(*s, "system" | "mono" | "tabular"))
+}
 pub(super) use relight::Adjustments;
 
 use std::{
@@ -37,7 +47,77 @@ pub(super) enum Fit {
     Stretch,
 }
 
+pub(super) type Luts = Rc<std::collections::BTreeMap<String, ironshot::post::Lut>>;
+pub(super) fn load_luts(
+    base: &Path,
+    files: std::collections::BTreeMap<String, PathBuf>,
+) -> Result<Luts> {
+    use std::collections::BTreeMap;
+    let mut cache: BTreeMap<PathBuf, ironshot::post::Lut> = BTreeMap::new();
+    let mut luts = BTreeMap::new();
+    for (name, file) in files {
+        let path = base.join(file);
+        check_file(&path)?;
+        ensure!(
+            extension(&path) == "cube" && path.metadata()?.len() <= 12 * 1024 * 1024,
+            "expected a .cube file up to 12 MiB"
+        );
+        let path = path.canonicalize()?;
+        if !cache.contains_key(&path) {
+            ensure!(cache.len() < 4, "more than four distinct LUTs");
+            let lut = ironshot::post::Lut::parse(&std::fs::read_to_string(&path)?)?;
+            ensure!(lut.valid_project_cube(), "invalid 3D LUT");
+            cache.insert(path.clone(), lut);
+        }
+        luts.insert(name, cache[&path].clone());
+    }
+    Ok(Rc::new(luts))
+}
+
+pub(super) enum Generator {
+    Text(Box<TextPlate>),
+    Vector(serde_json::Value),
+}
+impl Generator {
+    pub fn new(spec: serde_json::Value, base: &Path) -> Result<Self> {
+        Ok(if spec["type"] == "text" {
+            Self::Text(Box::new(TextPlate::new(spec, base)?))
+        } else {
+            generator::validate(&spec)?;
+            Self::Vector(spec)
+        })
+    }
+    fn draw(&self, frame: f64, size: [u32; 2], placement: &Placement) -> Result<Pixels> {
+        let [x, y, w, h] = placement.rect.unwrap_or([0., 0., 1., 1.]);
+        let out = Vec2::from_array(size.map(|x| x as f32));
+        let area = vec2(w, h) * out;
+        let canvas = Vec2::from_array(placement.canvas.unwrap_or(size).map(|x| x as f32));
+        match self {
+            Self::Text(text) => text.render(
+                (canvas * vec2(w, h))
+                    .round()
+                    .max(Vec2::ONE)
+                    .as_uvec2()
+                    .to_array(),
+                frame,
+            ),
+            Self::Vector(spec) if spec["type"] == "path" => {
+                generator::render_canvas(spec, frame, area, out / canvas, vec2(x, y) * out, size)
+            }
+            Self::Vector(spec) => generator::render(spec, frame, area, out / canvas),
+        }
+    }
+}
+
+struct Layer<'a> {
+    backdrop: &'a Frame,
+    parent: Affine2,
+    full_canvas: bool,
+}
 pub(super) struct Settings {
+    pub ramp: Option<serde_json::Value>,
+    pub luts: Luts,
+    pub generator: Option<Generator>,
     pub child: Option<Rc<RefCell<Child>>>,
     pub clock: Option<Clock>,
     pub canvas: Option<[u32; 2]>,
@@ -61,6 +141,7 @@ pub(super) struct Settings {
 }
 
 enum Media {
+    Generated(Generator),
     Composition(Rc<RefCell<Child>>),
     Solid(Vec4),
     Files(Vec<PathBuf>),
@@ -74,6 +155,7 @@ enum Media {
 }
 
 struct Placement {
+    luts: Luts,
     transform: Transform,
     fit_align: FitAlign,
     canvas: Option<[u32; 2]>,
@@ -86,6 +168,7 @@ struct Placement {
 }
 
 pub(super) struct Plate {
+    ramp: Option<ramp::Ramp>,
     start: u32,
     clock: Option<Clock>,
     placement: Placement,
@@ -118,7 +201,7 @@ impl Plate {
         );
         let fit_align = settings.fit_align.unwrap_or_default();
         fit_align.validate(settings.fit)?;
-        effects::validate(&settings.effects, span)?;
+        effects::validate(&settings.effects, span, &settings.luts)?;
         ensure!(
             settings
                 .canvas
@@ -129,7 +212,31 @@ impl Plate {
             .child
             .as_ref()
             .map_or(settings.rate, |c| c.borrow().rate());
-        if let Some(clock) = settings.clock {
+        let ramp = settings
+            .ramp
+            .map(|v| -> Result<_> {
+                let c = settings.clock.context("plate_ramp requires plate_clock")?;
+                ensure!(
+                    !c.pictures
+                        && c.speed == (1, 1)
+                        && settings.child.is_none()
+                        && settings.generator.is_none()
+                        && settings.solid.is_none(),
+                    "invalid source for plate_ramp"
+                );
+                let ramp =
+                    ramp::Ramp::new(v, FrameRate::new(c.rate[0], c.rate[1])?, c.first, span)?;
+                let (start, end) = ramp.bounds();
+                ensure!(start <= end, "invalid ramp bounds");
+                if let Some(files) = &settings.files {
+                    ramp.check_source(files.len() as u64)?;
+                }
+                Ok(ramp)
+            })
+            .transpose()?;
+        if ramp.is_none()
+            && let Some(clock) = settings.clock
+        {
             let last = rate.frame_at(clock.time(0)?.max(clock.time(span - 1)?));
             if let Some(child) = &settings.child {
                 ensure!(last < child.borrow().len(), "clip exceeds composition");
@@ -177,7 +284,10 @@ impl Plate {
             .file_name()
             .and_then(|s| s.to_str())
             .context("expected a UTF-8 plate file name")?;
-        let media = if let Some(child) = settings.child {
+        let media = if let Some(generator) = settings.generator {
+            ensure!(settings.first == 0, "first requires a sequence");
+            Media::Generated(generator)
+        } else if let Some(child) = settings.child {
             ensure!(settings.first == 0, "first requires a sequence");
             Media::Composition(child)
         } else if let Some([r, g, b, a]) = settings.solid {
@@ -227,12 +337,14 @@ impl Plate {
             }
         };
         Ok(Self {
+            ramp,
             relight,
             exr_pass: settings.exr_pass,
             media,
             start: settings.span.start,
             clock: settings.clock,
             placement: Placement {
+                luts: settings.luts,
                 fit_align,
                 transform,
                 canvas: settings.canvas,
@@ -264,8 +376,10 @@ impl Plate {
         index: u64,
         position: Duration,
         output_frame: f64,
-        size: [u32; 2],
+        backdrop: &Frame,
+        parent: Affine2,
     ) -> Result<Frame> {
+        let size = [backdrop.width(), backdrop.height()];
         // A remap may sample exactly 100%, i.e. the exclusive end of a shot.
         // Clamp to the last instant and tolerate fractional frame timestamps
         // rounded down once by the timeline and once by the remap.
@@ -273,13 +387,31 @@ impl Plate {
             .saturating_add(Duration::from_nanos(1))
             .min(self.duration.saturating_sub(Duration::from_nanos(2)));
         let local_frame = output_frame - f64::from(self.start);
-        let index = if matches!(self.media, Media::Still(_) | Media::Solid(_)) {
+        let source_frame = self.clock.map_or(local_frame, |c| {
+            f64::from(c.first) + local_frame * c.speed.0 as f64 / f64::from(c.speed.1)
+        });
+        let full_canvas =
+            matches!(&self.media,Media::Generated(Generator::Vector(v)) if v["type"]=="path");
+        let index = if let Media::Generated(generator) = &self.media {
+            let animated = match generator {
+                Generator::Text(text) => text.animated(),
+                Generator::Vector(v) => {
+                    v["type"] == "path"
+                        && (v["commands"][0].is_object()
+                            || v["trim_start"].is_array()
+                            || v["trim_end"].is_array())
+                }
+            };
+            if !animated { 0 } else { source_frame.to_bits() }
+        } else if matches!(self.media, Media::Still(_) | Media::Solid(_)) {
             0
         } else if let Some(clock) = self.clock {
             let delta = index
                 .checked_sub(self.start.into())
                 .context("clock before clip")?;
-            if clock.pictures {
+            if let Some(ramp) = &self.ramp {
+                self.rate.frame_at(ramp.time(delta.try_into()?)?)
+            } else if clock.pictures {
                 u64::from(clock.first)
                     .checked_add(delta)
                     .context("picture index overflow")?
@@ -300,6 +432,7 @@ impl Plate {
         {
             self.cache = None;
             let pixels = match &mut self.media {
+                Media::Generated(g) => g.draw(source_frame, size, &self.placement)?,
                 Media::Composition(child) => child.borrow_mut().picture(index, renderer)?,
                 Media::Solid(c) => Pixels {
                     width: 1,
@@ -341,6 +474,11 @@ impl Plate {
             &self.placement,
             local_frame,
             &self.relight.deltas(output_frame),
+            Layer {
+                backdrop,
+                parent,
+                full_canvas,
+            },
         )
     }
 }
@@ -381,6 +519,22 @@ struct Pixels {
 }
 
 impl Pixels {
+    fn from_frame(frame: &Frame) -> Option<Self> {
+        let data = frame
+            .linear()?
+            .iter()
+            .zip(frame.rgba().as_chunks::<4>().0)
+            .map(|(&rgb, rgba)| {
+                let a = f32::from(rgba[3]) / 255.;
+                (rgb * a).extend(a)
+            })
+            .collect();
+        Some(Self {
+            data,
+            width: frame.width() as usize,
+            height: frame.height() as usize,
+        })
+    }
     fn read(path: &Path, pass: Option<&str>) -> Result<Self> {
         check_file(path)?;
         Self::decode(path, pass).with_context(|| format!("decoding plate {}", path.display()))
@@ -527,6 +681,7 @@ impl Pixels {
         placement: &Placement,
         local_frame: f64,
         gains: &[(&Pixels, Vec3)],
+        layer: Layer<'_>,
     ) -> Result<Frame> {
         let mut frame = Frame::new(w, h)?;
         frame.enable_linear();
@@ -558,7 +713,8 @@ impl Pixels {
         let inverse =
             placement
                 .transform
-                .inverse(local_frame, corner * pixels, area * pixels, canvas);
+                .inverse(local_frame, corner * pixels, area * pixels, canvas)
+                * layer.parent;
         let opacity = placement.transform.opacity(local_frame);
         let has_effects = !placement.effects.is_empty();
         let lookup = if has_effects {
@@ -593,6 +749,9 @@ impl Pixels {
                     } else {
                         let p = vec2((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
                         let p = lookup.transform_point2(p * pixels) / pixels;
+                        if layer.full_canvas {
+                            return image.sample(p / out);
+                        }
                         if crop && (p.cmplt(corner).any() || p.cmpge(corner + area).any()) {
                             return Vec4::ZERO;
                         }
@@ -618,6 +777,8 @@ impl Pixels {
                 authored,
                 inverse,
                 opacity,
+                &placement.luts,
+                Some(layer.backdrop),
             )?;
         }
         Ok(frame)

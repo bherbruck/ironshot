@@ -413,6 +413,18 @@ impl Lut {
         self.is_3d
     }
 
+    /// Whether the table fits Bloodshot v1's clip LUT limits. This scans
+    /// the samples, so check once when loading a project.
+    pub fn valid_project_cube(&self) -> bool {
+        let span = DVec3::splat((self.size - 1) as f64) / self.scale;
+        self.is_3d
+            && self.size <= 65
+            && span.min_element() >= 1e-7
+            && self.low.abs().max_element() <= 65504.
+            && (self.low + span).abs().max_element() <= 65504.
+            && self.data.iter().all(|v| v.abs().max_element() <= 65504.)
+    }
+
     /// Per-channel linear interpolation for a curve, tetrahedral interpolation
     /// for a 3D cube. NaN coordinates select the lowest domain value.
     pub fn sample(&self, color: Vec3) -> Vec3 {

@@ -3,6 +3,8 @@
 mod color;
 mod field;
 mod geometry;
+mod light_wrap;
+mod lut;
 mod params;
 mod spatial;
 #[cfg(test)]
@@ -12,51 +14,70 @@ use anyhow::{Context, Result, bail, ensure};
 use ironshot::{
     Frame,
     glam::{Affine2, Vec2, Vec3, Vec4, vec2, vec3},
+    post::Lut,
 };
 use params::Params;
 use rayon::prelude::*;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 const Y: Vec3 = vec3(0.2126, 0.7152, 0.0722);
 const PX: f32 = 65536.;
 type Op = Box<dyn FnOnce(&mut Image)>;
+type Luts = BTreeMap<String, Lut>;
 
-fn stack(values: &[Value], time: f64) -> Result<Vec<Op>> {
+enum Effect {
+    Local(Op),
+    Wrap(light_wrap::Wrap),
+}
+
+fn stack(values: &[Value], time: f64, luts: &Luts) -> Result<Vec<Effect>> {
     ensure!(values.len() <= 16, "at most 16 effects per clip");
     values
         .iter()
         .enumerate()
-        .map(|(i, v)| effect(v, time).with_context(|| format!("effects[{i}]")))
+        .map(|(i, v)| effect(v, time, luts).with_context(|| format!("effects[{i}]")))
         .collect()
 }
 
-fn effect(v: &Value, time: f64) -> Result<Op> {
+fn effect(v: &Value, time: f64, luts: &Luts) -> Result<Effect> {
     let mut args = Params::new(v, time)?;
     let kind = args
         .get("type")
         .and_then(Value::as_str)
         .context("missing effect type")?;
-    let operation = match kind {
-        "invert" | "grade" | "chroma_key" | "luma_key" | "hsl_secondary" => {
-            color::compile(kind, &mut args)?
-        }
-        "mask" | "frame" | "corner_pin" => geometry::compile(kind, &mut args)?,
-        "film_grain" | "fractal_noise" | "turbulent_displace" => field::compile(kind, &mut args)?,
-        "blur" | "directional_blur" | "drop_shadow" | "matte_cleanup" | "glow" => {
-            spatial::compile(kind, &mut args)?
-        }
-        _ => bail!("unsupported Bloodshot effect {kind:?}"),
+    let operation = if kind == "light_wrap" {
+        Effect::Wrap(light_wrap::Wrap::parse(&mut args)?)
+    } else {
+        Effect::Local(match kind {
+            "lut" => lut::compile(&mut args, luts)?,
+            "invert" | "grade" | "chroma_key" | "luma_key" | "hsl_secondary" => {
+                color::compile(kind, &mut args)?
+            }
+            "mask" | "frame" | "corner_pin" => geometry::compile(kind, &mut args)?,
+            "film_grain" | "fractal_noise" | "turbulent_displace" => {
+                field::compile(kind, &mut args)?
+            }
+            "blur" | "directional_blur" | "drop_shadow" | "matte_cleanup" | "glow" => {
+                spatial::compile(kind, &mut args)?
+            }
+            _ => bail!("unsupported Bloodshot effect {kind:?}"),
+        })
     };
     args.finish()?;
     Ok(operation)
 }
 
-pub(crate) fn validate(effects: &[Value], duration: u32) -> Result<()> {
+pub(crate) fn validate(effects: &[Value], duration: u32, luts: &Luts) -> Result<()> {
     ensure!(duration > 0, "empty clip duration");
-    stack(effects, 0.)?;
+    stack(effects, 0., luts)?;
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the host supplies the pose and the resources for this output frame"
+)]
 pub(crate) fn apply(
     frame: &mut Frame,
     effects: &[Value],
@@ -65,6 +86,8 @@ pub(crate) fn apply(
     authored: [u32; 2],
     inverse: Affine2,
     opacity: f32,
+    luts: &Luts,
+    backdrop: Option<&Frame>,
 ) -> Result<()> {
     if effects.is_empty() {
         return Ok(());
@@ -73,7 +96,7 @@ pub(crate) fn apply(
         local_frame.is_finite() && !authored.contains(&0),
         "invalid effect time or canvas"
     );
-    let ops = stack(effects, local_frame)?;
+    let ops = stack(effects, local_frame, luts)?;
     let w = frame.width() as usize;
     let h = frame.height() as usize;
     let planes = frame.planes_mut();
@@ -93,7 +116,10 @@ pub(crate) fn apply(
             .collect(),
     };
     for op in ops {
-        op(&mut image);
+        match op {
+            Effect::Local(run) => run(&mut image),
+            Effect::Wrap(wrap) => wrap.apply(&mut image, inverse, backdrop)?,
+        }
     }
     rgb.par_iter_mut()
         .zip(alpha.par_iter_mut())

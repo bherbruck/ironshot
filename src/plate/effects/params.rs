@@ -50,8 +50,11 @@ impl<'a> Params<'a> {
         self.number(name, 0., 1., default)
     }
     pub fn toggle(&mut self, name: &'static str, animated: bool) -> Result<bool> {
+        self.toggle_or(name, animated, false)
+    }
+    pub fn toggle_or(&mut self, name: &'static str, animated: bool, default: bool) -> Result<bool> {
         let Some(v) = self.get(name) else {
-            return Ok(false);
+            return Ok(default);
         };
         if animated && v.is_array() {
             return Ok(sample(v, self.time, 0., 1., true).with_context(|| name)? != 0.);

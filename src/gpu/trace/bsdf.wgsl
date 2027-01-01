@@ -55,12 +55,21 @@ fn evaluate(m:Material,b:Lobe,l:vec3f)->Evaluation {
     let vh=saturate(dot(v,h));
     // The rough dielectric component uses exact Fresnel for both methods.
     if m.medium.w>0. {
-        let pdf=0.5*boundary(vh,m.medium.w)*distribution(h,b.slopes)*visibility(v,b.slopes);
+        let plain=boundary(vh,m.medium.w);
+        // @film if film_active(base_film) {
+        // @film     let response=coated_boundary(vh,m.medium.w,plain);
+        // @film     let kernel=0.5*distribution(h,b.slopes)*visibility(v,b.slopes);
+        // @film     return Evaluation(response.rgb*(2.*kernel*visibility(l,b.slopes)),response.w*kernel);
+        // @film }
+        let pdf=0.5*plain*distribution(h,b.slopes)*visibility(v,b.slopes);
         return Evaluation(vec3f(2.*pdf*visibility(l,b.slopes)),pdf);
     }
     let edge=schlick_edge(vh);
-    let fresnel=mix(b.f0,vec3f(1.),edge);
+    var fresnel=mix(b.f0,vec3f(1.),edge);
     var diffuse=(1.-dielectric(m.surface.x))*(1.-edge)*m.albedo.rgb*((1.-m.albedo.w)*INV_PI);
+    // @film let response=film_response(m,base_film,vh,fresnel,diffuse,INV_PI);
+    // @film fresnel=response.fresnel;
+    // @film diffuse=response.diffuse;
     if m.medium.x>0. {
         let grazing=m.emission.w*vh*vh;
         let back=(1.+(grazing-1.)*schlick_edge(v.z))*(1.+(grazing-1.)*schlick_edge(l.z));

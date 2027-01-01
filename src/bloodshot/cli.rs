@@ -1,7 +1,9 @@
 //! Front-end for both native and translated Bloodshot projects.
+mod captions;
 mod init;
 mod ops;
 mod package;
+mod svg;
 use super::{Prepared, prepare};
 use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -19,6 +21,10 @@ use std::{
 
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum Command {
+    /// Lay out captions from timed words or SubRip subtitles.
+    Captions(captions::Options),
+    /// Import vector artwork as editable paths.
+    Svg(svg::Options),
     /// Apply a JSON edit list to a Bloodshot v1 document and write a new revision.
     Apply(ops::Apply),
     /// Start a Bloodshot v1 timeline from local media.
@@ -167,6 +173,8 @@ impl Command {
     pub(crate) fn run(self) -> Result<()> {
         match self {
             Self::Init(options) => options.run(),
+            Self::Captions(options) => options.run(),
+            Self::Svg(options) => options.run(),
             Self::Apply(batch) => batch.run(),
             Self::Validate(input) => input.report(None, true),
             Self::Inspect { input, at, markers } => input.report(at, markers),
@@ -378,6 +386,8 @@ pub(super) fn rebase(film: &mut Value, base: &Path) -> Result<()> {
 
 #[derive(Clone, Copy)]
 enum Kind {
+    Font,
+    Cube,
     Model,
     Plate,
     Sound,
@@ -406,6 +416,11 @@ fn visit_tracks(
     film: &mut Value,
     mut change: impl FnMut(&mut Value, Kind) -> Result<()>,
 ) -> Result<()> {
+    if let Some(map) = film.get_mut("luts") {
+        for path in map.as_object_mut().context("invalid LUT map")?.values_mut() {
+            change(path, Kind::Cube)?;
+        }
+    }
     for key in ["tracks", "sound"] {
         let audio = key == "sound";
         let Some(rows) = film.get_mut(key) else {
@@ -413,6 +428,9 @@ fn visit_tracks(
         };
         for row in rows.as_array_mut().context("expected an array of tracks")? {
             for clip in row.as_array_mut().context("expected an array of clips")? {
+                if crate::plate::custom_font(&clip["generator"]).is_some() {
+                    change(&mut clip["generator"]["font"], Kind::Font)?;
+                }
                 for key in ["input", "plate"] {
                     if let Some(path) = clip.get_mut(key).filter(|v| !v.is_null()) {
                         change(

@@ -107,6 +107,7 @@ pub(crate) struct World {
     pub(super) distribution: Distribution,
     pub(super) emitters: emitters::Table,
     pub dispersive: bool,
+    pub iridescent: bool,
     pub scattering: bool,
     pub(super) bindings: Bindings,
     pub(super) volumes: Grids,
@@ -230,6 +231,7 @@ impl World {
         let mut triangles = Vec::new();
         let mut objects = Vec::new();
         let mut dispersive = false;
+        let mut iridescent = false;
         let mut scattering = false;
         let mut alpha = false;
         let limit = device.limits().max_storage_buffer_binding_size as usize;
@@ -271,8 +273,15 @@ impl World {
                 m.absorption
             };
             let object = objects.len() as u32;
-            let (mut keys, mut maps) = atlas.maps(inst)?;
             let fiber = bindings.fibers.get(&index);
+            let layered = bindings.openpbr.get(&index);
+            let film = if fiber.is_none() && layered.is_none() {
+                atlas.iridescence(inst)?
+            } else {
+                0
+            };
+            iridescent |= film != 0;
+            let (mut keys, mut maps) = atlas.maps(inst, film)?;
             // Both opaque overrides replace subsurface scattering. The
             // negative values distinguish them from its [0, 1] weight.
             let surface_kind = if let Some(&model) = fiber {
@@ -281,7 +290,7 @@ impl World {
                 keys[1] = 0;
                 keys[2] = atlas.fiber(inst, index, model)?;
                 -1.
-            } else if let Some(&finish) = bindings.openpbr.get(&index) {
+            } else if let Some(&finish) = layered {
                 let textured = maps[1] != 0 && mesh.uvs().is_some();
                 maps[3] = tables.pack(&mut atlas, index, &m, finish, textured)?;
                 -2.
@@ -413,6 +422,7 @@ impl World {
             bindings: bindings.clone(),
             volumes: volumes.to_vec(),
             dispersive,
+            iridescent,
             scattering,
             alpha,
             distribution,

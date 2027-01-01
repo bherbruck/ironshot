@@ -143,10 +143,12 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             let normal = normalize(select(ns,-ns,dot(ns,geo)<0.));
             if dot(normal,v)>0. { n=normal; }
         }
+        // @film var film_uv=vec2f(0.);
         if tri.attributes != 0u {
             let a=tri.attributes;
             let w=vec3f(1.-hit.uv.x-hit.uv.y,hit.uv);
             let uv=pair(a)*w.x+pair(a+2u)*w.y+pair(a+4u)*w.z;
+            // @film film_uv=uv;
             let data=sample_map(obj.maps.y,uv,false);
             m.albedo *= vec4f(sample_map(obj.maps.x,uv,true),data.z);
             m.emission.w *= data.y;
@@ -158,6 +160,11 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
                 if dot(mapped,geo)>0. && dot(mapped,v)>0. { n=mapped; }
             }
         }
+        // @film base_film=vec3f(0.);
+        // @film if obj.maps.w!=0u && m.medium.x>=0. {
+        // @film     base_film=sample_film(atlas[obj.maps.w+2u],film_uv);
+        // @film     film_roughness=m.emission.w;
+        // @film }
         transmission *= 1.-m.albedo.w;
         let p = ray.o + ray.d * hit.t;
         let distance_bias = max(peak(abs(p))+hit.t,0.001)*0.000001;
@@ -208,7 +215,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             result += weight * event.reflection;
             // @capture if depth==0u && event.transmitted {aov_family=4u;}
             let side = dot(geo,event.direction);
-            if event.factor<=0. || (event.transmitted && side>=0.) || (!event.transmitted && side<=0.) {break;}
+            if peak(event.factor)<=0. || (event.transmitted && side>=0.) || (!event.transmitted && side<=0.) {break;}
             weight *= event.factor;
             if rough {min_pdf=min(min_pdf,event.pdf);}
             pdf = select(event.pdf,0.,event.transmitted && !through);

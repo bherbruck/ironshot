@@ -78,11 +78,21 @@ class FilmFiles {
   async plate(input) {
     if (typeof input !== "string" || input.includes("#") || !PlateAsset.accepts(input))
       throw Error(
-        "Use PNG, JPEG, HDR, EXR, WebM, MP4, M4V or MOV plates. Numbered images need the native renderer.",
+        "Use PNG, JPEG, HDR, EXR, WebM, MP4, M4V or MOV plates. List numbered images in plate_files or use the native renderer.",
       );
     const { name, bytes } = await this.model(input, false, true);
-    if (!this.#plates.has(bytes)) this.#plates.set(bytes, await PlateAsset.open(name, bytes));
+    if (!this.#plates.has(bytes)) {
+      if (this.#plates.size >= 256) throw Error("Use up to 256 plate files per project.");
+      this.#plates.set(bytes, await PlateAsset.open(name, bytes));
+    }
     return this.#plates.get(bytes);
+  }
+  async sequence(files, clock) {
+    if (!Array.isArray(files) || files.length < 1 || files.length > 256)
+      throw Error("Use 1 to 256 stills in plate_files.");
+    const frames = [];
+    for (const file of files) frames.push(await this.plate(file));
+    return PlateAsset.series(frames, clock);
   }
   async model(input, audio = false, plate = false) {
     if (input == null) return {};
@@ -144,8 +154,16 @@ class FilmProject {
 
   static async read(files, output) {
     const pool = new FilmFiles(files);
-    const film = await pool.manifest();
-    this.#fields(film, ["tracks", "sound", "fps", "rate", "tone_map"], "film");
+    const raw = await pool.manifest();
+    const { film, names, warning } =
+      raw?.version != null || raw?.media != null || raw?.clips != null
+        ? await Bloodshot.read(raw, pool)
+        : { film: raw };
+    this.#fields(
+      film,
+      ["tracks", "sound", "fps", "rate", "tone_map", "markers", "size", "frame_locked"],
+      "film",
+    );
     const soundtrack =
       film.sound == null
         ? undefined
@@ -157,13 +175,18 @@ class FilmProject {
     const clock = FrameRate.read(film, "", 24);
     const grade =
       film.tone_map ??
-      (film.tracks.some((row) => row.some((shot) => shot?.plate != null)) ? "clip" : "");
+      (film.tracks.some((row) =>
+        row.some((shot) => shot?.plate != null || shot?.solid != null || shot?.plate_files != null),
+      )
+        ? "clip"
+        : "");
     const items = [];
     for (const [track, shots] of film.tracks.filter((row) => row.length).entries()) {
       let previousEnd = 0;
       for (const [index, spec] of shots.entries()) {
         try {
           const item = await this.#shot(spec, pool, previousEnd, clock, grade, output);
+          if (names?.has(spec)) item.name = names.get(spec).slice(0, 80);
           items.push({ ...item, track });
           previousEnd = spec.end;
           if (new ShotSequence(items, clock).entries.at(-1).end !== previousEnd)
@@ -177,12 +200,13 @@ class FilmProject {
         }
       }
     }
-    const sequence = new ShotSequence(items, clock);
+    const sequence = new ShotSequence(items, clock, film);
     const source =
       items.find((item) => item.project) ??
       (await this.#shot({ start: 0, end: 96 }, pool, 0, clock, grade, output));
     return {
       ...source.project,
+      warning,
       sequence,
       soundtrack,
       edit: { selected: 0, frame: 0, preview: true, speed: "1", open: true, ...clock.fields() },
@@ -190,7 +214,7 @@ class FilmProject {
   }
 
   static async #shot(spec, pool, previousEnd, clock, grade, output) {
-    const media = spec?.plate != null;
+    const media = spec?.plate != null || spec?.solid != null || spec?.plate_files != null;
     if (spec?.pins !== undefined && (!Array.isArray(spec.pins) || spec.pins.length))
       throw Error("Tracked camera pins require the native renderer.");
     this.#fields(
@@ -200,6 +224,10 @@ class FilmProject {
             "start",
             "end",
             "plate",
+            "solid",
+            "plate_files",
+            "plate_rect",
+            "plate_canvas",
             "offset",
             "keys",
             "position",
@@ -292,7 +320,14 @@ class FilmProject {
         throw Error("plate_clock replaces offset and remap keys.");
       if (spec.first)
         throw Error("The first field applies to numbered images in the native renderer.");
-      const asset = await pool.plate(spec.plate);
+      if ([spec.solid, spec.plate, spec.plate_files].filter((x) => x != null).length !== 1)
+        throw Error("Choose one of plate, plate_files and solid.");
+      const asset =
+        spec.solid != null
+          ? PlateAsset.solid(spec.solid)
+          : spec.plate_files != null
+            ? await pool.sequence(spec.plate_files, FrameRate.read(spec, "plate_", clock))
+            : await pool.plate(spec.plate);
       return {
         ...timing,
         name: asset.name.slice(0, 80),
@@ -564,6 +599,7 @@ class FilmProject {
     )
       throw Error("Film models exceed 64 MiB in total.");
     const document = {
+      ...sequence.meta,
       ...clock.fields(),
       tracks: sequence.tracks.map((row) => row.map((entry) => shots[entry.index])),
     };

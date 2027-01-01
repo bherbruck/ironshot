@@ -197,6 +197,15 @@ impl Mixer {
         operation: &str,
         decode: impl Fn(usize) -> Vec4,
     ) -> Result<(), String> {
+        let (placement, rect) = match placement {
+            [args @ .., x, y, w, h] if args.len() == 6 => {
+                if ![*x, *y, *w, *h].into_iter().all(f32::is_finite) || *w <= 0. || *h <= 0. {
+                    return Err("Invalid plate rectangle.".into());
+                }
+                (args, [*x, *y, *w, *h])
+            }
+            args => (args, [0., 0., 1., 1.]),
+        };
         let [cx, cy, scale, amount, opacity, ev] = match *placement {
             [x, y, s, t, a] => [x, y, s, t, a, 0.],
             [x, y, s, t, a, ev] if (-32.0..=32.0).contains(&ev) => [x, y, s, t, a, ev],
@@ -214,20 +223,26 @@ impl Mixer {
         let h = self.stack.output.len() / w;
         let output = Vec2::new(w as f32, h as f32);
         let source = Vec2::new(width as f32, height as f32);
-        let ratio = output / source;
+        let [x, y, rw, rh] = rect;
+        let corner = output * Vec2::new(x, y);
+        let area = output * Vec2::new(rw, rh);
+        let ratio = area / source;
         let extent = scale
             * match fit {
                 "contain" => source * ratio.min_element(),
                 "cover" => source * ratio.max_element(),
-                "stretch" => output,
+                "stretch" => area,
                 _ => return Err("Unknown plate fit.".into()),
             };
-        let origin = output * Vec2::new(cx, cy) - 0.5 * extent;
+        let origin = corner + area * Vec2::new(cx, cy) - 0.5 * extent;
         if !extent.is_finite() || extent.min_element() <= 0. || !origin.is_finite() {
             return Err("Invalid plate scale or position.".into());
         }
         self.stack.push(operation, amount, opacity, |i| {
             let center = Vec2::new((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            if center.cmplt(corner).any() || center.cmpge(corner + area).any() {
+                return Vec4::ZERO;
+            }
             let uv = (center - origin) / extent;
             if uv.min_element() < 0. || uv.max_element() >= 1. {
                 return Vec4::ZERO;
@@ -401,6 +416,30 @@ pub fn blend_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plate_rect_clips_cover_and_preserves_straight_alpha() {
+        let mut mixer = Mixer::default();
+        mixer.begin(4, 1).unwrap();
+        let image = linear::Image {
+            width: 4,
+            pixels: vec![[0., 0.5, 0., 0.5]; 4],
+        };
+        let mut placement = [0.5, 0.5, 1., 0., 1., 0., 0.25, 0., 0.5, 1.];
+        mixer
+            .linear_plate(&image, "cover", &placement, "over")
+            .unwrap();
+        assert_eq!(
+            mixer.finish(false).unwrap(),
+            [0, 0, 0, 0, 0, 255, 0, 128, 0, 255, 0, 128, 0, 0, 0, 0]
+        );
+        placement[8] = 0.;
+        assert!(
+            mixer
+                .linear_plate(&image, "cover", &placement, "over")
+                .is_err()
+        );
+    }
 
     #[test]
     fn plates_resample_linear_premultiplied_color_and_leave_margins_clear() {

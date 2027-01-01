@@ -445,20 +445,88 @@ impl Timeline {
         lighting: &Lighting,
         mut source: impl FnMut(usize, Duration) -> Option<Frame>,
     ) -> Result<(), EditError> {
+        self.composite_grouped(
+            time,
+            out,
+            lighting,
+            |_| None,
+            |_, _| None,
+            |id, at, _| source(id, at),
+        )
+    }
+
+    /// As in [`Self::composite`], with access to the accumulated tracks
+    /// below the current one. Read linear RGB and the coverage byte.
+    /// Both inputs to a transition see the same backdrop.
+    /// Consecutive active layers with the same group ID are first composited
+    /// against transparent black. The resolver supplies the finished image,
+    /// blend mode and a single opacity for the whole group.
+    pub fn composite_grouped(
+        &self,
+        time: Duration,
+        out: &mut Frame,
+        lighting: &Lighting,
+        group: impl Fn(usize) -> Option<usize>,
+        mut resolve: impl FnMut(usize, Frame) -> Option<(Frame, BlendMode, f32)>,
+        mut source: impl FnMut(usize, Duration, &Frame) -> Option<Frame>,
+    ) -> Result<(), EditError> {
         out.enable_linear();
         out.rgba.fill(0);
         out.linear.fill(Vec3::ZERO);
         out.ids.fill(0);
         out.faces.fill(0);
         out.depth.fill(f32::INFINITY);
+        let mut isolated: Option<(usize, Frame)> = None;
+        let mut close = |out: &mut Frame, (id, layer): (usize, Frame)| -> Result<(), EditError> {
+            let (layer, blend, opacity) = resolve(id, layer).ok_or(EditError::Source(id))?;
+            if layer.width != out.width || layer.height != out.height {
+                return Err(FilmError::Size.into());
+            }
+            if layer.linear.is_empty() {
+                return Err(FilmError::MissingLinear.into());
+            }
+            if !(0.0..=1.0).contains(&opacity) {
+                return Err(EditError::Clip);
+            }
+            let sample = Sample {
+                source: id,
+                time,
+                blend,
+                opacity,
+                gain: 1.,
+                sub_ns: 0.,
+            };
+            blend::composite(out, (layer, sample), None, None);
+            Ok(())
+        };
         for track in &self.tracks {
             let (pair, transition) = track.picture(time);
             let mut visible = pair
                 .into_iter()
                 .flatten()
                 .filter(|s| transition.is_some() || s.opacity > 0.0);
+            let Some(first) = visible.next() else {
+                continue;
+            };
+            let context = group(first.source);
+            let second = visible.next();
+            if second.is_some_and(|s| group(s.source) != context) {
+                return Err(EditError::Overlap);
+            }
+            if isolated.as_ref().map(|(id, _)| *id) != context {
+                if let Some(layer) = isolated.take() {
+                    close(out, layer)?;
+                }
+                if let Some(id) = context {
+                    let mut layer =
+                        Frame::new(out.width(), out.height()).map_err(|_| FilmError::Size)?;
+                    layer.enable_linear();
+                    isolated = Some((id, layer));
+                }
+            }
+            let out = isolated.as_mut().map_or(&mut *out, |(_, layer)| layer);
             let mut load = |s: Sample| {
-                let f = source(s.source, s.time).ok_or(EditError::Source(s.source))?;
+                let f = source(s.source, s.time, out).ok_or(EditError::Source(s.source))?;
                 if f.width != out.width || f.height != out.height {
                     return Err(FilmError::Size.into());
                 }
@@ -467,12 +535,12 @@ impl Timeline {
                 }
                 Ok::<_, EditError>((f, s))
             };
-            let Some(first) = visible.next() else {
-                continue;
-            };
             let first = load(first)?;
-            let second = visible.next().map(load).transpose()?;
+            let second = second.map(load).transpose()?;
             blend::composite(out, first, second, transition);
+        }
+        if let Some(layer) = isolated {
+            close(out, layer)?;
         }
         // Resolve the display transform once, after all linear blending.
         for (pixel, &rgb) in out.rgba.as_chunks_mut::<4>().0.iter_mut().zip(&out.linear) {

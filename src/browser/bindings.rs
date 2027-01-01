@@ -258,6 +258,22 @@ pub struct LinearPlate {
 
 #[wasm_bindgen]
 impl LinearPlate {
+    /// Straight linear RGBA for a reusable constant plate.
+    pub fn solid(color: &[f32]) -> Result<Self, JsValue> {
+        let [r, g, b, a] = *color else {
+            return Err("Expected a four-channel solid color.".into());
+        };
+        if !color.iter().all(|x| (0.0..=1.0).contains(x)) {
+            return Err("Solid channels must be between zero and one.".into());
+        }
+        Ok(Self {
+            image: super::montage::linear::Image {
+                width: 1,
+                pixels: vec![[r * a, g * a, b * a, a]],
+            },
+        })
+    }
+
     pub fn inspect(kind: &str, bytes: &[u8]) -> Result<String, JsValue> {
         Ok(super::montage::linear::Image::inspect(kind, bytes)?)
     }
@@ -314,6 +330,7 @@ impl FrameMixer {
         Ok(())
     }
     /// Placement is [center_x, center_y, scale, transition_fraction, opacity, exposure_ev].
+    /// Optionally append a normalized [left, top, width, height] crop rectangle.
     pub fn plate(
         &mut self,
         rgba: &[u8],

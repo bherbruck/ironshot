@@ -396,13 +396,25 @@ class ViewerProject {
     });
     const plates = [],
       names = [];
+    const plateId = (file) => {
+      const id = index(plates, file.bytes);
+      names[id] = file.name;
+      return id;
+    };
     const manifest = {
       source: reference(source),
-      edit: { ...edit, fps: undefined, rate: undefined, ...sequence.clock.fields() },
+      edit: {
+        ...edit,
+        fps: undefined,
+        rate: undefined,
+        ...sequence.clock.fields(),
+        film: sequence.meta,
+      },
       shots: sequence.items.map(({ project, plate, ...shot }) => {
         if (!plate) return { ...shot, project: reference(project) };
-        const id = index(plates, plate.asset.bytes);
-        names[id] = plate.asset.name;
+        if (plate.asset.solid)
+          return { ...shot, plate: { solid: plate.asset.solid, ...plate.settings } };
+        const id = plate.asset.frames ? plate.asset.frames.map(plateId) : plateId(plate.asset);
         return { ...shot, plate: { asset: id, ...plate.settings } };
       }),
       models: models.map((asset) => asset.length),
@@ -517,11 +529,24 @@ class ViewerProject {
     const sequence = new ShotSequence(
       shots.map((shot) => {
         if (!shot.plate) return { ...shot, project: project(shot.project) };
+        if (!shot.project && shot.plate.solid != null && shot.plate.asset == null)
+          return { ...shot, plate: new PlateClip(PlateAsset.solid(shot.plate.solid), shot.plate) };
+        if (!shot.project && Array.isArray(shot.plate.asset)) {
+          const ids = shot.plate.asset;
+          if (ids.length > 256 || !ids.every(Number.isInteger))
+            throw Error("Invalid sequence references.");
+          const asset = PlateAsset.series(
+            ids.map((i) => plates[i]),
+            FrameRate.read(shot.plate, "plate_"),
+          );
+          return { ...shot, plate: new PlateClip(asset, shot.plate) };
+        }
         if (shot.project || !Number.isInteger(shot.plate.asset))
           throw Error("Invalid project plate reference.");
         return { ...shot, plate: new PlateClip(plates[shot.plate.asset], shot.plate) };
       }),
       FrameRate.read(edit ?? {}, "", 24),
+      edit?.film,
     );
     if (
       !Number.isInteger(edit?.selected) ||

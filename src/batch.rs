@@ -185,6 +185,9 @@ fn key(args: &Args, matches: &ArgMatches) -> Result<String> {
         ) {
             for clips in doc["tracks"].as_array().context("expected tracks")? {
                 for spec in clips.as_array().context("expected shot list")? {
+                    if let Some(path) = crate::plate::custom_font(&spec["generator"]) {
+                        files.insert(root.join(path));
+                    }
                     if let Some(s) = spec["input"].as_str() {
                         model(&mut files, &root.join(s))?;
                     }
@@ -196,6 +199,11 @@ fn key(args: &Args, matches: &ArgMatches) -> Result<String> {
                             files.insert(root.join(name.as_str().context("invalid plate file")?));
                         }
                     }
+                }
+            }
+            if let Some(luts) = doc["luts"].as_object() {
+                for name in luts.values() {
+                    files.insert(root.join(name.as_str().context("invalid LUT")?));
                 }
             }
         }

@@ -240,6 +240,84 @@ fn host_can_record_two_distinct_poses_before_submission() {
 
 #[test]
 #[ignore = "requires a GPU"]
+fn preview_iridescence_matches_cpu_for_uniform_and_textured_films() {
+    use ironshot::glam::{Affine2, Vec2};
+    use ironshot::shading::{AlphaMode, Iridescence, Studio};
+    use ironshot::texture::{Texture, TextureMap, TextureSet};
+
+    let mut renderer = GpuRenderer::headless().unwrap();
+    let camera = Camera {
+        eye: Vec3::Z * 5.5,
+        near: 0.5,
+        far: 20.,
+        ..Camera::default()
+    };
+    let mut scene = panels();
+    scene.lighting.studio = Some(Studio {
+        intensity: 0.25,
+        rotation: 0.2,
+    });
+    for light in &mut scene.lighting.lights {
+        light.radiance *= 0.4;
+    }
+    for (inst, metallic) in scene.instances.iter_mut().zip([0., 0.5, 1.]) {
+        inst.material = Material {
+            metallic,
+            roughness: 0.48,
+            albedo: vec3(0.6, 0.35, 0.1),
+            transmission: 0.7,
+            iridescence: Some(Iridescence {
+                factor: 1.,
+                ior: 1.95,
+                minimum_nm: 490.,
+                maximum_nm: 250.,
+            }),
+            ..Material::default()
+        };
+    }
+    let mut frame = Frame::new(377, 211).unwrap();
+    frame.enable_linear();
+    compare_frame(&mut renderer, &scene, camera, &mut frame);
+    let uniform = frame.linear().unwrap().to_vec();
+
+    // Share one image between differently transformed scalar channels.
+    let red =
+        TextureMap::new(Texture::from_rgba8(2, 1, vec![255, 170, 0, 255, 0, 48, 0, 255]).unwrap());
+    let mut green = red.clone();
+    green.transform = Affine2::from_translation(Vec2::new(0.35, 0.));
+    let maps = Arc::new(TextureSet::default().with_iridescence_textures(Some(red), Some(green)));
+    for inst in &mut scene.instances {
+        inst.mesh = Arc::new(
+            (*inst.mesh)
+                .clone()
+                .with_uvs(vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO])
+                .unwrap(),
+        );
+        inst.textures = Some(maps.clone());
+        inst.material.iridescence.as_mut().unwrap().maximum_nm = 0.;
+    }
+    compare_frame(&mut renderer, &scene, camera, &mut frame);
+    assert!(
+        uniform
+            .iter()
+            .zip(frame.linear().unwrap())
+            .any(|(a, b)| !a.abs_diff_eq(*b, 0.01))
+    );
+
+    // Changing the factor on one material must leave the other films intact.
+    scene.instances[0]
+        .material
+        .iridescence
+        .as_mut()
+        .unwrap()
+        .factor = 0.;
+    scene.instances[1].material.alpha_mode = AlphaMode::Blend;
+    scene.instances[1].material.opacity = 0.65;
+    compare_frame(&mut renderer, &scene, camera, &mut frame);
+}
+
+#[test]
+#[ignore = "requires a GPU"]
 fn preview_samples_shared_maps_and_invalidates_edited_materials() {
     use ironshot::glam::{Affine2, Vec2, Vec4};
     use ironshot::texture::{Filter, Texture, TextureMap, TextureSet, Wrap};

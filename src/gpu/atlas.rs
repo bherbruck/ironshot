@@ -2,6 +2,7 @@
 //! WebGPU's storage buffer budget. All offsets address u32 words, with
 //! zero reserved for missing maps. See sampler.wgsl for descriptor layout.
 use super::GpuError;
+use crate::Instance;
 use crate::texture::{Filter, TextureMap, Wrap};
 use std::collections::HashMap;
 
@@ -9,6 +10,12 @@ pub(super) struct Atlas {
     pub data: Vec<u32>,
     pixels: HashMap<usize, u32>,
     limit: usize,
+}
+
+pub(super) fn film_parameters(instance: &Instance) -> [f32; 4] {
+    instance.material.iridescence.map_or([0.; 4], |film| {
+        [film.factor, film.ior, film.minimum_nm, film.maximum_nm]
+    })
 }
 
 fn wrap(mode: Wrap) -> u32 {
@@ -33,6 +40,29 @@ impl Atlas {
             return Err(GpuError::Limit("texture atlas"));
         }
         Ok(self.data.len() as u32)
+    }
+
+    // Tracing stores a single record. Preview keeps the scalar values on the
+    // draw instance and caches the two samplers with the other texture maps.
+    pub fn iridescence(&mut self, instance: &Instance) -> Result<u32, GpuError> {
+        let params = film_parameters(instance);
+        let [factor, ior, minimum, maximum] = params;
+        let set = instance
+            .textures
+            .as_deref()
+            .filter(|_| instance.mesh.uvs().is_some());
+        let thickness = set.and_then(|s| s.iridescence_thickness_texture());
+        // Reversed endpoints are legal. Green zero can select a nonzero
+        // thickness even if the uniform film would be invisible.
+        if factor == 0. || ior == 1. || (maximum == 0. && (minimum == 0. || thickness.is_none())) {
+            return Ok(0);
+        }
+        let red = self.sampler(set.and_then(|s| s.iridescence_texture()))?;
+        let green = self.sampler(thickness)?;
+        let offset = self.offset(6)?;
+        self.data.extend(params.map(f32::to_bits));
+        self.data.extend([red, green]);
+        Ok(offset)
     }
 
     pub fn sampler(&mut self, map: Option<&TextureMap>) -> Result<u32, GpuError> {

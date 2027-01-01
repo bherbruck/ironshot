@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 
 // One uncompressed FLOAT scanline. Distinct channels let us verify group
 // selection, associated alpha and values above display white independently.
@@ -432,6 +433,78 @@ try {
   await page.selectOption("#gifSize", "320");
   const gif = await download("#export");
   assert.equal(gif.subarray(0, 3).toString(), "GIF");
+  const v1 = {
+    version: 1,
+    rate: "30000/1001",
+    size: [640, 360],
+    media: { blue: { type: "solid", color: "#0000ff" }, movie: video.name },
+    markers: { green: { clip: "reverse", offset: 4 } },
+    clips: [
+      { id: "background", src: "blue", at: 0, in: 0, duration: 20, track: 0 },
+      {
+        id: "reverse",
+        src: "movie",
+        at: 2,
+        in: 18,
+        duration: 9,
+        track: 1,
+        speed: "-3/2",
+        audio: false,
+        rect: [0, 0, 320, 360],
+        fit: "cover",
+      },
+    ],
+  };
+  await upload(v1, [video]);
+  await page.waitForSelector("#solidColor");
+  await color(0, 0, 255, 255);
+  assert.equal(await page.inputValue("#solidColor"), "#0000ff");
+  await page.locator("#solidColor").fill("#ff00ff");
+  await color(255, 0, 255, 255);
+  await page.selectOption("#markers", "6");
+  await color(0, 255, 0, 255, 0.25, 0.5);
+  await color(255, 0, 255, 255, 0.75, 0.5);
+  await page.locator("#strip button").last().click();
+  assert.equal(await page.inputValue("#sourceSpeed"), "-3/2");
+  await color(0, 0, 255, 255, 0.25, 0.5);
+  await set("#sourceFirst", 12);
+  await color(0, 255, 0, 255, 0.25, 0.5);
+  await page.click("#studio summary");
+  await page.selectOption("#format", "png");
+  await page.selectOption("#resolution", "0");
+  const picture = await download("#export");
+  assert.equal(picture.readUInt32BE(16), 640);
+  assert.equal(picture.readUInt32BE(20), 360);
+  // Some Chromium builds omit H.264. Always test the synthetic VP8 edit above.
+  if (
+    await page.evaluate(
+      () => !!document.createElement("video").canPlayType('video/mp4; codecs="avc1.42E01E"'),
+    )
+  ) {
+    const examples = [
+      new URL("../../examples/bloodshot/", import.meta.url),
+      pathToFileURL(resolve("examples", "bloodshot") + "/"),
+      pathToFileURL(resolve("outputs", "ironshot", "examples", "bloodshot") + "/"),
+    ].find((url) => existsSync(new URL("edit.json", url)));
+    assert.ok(examples, "Run the Chromium test from the repository with examples/bloodshot.");
+    const example = async (name, mimeType) => ({
+      name,
+      mimeType,
+      buffer: await readFile(new URL(name, examples)),
+    });
+    const assets = await Promise.all([
+      example("coupling.mp4", "video/mp4"),
+      example("airflow.mp4", "video/mp4"),
+      example("openpbr.png", "image/png"),
+    ]);
+    const edit = JSON.parse((await example("edit.json", "application/json")).buffer);
+    await upload(edit, assets);
+    await page.waitForFunction(() => document.querySelectorAll("#strip button").length === 4);
+    await page.selectOption("#markers", "144");
+    await page.waitForFunction(() => Number(document.getElementById("frame").value) === 144);
+    assert.equal(await page.inputValue("#filmFps"), "30000/1001");
+    assert.equal(await page.locator("#strip [data-live]").count(), 2);
+  }
   assert.deepEqual(errors, []);
   console.log(
     "Frame-accurate video, PNG, Radiance HDR, EXR passes and AgX",

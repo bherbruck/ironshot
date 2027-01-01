@@ -35,7 +35,70 @@ fn gloss(nh: f32, nv: f32, nl: f32, alpha: f32) -> f32 {
     return INV_PI * (k * k) * smith(nv, a2) * smith(nl, a2);
 }
 
-fn brdf(m: Material, n: vec3f, v: vec3f, l: vec3f, f0: vec3f) -> vec3f {
+// Match shading::Iridescence and trace::ThinFilm. Each polarization
+// converges to the incoherent multiple-reflection sum for broad films.
+fn film_airy(a: f32, b: vec3f, phase: vec3f, coherence: vec3f) -> vec3f {
+    let oscillation = (2. * a * b) * phase;
+    let ab = a * b;
+    let product = ab * ab;
+    let t = (1. - a * a) * b;
+    let mean = vec3f(a * a) + t * t / max(vec3f(1e-8), vec3f(1.) - product);
+    let exact = (vec3f(a * a) + b * b + oscillation)
+              / max(vec3f(1e-8), vec3f(1.) + product + oscillation);
+    return mix(mean, exact, coherence);
+}
+
+fn film_active(layer: vec3f) -> bool {
+    return layer.x > 0. && layer.y > 1. && layer.z > 0.;
+}
+
+// Unmixed reflectance. The substrate index can vary across RGB for metals.
+fn film_dielectric(layer: vec3f, cosine: f32, substrate: vec3f, roughness: f32) -> vec3f {
+    let mu = clamp(cosine, 1e-5, 1.);
+    let nc = min(substrate, vec3f(1e6));
+    let nf = min(layer.y, 1e6);
+    let thickness = min(layer.z, 1e6);
+    let sin2 = 1. - mu * mu;
+    let mc = sqrt(max(vec3f(1e-10), vec3f(1.) - vec3f(sin2) / (nc * nc)));
+    let rs = (vec3f(mu) - nc * mc) / (vec3f(mu) + nc * mc);
+    let rp = (nc * mu - mc) / (nc * mu + mc);
+    let plain = select(0.5 * (rs * rs + rp * rp), vec3f(0.), nc == vec3f(1.));
+    if thickness == 0. || nf == 1. { return plain; }
+    let mf = sqrt(max(1e-10, 1. - sin2 / (nf * nf)));
+    let spread = roughness * roughness * (1. - mf);
+    let variance = thickness * thickness * (0.0016 + spread * spread);
+    let wave = vec3f(TURN * nf * mf) / vec3f(610., 550., 460.);
+    // At 256 radians even the narrowest band has coherence below 2e-23.
+    // Bound the trigonometric argument for unusually thick imported films.
+    let phase = cos(min((2. * thickness) * wave, vec3f(256.)));
+    let coherence = exp((-2. * variance) * wave * wave);
+    let s = film_airy((mu - nf * mf) / (mu + nf * mf),
+        (vec3f(nf * mf) - nc * mc) / (vec3f(nf * mf) + nc * mc), phase, coherence);
+    let p = film_airy((nf * mu - mf) / (nf * mu + mf),
+        (nc * mf - nf * mc) / (nc * mf + nf * mc), phase, coherence);
+    return select(saturate((s + p) * 0.5), plain, nc == vec3f(nf));
+}
+
+struct FilmResponse { fresnel: vec3f, diffuse: vec3f }
+
+fn film_response(m: Material, layer: vec3f, cosine: f32, fresnel: vec3f,
+                 diffuse: vec3f, scale: f32) -> FilmResponse {
+    if !film_active(layer) { return FilmResponse(fresnel, diffuse); }
+    var coated = vec3f(0.);
+    if m.albedo.w < 1. {
+        coated = film_dielectric(layer, cosine, vec3f(m.surface.x), m.emission.w);
+    }
+    let transmitted = m.albedo.rgb * (vec3f(1.) - coated) * ((1. - m.albedo.w) * scale);
+    if m.albedo.w > 0. {
+        let r = min(sqrt(m.albedo.rgb), vec3f(0.999999));
+        let index_rgb = (vec3f(1.) + r) / (vec3f(1.) - r);
+        coated = mix(coated, film_dielectric(layer, cosine, index_rgb, m.emission.w), m.albedo.w);
+    }
+    return FilmResponse(mix(fresnel, coated, layer.x), mix(diffuse, transmitted, layer.x));
+}
+
+fn brdf(m: Material, n: vec3f, v: vec3f, l: vec3f, f0: vec3f,
+        transmission: f32, layer: vec3f) -> vec3f {
     let nv = dot(n, v);
     let nl = dot(n, l);
     if nv <= 0.0 || nl <= 0.0 {
@@ -46,7 +109,8 @@ fn brdf(m: Material, n: vec3f, v: vec3f, l: vec3f, f0: vec3f) -> vec3f {
     let edge = schlick_edge(dot(v, h));
     let f = mix(f0, vec3f(1.0), edge);
     let diffuse = (1.0 - dielectric(m.surface.x)) * (1.0 - edge) * m.albedo.rgb * ((1.0 - m.albedo.w) * INV_PI);
-    let base = diffuse + f * gloss(nh, nv, nl, slope(m.emission.w));
+    let response = film_response(m, layer, dot(v, h), f, diffuse, INV_PI);
+    let base = response.diffuse * (1. - transmission) + response.fresnel * gloss(nh, nv, nl, slope(m.emission.w));
     if m.surface.y <= 0.0 {
         return base;
     }
@@ -102,7 +166,7 @@ fn studio_room(az: f32, el: f32, a: f32) -> vec3f {
     return light;
 }
 
-fn studio_reflection(m: Material, n: vec3f, v: vec3f, f0: vec3f) -> vec3f {
+fn studio_reflection(m: Material, n: vec3f, v: vec3f, f0: vec3f, layer: vec3f) -> vec3f {
     let d = reflect(-v, n);
     var angle = 0.0;
     if d.x != 0.0 || d.z != 0.0 {
@@ -113,7 +177,8 @@ fn studio_reflection(m: Material, n: vec3f, v: vec3f, f0: vec3f) -> vec3f {
     let edge = schlick_edge(dot(n, v));
     let f = mix(f0, vec3f(1.0), edge * (1.0 - m.emission.w));
     let diffuse = m.albedo.rgb * (1.0 - dielectric(m.surface.x)) * (1.0 - edge * (1.0 - m.emission.w)) * (1.0 - m.albedo.w) * 0.48;
-    var color = diffuse + f * studio_room(az, el, slope(m.emission.w));
+    let response = film_response(m, layer, dot(n, v), f, diffuse, 0.48);
+    var color = response.diffuse + response.fresnel * studio_room(az, el, slope(m.emission.w));
     if m.surface.y > 0.0 {
         let coat = studio_room(az, el, slope(m.surface.z));
         color = mix(color, coat, coat_weight(m, edge));
@@ -137,7 +202,7 @@ fn punctual_gain(light: Light, l: vec3f, r: f32) -> f32 {
     return gain;
 }
 
-fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f) -> vec3f {
+fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f, layer: vec3f) -> vec3f {
     let f = dielectric(m.surface.x);
     let f0 = mix(vec3f(f), m.albedo.rgb, m.albedo.w);
     let weight = transmission * (1.0 - m.albedo.w);
@@ -145,20 +210,22 @@ fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f) ->
     // Match Lighting::terminal for a thin pane against the viewport background.
     if weight > 0.0 {
         let reflection = mix(f, 1.0, schlick_edge(dot(n,v)));
-        let backdrop = mix(globals.background.rgb, globals.ambient.rgb, reflection);
+        var backdrop = mix(globals.background.rgb, globals.ambient.rgb, reflection);
+        if film_active(layer) {
+            let coated = film_dielectric(layer, dot(n, v), vec3f(m.surface.x), m.emission.w);
+            backdrop = mix(backdrop, mix(globals.background.rgb, globals.ambient.rgb, coated), layer.x);
+        }
         indirect = mix(indirect, backdrop, weight);
     }
     if globals.studio.x > 0.0 {
-        var reflected = studio_reflection(m, n, v, f0);
+        var reflected = studio_reflection(m, n, v, f0, layer);
         if weight > 0.0 {
             var pane = m;
             pane.albedo = vec4f(0.);
-            reflected = mix(reflected, studio_reflection(pane,n,v,vec3f(f)), weight);
+            reflected = mix(reflected, studio_reflection(pane,n,v,vec3f(f),layer), weight);
         }
         indirect += reflected;
     }
-    var diffuse = m;
-    diffuse.albedo = vec4f(m.albedo.rgb * (1.0 - transmission), m.albedo.w);
     var rgb = m.emission.rgb + indirect;
     for (var i = 0u; i < globals.counts.x; i++) {
         let light = lights[i];
@@ -173,7 +240,7 @@ fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f) ->
         }
         let cosine = dot(n, l);
         if cosine > 0.0 {
-            rgb += brdf(diffuse, n, v, l, f0) * intensity * cosine;
+            rgb += brdf(m, n, v, l, f0, transmission, layer) * intensity * cosine;
         }
     }
     return rgb;

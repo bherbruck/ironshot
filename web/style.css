@@ -1140,6 +1140,22 @@ body[data-editor] {
 }
 #program {
   background: black;
+  margin: auto;
+}
+#markers {
+  color: var(--text);
+  background: #252f3c;
+  border: 1px solid #414b5b;
+  border-radius: 5px;
+  height: 28px;
+  max-width: 145px;
+  flex: none;
+  font: 12px var(--mono);
+}
+#plateControls #solidColor {
+  width: 38px;
+  padding: 1px 3px;
+  cursor: pointer;
 }
 #addPlate,
 #overlayPlate {

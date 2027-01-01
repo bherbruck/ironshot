@@ -109,13 +109,17 @@ struct Document {
     #[serde(default)]
     markers: BTreeMap<String, Value>,
     #[serde(default)]
-    groups: Vec<Value>,
+    groups: BTreeMap<String, Value>,
     #[serde(default)]
     events: Vec<Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Clip {
+    matte: Option<crate::project::masks::Mask>,
+    #[serde(default)]
+    matte_visible: bool,
+    parent: Option<String>,
     id: String,
     src: String,
     track: u16,
@@ -124,6 +128,7 @@ struct Clip {
     #[serde(rename = "in")]
     first: u32,
     speed: Option<Value>,
+    ramp: Option<Value>,
     clock: Option<String>,
     audio: Option<bool>,
     video: Option<bool>,
@@ -131,8 +136,10 @@ struct Clip {
     fade_in: u32,
     #[serde(default)]
     fade_out: u32,
-    #[serde(default)]
-    gain_db: f32,
+    #[serde(default = "crate::sound::unity")]
+    gain_db: crate::plate::transform::Curve,
+    #[serde(default, deserialize_with = "crate::sound::sample_offset")]
+    audio_offset_samples: Option<i32>,
     opacity: Option<f32>,
     rect: Option<[i32; 4]>,
     fit: Option<String>,
@@ -159,23 +166,51 @@ impl Document {
             "expected even dimensions in 16..7680"
         );
         ensure!(!child || !self.clips.is_empty(), "empty child composition");
-        ensure!(
-            self.groups.is_empty() && self.events.is_empty(),
-            "groups and events are unsupported"
-        );
+        ensure!(self.events.is_empty(), "events are unsupported");
+        for name in self.groups.keys() {
+            identifier(name)?;
+        }
         let fps = rate(&self.rate)?;
         let base = path.parent().unwrap_or(Path::new("."));
         let mut sources = BTreeMap::new();
+        let mut luts = BTreeMap::new();
         let mut compositions = BTreeMap::new();
         let mut pixels = 0u64;
         let by_picture: BTreeSet<_> = self
             .clips
             .iter()
-            .filter(|c| c.clock.as_deref() == Some("pictures"))
+            .filter(|c| c.clock.as_deref() == Some("pictures") || c.ramp.is_some())
             .map(|c| c.src.as_str())
             .collect();
+        let mut embeds = Vec::new();
+        let mut embedded = 0;
+        for (name, spec) in &self.media {
+            if spec["type"] == "text"
+                && let Some(guide_id) = spec.get("text_path")
+            {
+                let id = guide_id.as_str().context("expected text_path ID")?;
+                let guide = self
+                    .media
+                    .get(id)
+                    .filter(|v| v["type"] == "path")
+                    .context("text_path must name a path")?;
+                embedded += serde_json::to_vec(guide)?.len();
+                ensure!(embedded <= 16 * 1024 * 1024, "too many text path copies");
+                embeds.push((name.clone(), guide.clone()));
+            }
+        }
+        for (name, path) in embeds {
+            self.media.get_mut(&name).unwrap()["text_path"] = path;
+        }
         for (name, spec) in self.media {
             identifier(&name)?;
+            if let Some(path) = spec
+                .as_str()
+                .filter(|p| p.to_ascii_lowercase().ends_with(".cube"))
+            {
+                luts.insert(name, path.to_owned());
+                continue;
+            }
             let mut asset = if spec["type"] == "comp" {
                 ensure!(!child, "only one level of child compositions is supported");
                 let (film, source, area) = media::composition(&name, spec, base)
@@ -204,6 +239,11 @@ impl Document {
         let mut ids = BTreeSet::new();
         let mut picture: BTreeMap<u16, Vec<Value>> = BTreeMap::new();
         let mut sound: BTreeMap<u16, Vec<Value>> = BTreeMap::new();
+        let producers: BTreeSet<_> = self
+            .clips
+            .iter()
+            .filter_map(|c| c.matte.as_ref().map(|m| m.clip.as_str()))
+            .collect();
         let mut last = None;
         let mut length = 0;
         for c in &self.clips {
@@ -232,8 +272,20 @@ impl Document {
             let (image, audio) = c
                 .layers(src, fps, size, end)
                 .with_context(|| format!("clip {}", c.id))?;
-            if let Some(layer) = image {
+            if let Some(mut layer) = image {
+                if producers.contains(c.id.as_str()) {
+                    layer["matte_source"] = json!(c.id);
+                    layer["matte_visible"] = json!(c.matte_visible);
+                }
+                if let Some(mask) = &c.matte {
+                    layer["track_matte"] = json!(mask);
+                }
                 picture.entry(c.track).or_default().push(layer);
+            } else {
+                ensure!(
+                    c.matte.is_none() && c.parent.is_none(),
+                    "matte and parent require a picture"
+                );
             }
             if let Some(strip) = audio {
                 sound.entry(c.track).or_default().push(strip);
@@ -276,8 +328,15 @@ impl Document {
             ]);
         }
         let mut film = json!({"rate":[fps.numerator(),fps.denominator()],"tracks":tracks,"sound":sound.into_values().collect::<Vec<_>>(),"tone_map":"clip","markers":markers,"frame_locked":true});
+        if !self.groups.is_empty() {
+            film["groups"] = json!(self.groups);
+            film["group_canvas"] = json!(size);
+        }
+        if !luts.is_empty() {
+            film["luts"] = json!(luts);
+        }
         if self.clips.is_empty() {
-            film["bin"] = json!(sources.keys().collect::<Vec<_>>());
+            film["bin"] = json!(sources.keys().chain(luts.keys()).collect::<BTreeSet<_>>());
         }
         if !compositions.is_empty() {
             film["compositions"] = json!(compositions);
@@ -322,10 +381,16 @@ impl Clip {
             "picture controls require video"
         );
         ensure!(
-            self.opacity.is_none_or(|x| (0.0..=1.).contains(&x))
-                && (-120.0..=36.).contains(&self.gain_db),
-            "invalid opacity or gain"
+            self.opacity.is_none_or(|x| (0.0..=1.).contains(&x)),
+            "invalid opacity"
         );
+        self.gain_db.validate(-120.0..=36.).context("gain_db")?;
+        if self.audio_offset_samples.is_some() {
+            ensure!(
+                speed == 1. && asset.audio.is_some(),
+                "audio_offset_samples requires an audio stream at speed 1"
+            );
+        }
         let clock = match self.clock.as_deref().unwrap_or("time") {
             "time" => fps,
             "pictures" => {
@@ -359,13 +424,68 @@ impl Clip {
             speed: (n, d),
             rate: [clock.numerator(), clock.denominator()],
         };
+        let mut remap = None;
+        if let Some(spec) = &self.ramp {
+            ensure!(
+                self.speed.is_none()
+                    && self.audio_offset_samples.is_none()
+                    && self.clock.as_deref().unwrap_or("time") == "time"
+                    && video
+                    && asset.animated,
+                "ramp requires moving video, time clock and no speed or audio offset"
+            );
+            ensure!(
+                matches!(
+                    (self.audio, spec.get("sound").and_then(Value::as_str)),
+                    (Some(false), None)
+                ) || (self.audio == Some(true) && audio && spec["sound"] == "varispeed"),
+                "set audio:false or use audio:true with ramp.sound varispeed"
+            );
+            let frames = if let Some((rate, count)) = asset.sequence {
+                ensure!(
+                    asset
+                        .visual
+                        .as_ref()
+                        .is_some_and(|v| v.get("plate_files").is_some())
+                        && rate == fps,
+                    "ramps require a sequence at the project rate"
+                );
+                count
+            } else {
+                let times = asset
+                    .pictures
+                    .as_ref()
+                    .context("ramps require movie pictures")?;
+                ensure!(
+                    times
+                        .iter()
+                        .take(times.len() - 1)
+                        .enumerate()
+                        .all(|(i, t)| (*t - i as f64 / fps.as_f64()).abs() < 0.00051),
+                    "ramp requires constant-rate movie pictures at project rate"
+                );
+                times.len() - 1
+            };
+            let ramp = crate::plate::ramp::Ramp::new(spec.clone(), fps, self.first, self.duration)?;
+            ramp.check_source(frames as u64)?;
+            if audio {
+                remap = Some(
+                    (0..=self.duration)
+                        .map(|i| Ok((i, ramp.continuous_seconds(i)?)))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
+        }
         let last = mapping.time(self.duration - 1)?;
-        if !mapping.pictures
+        if self.ramp.is_none()
+            && !mapping.pictures
             && let Some(span) = asset.span
         {
             span.check(fps, self, n, d, video)?;
         }
-        if let Some((seq, count)) = asset.sequence {
+        if self.ramp.is_none()
+            && let Some((seq, count)) = asset.sequence
+        {
             ensure!(
                 seq.frame_at(mapping.time(0)?.max(last)) < count as u64,
                 "clip exceeds sequence or composition"
@@ -380,6 +500,9 @@ impl Clip {
                 .as_object_mut()
                 .unwrap()
                 .extend(asset.visual.as_ref().unwrap().as_object().unwrap().clone());
+            if let Some(parent) = &self.parent {
+                picture["parent"] = json!(parent);
+            }
             picture["opacity"] = json!(self.opacity.unwrap_or(1.));
             if let Some(mode) = &self.blend {
                 picture["blend"] = json!(mode.parse::<ironshot::edit::BlendMode>()?.to_string());
@@ -399,7 +522,9 @@ impl Clip {
                 matches!(fit, "contain" | "cover" | "stretch"),
                 "invalid fit"
             );
-            picture["fit"] = json!(if picture.get("solid").is_some() {
+            picture["fit"] = json!(if picture.get("solid").is_some()
+                || picture.get("generator").is_some()
+            {
                 "stretch"
             } else {
                 fit
@@ -422,6 +547,9 @@ impl Clip {
             }
             if asset.animated {
                 picture["plate_clock"] = json!(mapping);
+                if let Some(ramp) = &self.ramp {
+                    picture["plate_ramp"] = ramp.clone();
+                }
             }
             image = Some(picture);
         }
@@ -429,7 +557,13 @@ impl Clip {
             let mut s = common;
             s["input"] = json!(asset.audio);
             s["gain_db"] = json!(self.gain_db);
-            s["keys"] = if let Some(times) = asset.pictures.as_ref().filter(|_| mapping.pictures) {
+            s["equal_power_fades"] = json!(true);
+            if let Some(offset) = self.audio_offset_samples {
+                s["audio_offset_samples"] = json!(offset);
+            }
+            s["keys"] = if let Some(points) = remap {
+                json!(points)
+            } else if let Some(times) = asset.pictures.as_ref().filter(|_| mapping.pictures) {
                 json!(
                     (0..=self.duration)
                         .map(|i| (i, times[self.first as usize + i as usize]))

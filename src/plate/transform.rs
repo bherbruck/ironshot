@@ -14,7 +14,7 @@ const MAX_KEYS: usize = 65_536;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Ease {
+pub(crate) enum Ease {
     #[default]
     Linear,
     Hold,
@@ -25,7 +25,7 @@ enum Ease {
 // Serde's default struct visitor also accepts positional arrays. V1 keys
 // and audio tags are objects, including when nested inside an untagged curve.
 #[derive(Debug, Clone, Serialize)]
-struct Object<T>(T);
+pub(crate) struct Object<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
@@ -59,17 +59,17 @@ fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Key {
-    at: i64,
-    value: f64,
+pub(crate) struct Key {
+    pub(crate) at: i64,
+    pub(crate) value: f64,
     #[serde(default)]
-    ease: Ease,
+    pub(crate) ease: Ease,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    bezier: Option<[f64; 4]>,
+    pub(crate) bezier: Option<[f64; 4]>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -80,13 +80,23 @@ struct Key {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
-enum Curve {
+pub(crate) enum Curve {
     Constant(f64),
     Keys(Vec<Object<Key>>),
 }
 
 impl Curve {
-    fn validate(&self, range: RangeInclusive<f64>) -> Result<()> {
+    pub(super) fn bounds(&self) -> [f32; 2] {
+        match self {
+            Self::Constant(n) => [*n as f32; 2],
+            Self::Keys(keys) => keys
+                .iter()
+                .fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], Object(k)| {
+                    [lo.min(k.value as f32), hi.max(k.value as f32)]
+                }),
+        }
+    }
+    pub(crate) fn validate(&self, range: RangeInclusive<f64>) -> Result<()> {
         let check = |v: f64| -> Result<()> {
             ensure!(range.contains(&v), "expected a value in {range:?}");
             Ok(())
@@ -130,7 +140,7 @@ impl Curve {
 
     // Curves are validated once at clip construction. Keys outside the
     // visible interval are meaningful when trimming or splitting an edit.
-    fn sample(&self, frame: f64) -> f32 {
+    pub(super) fn sample(&self, frame: f64) -> f32 {
         let keys = match self {
             Self::Constant(value) => return *value as f32,
             Self::Keys(keys) => keys,
@@ -212,6 +222,9 @@ impl Channel {
 pub(crate) struct Transform(BTreeMap<Channel, Curve>);
 
 impl Transform {
+    pub(super) fn has_opacity(&self) -> bool {
+        self.0.contains_key(&Channel::Opacity)
+    }
     pub(crate) fn validate(&self, duration: u32) -> Result<()> {
         ensure!(duration > 0, "transform requires a nonempty clip");
         for (&channel, curve) in &self.0 {

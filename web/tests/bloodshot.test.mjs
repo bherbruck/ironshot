@@ -1,0 +1,213 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+
+const source = ["timeline", "audio", "plate", "sequence", "bloodshot", "film"]
+  .map((name) => readFileSync(new URL("../" + name + ".js", import.meta.url), "utf8"))
+  .join("\n");
+const { FilmProject, ViewerProject, PlateAsset } = runInNewContext(
+  source + "\n({FilmProject,ViewerProject,PlateAsset})",
+  { Blob, TextEncoder, TextDecoder },
+);
+// The browser integration test exercises real decoders. Node uses the
+// original media bytes but stands in for the browser's metadata callback.
+PlateAsset.prototype.decoder = async function () {
+  const bytes = Buffer.from(this.bytes);
+  const mvhd = bytes.indexOf("mvhd");
+  const source = this.video
+    ? {
+        videoWidth: 960,
+        videoHeight: 540,
+        duration: bytes.readUInt32BE(mvhd + 20) / bytes.readUInt32BE(mvhd + 16),
+      }
+    : { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+  return {
+    source,
+    close() {},
+  };
+};
+const output = {
+  backend: "cpu",
+  quality: "0",
+  format: "webm",
+  resolution: "0",
+  frameStep: "1",
+  animationSamples: "0",
+  gifSize: "320",
+  movieSize: "320",
+};
+const example = (name) =>
+  readFileSync(new URL("../../examples/bloodshot/" + name, import.meta.url));
+const edit = JSON.parse(example("edit.json"));
+const file = (name, data) => ({ name, size: data.length, arrayBuffer: async () => data });
+const files = ["airflow.mp4", "coupling.mp4", "openpbr.png"].map((name) =>
+  file(name, example(name)),
+);
+const read = (doc, assets = files) =>
+  FilmProject.read(
+    [{ name: "edit.json", size: 4096, text: async () => JSON.stringify(doc) }, ...assets],
+    output,
+  );
+const exportFilm = (seq) => JSON.parse(new TextDecoder().decode(FilmProject.write(seq).bytes));
+const pack = async (project) =>
+  ViewerProject.unpack(
+    ViewerProject.packSequence(project, project.sequence, project.edit, project.soundtrack),
+  );
+const plain = (obj) => JSON.parse(JSON.stringify(obj));
+
+test("the shipped Bloodshot edit resolves real media, markers and fractional source clocks", async () => {
+  const project = await read(edit);
+  const reopened = await pack(project);
+  const native = exportFilm(reopened.sequence);
+  const imported = await read(native);
+  for (const { sequence } of [project, reopened, imported]) {
+    assert.equal(sequence.length, 216);
+    assert.deepEqual(plain(sequence.meta.size), [960, 540]);
+    assert.deepEqual(plain(sequence.meta.markers), {
+      assembly: 0,
+      finish: 98,
+      fan: 144,
+      last: 215,
+    });
+    assert.equal(sequence.clock.toString(), "30000/1001");
+    assert.equal(sequence.tracks.length, 4);
+    assert.equal(sequence.items[0].plate.asset.hex, "#091225");
+    assert.equal(sequence.items[1].plate.frameTime(2), (12 * 1001) / 30000);
+    assert.equal(sequence.sample(90).layers[2].opacity, 0.5);
+    assert.equal(sequence.sample(90).layers[1].shot.plate.asset.name, "coupling.mp4");
+    assert.equal(sequence.sample(143).layers[2].shot.plate.asset.name, "airflow.mp4");
+    assert.equal(sequence.sample(215).layers[1].opacity, 1 / 9);
+  }
+  assert.deepEqual(plain(reopened.sequence.items.map((x) => x.name)), [
+    "studio",
+    "explode",
+    "rings",
+    "blades",
+  ]);
+  assert.deepEqual(native.tracks[1][0].plate_clock, {
+    first: 9,
+    speed: [3, 2],
+    rate: [30000, 1001],
+  });
+  assert.equal(FilmProject.write(reopened.sequence).assets.size, 3);
+  assert.equal(native.frame_locked, true);
+});
+
+test("solid-only edits round-trip without a dummy file and retain cropped alpha", async () => {
+  const project = await read(
+    {
+      ...edit,
+      media: { bg: { type: "solid", color: "#34567880" } },
+      markers: {},
+      clips: [{ ...edit.clips[0], src: "bg", track: 8, rect: [48, 54, 480, 270] }],
+    },
+    [],
+  );
+  const { sequence } = await pack(project);
+  const plate = sequence.items[0].plate;
+  assert.equal(plate.asset.hex, "#345678");
+  assert.equal(plate.asset.solid[3], 128 / 255);
+  const doc = exportFilm(sequence);
+  assert.deepEqual(doc.tracks[0][0].plate_rect, [0.05, 0.1, 0.5, 0.5]);
+  assert.equal(doc.tracks[0][0].fit, "stretch");
+  assert.equal(FilmProject.write(sequence).assets.size, 0);
+});
+
+test("reverse and hold clocks stay exact, WAV tails extend the visible range", async () => {
+  const wav = Buffer.alloc(16044);
+  Buffer.from(
+    "52494646a43e000057415645666d74201000000001000100401f0000803e00000200100064617461803e0000",
+    "hex",
+  ).copy(wav);
+  const doc = {
+    ...edit,
+    rate: 24,
+    media: { ...edit.media, wav: "s.wav" },
+    markers: {},
+    clips: [
+      { ...edit.clips[1], id: "rev", track: 4, duration: 12, in: 26, speed: "-3/2", audio: false },
+      {
+        ...edit.clips[1],
+        id: "still",
+        track: 4,
+        in: 40,
+        at: 12,
+        duration: 6,
+        speed: 0,
+        audio: false,
+      },
+      { id: "sound", track: 5, at: 5, src: "wav", duration: 20, in: 2, speed: "1/2", gain_db: -3 },
+    ],
+  };
+  const project = await pack(await read(doc, [...files, file("s.wav", wav)]));
+  const { sequence, soundtrack } = project;
+  assert.equal(sequence.length, 25);
+  assert.equal(sequence.items[0].plate.frameTime(6), 17 / 24);
+  assert.equal(sequence.items[1].plate.frameTime(5), 40 / 24);
+  assert.equal(sequence.items[2].plate.asset.solid[3], 0);
+  assert.equal(soundtrack.clips[0].gain_db, -3);
+  assert.deepEqual(plain(soundtrack.clips[0].keys), [
+    [0, 2 / 24],
+    [20, 0.5],
+  ]);
+});
+
+test("a negative-origin image sequence preserves exact picture order and relative paths", async () => {
+  const media = {
+    series: {
+      type: "image_sequence",
+      rate: "24000/1001",
+      pattern: "plates/p_%03d.png",
+      count: 3,
+      frame_origin: -1,
+    },
+  };
+  const clip = {
+    id: "plates",
+    src: "series",
+    at: 0,
+    track: 1,
+    in: 1,
+    duration: 2,
+    clock: "pictures",
+  };
+  const names = ["p_-01.png", "p_000.png", "p_001.png"];
+  const assets = names.map((n) => file(n, example("openpbr.png")));
+  const doc = { ...edit, markers: {}, media, clips: [clip] };
+  const project = await pack(await read(doc, assets));
+  const plate = project.sequence.items[0].plate;
+  assert.equal(plate.asset.frames.length, 3);
+  assert.equal(plate.frameTime(0), 1001 / 24000);
+  assert.equal(plate.frameTime(1), 2002 / 24000);
+  const spec = exportFilm(project.sequence).tracks[0][0];
+  assert.deepEqual(spec.plate_files, names);
+  assert.deepEqual(spec.plate_rate, [24000, 1001]);
+  assert.deepEqual(spec.plate_clock.rate, [24000, 1001]);
+  await assert.rejects(read(doc, assets.slice(0, 2)), /Missing plate/);
+  await assert.rejects(read({ ...doc, clips: [{ ...clip, duration: 3 }] }, assets), /ends at/);
+});
+
+test("unsupported v1 fields, unresolved files and invalid source spans fail before replacing the edit", async () => {
+  await assert.rejects(read(edit, []), /explode.*Missing plate coupling.mp4/);
+  await assert.rejects(read({ ...edit, markers: { here: { clip: "unknown" } } }), /anchor/);
+  await assert.rejects(read({ ...edit, events: [{}] }), /events/);
+  for (const [patch, message] of [
+    [{ speed: -1 }, /audio:false/],
+    [{ speed: "3/0" }, /denominator/],
+    [{ audio: true }, /Embedded movie audio/],
+    [{ duration: 200 }, /source range/],
+    [{ speed: -1, audio: false }, /source range/],
+    [{ track: 0 }, /Overlapping/],
+    [{ effects: [{ type: "blur" }] }, /effects/],
+    [{ clock: "pictures" }, /Picture-index/],
+    [{ transform: { scale: 2 } }, /transform/],
+    [{ blend: "multiply" }, /Blend mode/],
+    [{ rect: [0, 0, 0, 2] }, /rectangle/],
+    [{ src: "missing" }, /Unknown media/],
+  ]) {
+    const doc = structuredClone(edit);
+    Object.assign(doc.clips[1], patch);
+    await assert.rejects(read(doc), message);
+  }
+});

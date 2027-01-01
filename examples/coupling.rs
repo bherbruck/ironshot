@@ -67,8 +67,14 @@ fn pose(scene: &mut Scene, home: &[(Product, Mat4)], frame: u32) -> [GltfCamera;
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let (Some(input), Some(output)) = (args.next(), args.next()) else {
-        bail!("usage: coupling coupling.step coupling.glb")
+        bail!("usage: coupling coupling.step coupling.glb [--iridescent]")
     };
+    let coated = match args.next() {
+        None => false,
+        Some(arg) if arg == "--iridescent" => true,
+        _ => bail!("expected --iridescent or no flag"),
+    };
+    ensure!(args.next().is_none(), "unexpected argument");
     ensure!(input != output, "choose a separate GLB file");
     let model = StepOptions {
         angular_deflection_rad: 8_f64.to_radians(),
@@ -103,6 +109,20 @@ fn main() -> Result<()> {
         instance.material.albedo = albedo;
         instance.material.metallic = metallic;
         instance.material.roughness = roughness;
+        if coated && matches!(product, Product::Drive | Product::Output | Product::Screw) {
+            let thickness = match product {
+                Product::Drive => 320.,
+                Product::Output => 435.,
+                _ => 215.,
+            };
+            instance.material.albedo = vec3(0.21, 0.23, 0.27);
+            instance.material.iridescence = Some(ironshot::shading::Iridescence {
+                factor: 1.,
+                ior: 2.25,
+                minimum_nm: thickness,
+                maximum_nm: thickness,
+            });
+        }
         home.push((product, instance.transform));
     }
     let cameras = pose(&mut scene, &home, 0);

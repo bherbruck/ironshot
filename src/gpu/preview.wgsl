@@ -13,6 +13,7 @@ struct Object {
     model: mat4x4f,
     normal: mat4x4f,
     material: Material,
+    iridescence: vec4f,
     keys: vec4u,
 }
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -96,6 +97,7 @@ fn surface(v: Vertex, test_alpha:bool) -> vec4f {
     var m = obj.material;
     var transmission = bitcast<f32>(obj.keys.w);
     var texture_alpha=1.;
+    var film_maps = vec2u(0u);
     let maps = obj.keys.y;
     if maps != 0u {
         let base=sample_rgba(atlas[maps],v.uv,true);
@@ -106,6 +108,7 @@ fn surface(v: Vertex, test_alpha:bool) -> vec4f {
         m.albedo *= vec4f(albedo, mr.b);
         m.emission *= vec4f(emission, mr.g);
         transmission *= sample_map(atlas[maps+3u], v.uv, false).r;
+        film_maps = vec2u(atlas[maps+6u], atlas[maps+7u]);
         let normal_map = atlas[maps+4u];
         if normal_map != 0u {
             n = surface_normal(n, v, dx, dy, du, dv, normal_map, bitcast<f32>(atlas[maps+5u]));
@@ -113,7 +116,8 @@ fn surface(v: Vertex, test_alpha:bool) -> vec4f {
     }
     var opacity=1.;
     if test_alpha { opacity=coverage(obj.normal[3].xy,texture_alpha); }
-    return vec4f(shade(m,n,view,transmission,v.world),opacity);
+    let layer = sample_film_maps(obj.iridescence, film_maps, v.uv);
+    return vec4f(shade(m,n,view,transmission,v.world,layer),opacity);
 }
 
 @fragment fn fragment(v:Vertex)->Fragment {

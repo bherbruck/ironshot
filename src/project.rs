@@ -1,4 +1,5 @@
 //! Frame-indexed assembly edits with camera and lens motion per layer.
+pub(crate) mod masks;
 mod motion;
 use super::{Args, Backend, Finish, Set, Shot, plate, setup};
 use anyhow::{Context, Result, ensure};
@@ -19,6 +20,11 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
+    #[serde(default)]
+    groups: std::collections::BTreeMap<String, plate::groups::Group>,
+    group_canvas: Option<[u32; 2]>,
+    #[serde(default)]
+    luts: std::collections::BTreeMap<String, PathBuf>,
     #[serde(default)]
     compositions: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default)]
@@ -50,6 +56,12 @@ struct Landmark {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
+    matte_source: Option<String>,
+    #[serde(default)]
+    matte_visible: bool,
+    track_matte: Option<masks::Mask>,
+    parent: Option<String>,
+    generator: Option<serde_json::Value>,
     demo: Option<Demo>,
     transition: Option<Transition>,
     #[serde(default)]
@@ -78,6 +90,7 @@ struct Spec {
     solid: Option<[f32; 4]>,
     composition: Option<String>,
     plate_clock: Option<plate::Clock>,
+    plate_ramp: Option<serde_json::Value>,
     plate_canvas: Option<[u32; 2]>,
     transform: Option<plate::Transform>,
     fit_align: Option<plate::FitAlign>,
@@ -128,6 +141,9 @@ struct SceneSource {
 }
 
 pub(super) struct Edit {
+    masks: masks::Masks,
+    groups: plate::groups::Groups,
+    parents: Vec<Option<usize>>,
     pub rate: FrameRate,
     pub sound: Vec<Vec<super::sound::Strip>>,
     pub mix: Option<super::sound::Mix>,
@@ -167,11 +183,16 @@ impl Edit {
         let args = &settings;
         let mut timeline = Timeline::default();
         let mut sources = Vec::new();
+        let mut parents = Vec::new();
+        let mut masks = masks::Masks::default();
+        let mut spans = Vec::new();
+        let groups = plate::groups::Groups::build(file.groups, file.group_canvas)?;
+        let luts = plate::load_luts(path.parent().unwrap_or(Path::new(".")), file.luts)?;
         let mut end = 0;
         for clips in file.tracks {
             let mut track = Track::default();
             let mut previous_end = 0;
-            for s in clips {
+            for mut s in clips {
                 ensure!(
                     s.start < s.end && s.end <= 1_000_000,
                     "invalid start or end at shot {}",
@@ -219,6 +240,14 @@ impl Edit {
                             .push((rate.time((s.start + i).into()) - clip.span.start, time));
                     }
                 }
+                let parent = groups.id(s.parent.as_deref())?;
+                let visible = masks.bind(
+                    &mut clip,
+                    s.matte_source.take(),
+                    s.matte_visible,
+                    s.track_matte.take(),
+                    groups.owner(parent),
+                )?;
                 if let Some(effect) = s.transition {
                     ensure!(
                         matches!(effect, Transition::Cut) == (s.start >= previous_end),
@@ -231,8 +260,13 @@ impl Edit {
                 .with_context(|| format!("shot {}", sources.len()))?;
                 previous_end = s.end;
                 let base = path.parent().unwrap_or(Path::new("."));
+
+                parents.push(parent);
+                if visible {
+                    spans.push((s.start, s.end, timeline.tracks.len(), groups.owner(parent)));
+                }
                 sources.push(
-                    Source::new(s, base, args, aspect, source_span, &children)
+                    Source::new(s, base, args, aspect, source_span, &children, &luts)
                         .with_context(|| format!("preparing shot {}", sources.len()))?,
                 );
             }
@@ -257,12 +291,17 @@ impl Edit {
             None if sources.iter().any(|s| matches!(s, Source::Plate(_))) => ToneMap::Clip,
             None => lighting.tone_map,
         };
+        masks.check()?;
+        plate::groups::validate_order(&spans)?;
         ensure!(args.at < end, "requested frame is outside the project");
         Ok(Self {
             rate,
+            masks,
             sound: file.sound,
             mix: file.mix,
             timeline,
+            groups,
+            parents,
             frame_locked: file.frame_locked,
             sources,
             active_plates: vec![],
@@ -283,15 +322,20 @@ impl Edit {
         let mut failure = None;
         let previous = std::mem::take(&mut self.active_plates);
         let (width, height) = (target.width(), target.height());
-        let status = self.timeline.composite(
-            if self.frame_locked {
-                self.rate.time(index)
-            } else {
-                time
-            },
+        let frame = time.as_secs_f64() * self.rate.as_f64();
+        let mut coverage = std::collections::BTreeMap::new();
+        let now = if self.frame_locked {
+            self.rate.time(index)
+        } else {
+            time
+        };
+        let status = self.timeline.composite_grouped(
+            now,
             target,
             &self.lighting,
-            |idx, position| {
+            |idx| self.groups.owner(self.parents[idx]),
+            |id, layer| self.groups.finish(id, frame, layer),
+            |idx, position, backdrop| {
                 let result = match &mut self.sources[idx] {
                     Source::Scene(scene) => scene.render(
                         renderer,
@@ -307,11 +351,30 @@ impl Edit {
                             renderer,
                             index,
                             position,
-                            time.as_secs_f64() * self.rate.as_f64(),
-                            [width, height],
+                            frame,
+                            backdrop,
+                            self.groups.inner(self.parents[idx], frame, [width, height]),
                         )
                     }
                 };
+                let result = result.and_then(|image| {
+                    self.masks
+                        .apply(idx, image, now, &mut coverage, |source, at| {
+                            let Source::Plate(plate) = &mut self.sources[source] else {
+                                anyhow::bail!("expected plate matte")
+                            };
+                            self.active_plates.push(source);
+                            plate.render(
+                                renderer,
+                                index,
+                                at,
+                                frame,
+                                backdrop,
+                                self.groups
+                                    .inner(self.parents[source], frame, [width, height]),
+                            )
+                        })
+                });
                 match result {
                     Ok(frame) => Some(frame),
                     Err(e) => {
@@ -345,14 +408,17 @@ impl Source {
         aspect: f32,
         duration: Duration,
         children: &plate::Children,
+        luts: &plate::Luts,
     ) -> Result<Self> {
-        if s.composition.is_some()
+        if s.generator.is_some()
+            || s.composition.is_some()
             || s.plate.is_some()
             || s.solid.is_some()
             || s.plate_files.is_some()
         {
             ensure!(
                 [
+                    s.generator.is_some(),
                     s.plate.is_some(),
                     s.solid.is_some(),
                     s.plate_files.is_some(),
@@ -410,11 +476,17 @@ impl Source {
                 })
                 .transpose()?;
             let settings = plate::Settings {
+                generator: s
+                    .generator
+                    .map(|spec| plate::Generator::new(spec, base))
+                    .transpose()?,
+                luts: luts.clone(),
                 child,
                 transform: s.transform,
                 fit_align: s.fit_align,
                 canvas: s.plate_canvas,
                 clock: s.plate_clock,
+                ramp: s.plate_ramp,
                 effects: s.effects,
                 span: s.start..s.end,
                 relight: s.relight,

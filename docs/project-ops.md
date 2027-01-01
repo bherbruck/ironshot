@@ -52,6 +52,8 @@ validated together at the end, so two clips can exchange positions.
 | `roll` | Move the shared edge of adjacent `left` and `right` clips by `delta`. |
 | `slide` | Move `id` by `delta`, adjusting both contiguous neighbors while preserving the center clip's duration and source. |
 | `marker` | Specify `name` and either a fixed `at` or a `clip` with optional `edge` (`start` or `end`) and signed `offset`. |
+| `group` | Create or replace the complete [group](groups.md) object in `group` under `id`. Set a clip's `parent` with a separate `set` operation. |
+| `ungroup` | Remove the named group by `id`. Detach or redirect references in the same edit list. Use `null` in `set.fields` to detach a clip's parent or matte. |
 | `unmarker` | Remove `name`. |
 | `media` | Set `id` to a local `path`, a linked child with `type:"comp"` and `path`, or an image/EXR sequence `source`. |
 | `generate` | Set `id` to a supported generator `source`, such as a solid. |

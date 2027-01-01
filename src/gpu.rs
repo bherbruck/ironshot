@@ -4,9 +4,10 @@
 //! with [GpuRenderer::encode], then submit the encoder through the same queue.
 //! Native hosts can also render headless into a CPU-readable [crate::Frame].
 //!
-//! The preview applies all five [crate::texture::TextureSet] maps, including
-//! tangent-space normals. Transmission approximates a pane against the
-//! backdrop. Use the path tracer for refracted geometry and absorption.
+//! The preview applies base color, metallic-roughness, emission, transmission,
+//! tangent-space normal and both iridescence maps in [crate::texture::TextureSet].
+//! Transmission approximates a pane against the backdrop. Use the path
+//! tracer for refracted geometry and absorption.
 //! Visible maps and UV streams must fit one storage buffer binding. Count
 //! four bytes per texel of each distinct image, sampler descriptors, and
 //! eight bytes per textured triangle corner (24 with authored tangents).

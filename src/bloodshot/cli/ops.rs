@@ -46,6 +46,19 @@ pub(crate) struct Apply {
 // Bloodshot revisions hash sorted, compact, ASCII JSON. In particular,
 // non-BMP text uses surrogate pairs and small exponents have two digits.
 struct Canonical;
+
+pub(super) fn commit(file: PathBuf, ops: Vec<Value>, output: PathBuf) -> Result<()> {
+    Apply {
+        file,
+        ops: serde_json::to_string(&ops)?,
+        output: Some(output),
+        with_undo: false,
+        dry_run: false,
+        compact: true,
+        base: None,
+    }
+    .run()
+}
 impl serde_json::ser::Formatter for Canonical {
     fn write_string_fragment<W: ?Sized + Write>(
         &mut self,
@@ -118,6 +131,13 @@ fn operations(arg: &str) -> Result<Vec<Value>> {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Op {
+    Group {
+        id: String,
+        group: Value,
+    },
+    Ungroup {
+        id: String,
+    },
     Add {
         clip: Value,
     },
@@ -210,6 +230,7 @@ enum Op {
         clip_keys: Option<BTreeMap<String, Value>>,
         marker_keys: Option<BTreeMap<String, Value>>,
         marker_map: Option<bool>,
+        group_map: Option<bool>,
     },
 }
 
@@ -271,7 +292,16 @@ fn retime(c: &mut Value, head: i64, tail: i64) -> Result<()> {
         "clip {}: fractional 'in' at this speed",
         id(c)
     );
-    source_shift(c, ticks / i128::from(d))?;
+    if let Some(ramp) = c.get_mut("ramp") {
+        let offset = ramp["offset"]
+            .as_i64()
+            .unwrap_or_default()
+            .checked_add(head)
+            .context("ramp offset overflow")?;
+        ramp["offset"] = json!(u32::try_from(offset).context("trim before ramp start")?);
+    } else {
+        source_shift(c, ticks / i128::from(d))?;
+    }
 
     // Keep keys outside the visible interval, including the easing on the
     // outgoing segment. Inserting interpolated endpoint keys changes curves.
@@ -291,6 +321,9 @@ fn retime(c: &mut Value, head: i64, tail: i64) -> Result<()> {
         }
         Ok(false)
     };
+    if let Some(gain) = c.get_mut("gain_db") {
+        multi |= shift(gain)?;
+    }
     if let Some(transform) = c.get_mut("transform") {
         for curve in transform
             .as_object_mut()
@@ -387,6 +420,13 @@ impl Project {
     }
 
     fn split(&mut self, index: usize, cut: i64, name: &str) -> Result<()> {
+        ensure!(
+            !self
+                .clips
+                .iter()
+                .any(|c| c["matte"]["clip"] == self.clips[index]["id"]),
+            "unlink matte consumers before splitting the source"
+        );
         self.fresh(name)?;
         let mut right = self.duplicate(index)?;
         let left = &mut self.clips[index];
@@ -535,6 +575,7 @@ impl Project {
                         clip_keys,
                         marker_keys,
                         marker_map,
+                        group_map,
                     } => {
                         ensure!(
                             guarded && i + 1 == count,
@@ -544,7 +585,8 @@ impl Project {
                             clip_order.is_some()
                                 || clip_keys.is_some()
                                 || marker_keys.is_some()
-                                || marker_map.is_some(),
+                                || marker_map.is_some()
+                                || group_map.is_some(),
                             "empty delta"
                         );
                         if let Some(order) = clip_order {
@@ -585,6 +627,21 @@ impl Project {
                                 .and_then(|m| m.get_mut(&name))
                                 .context("unknown marker")?;
                             restore_keys(marker, fields, true)?;
+                        }
+                        if let Some(create) = group_map {
+                            if create {
+                                ensure!(
+                                    self.settings.insert("groups".into(), json!({})).is_none(),
+                                    "groups already present"
+                                );
+                            } else {
+                                ensure!(
+                                    self.settings
+                                        .remove("groups")
+                                        .is_some_and(|v| v == json!({})),
+                                    "group_map requires an empty map"
+                                );
+                            }
                         }
                         if let Some(create) = marker_map {
                             ensure!(
@@ -666,11 +723,19 @@ impl Project {
                     "set requires fields other than id"
                 );
                 ensure!(
-                    fields.values().all(|v| !v.is_null()),
+                    fields
+                        .iter()
+                        .all(|(k, v)| !v.is_null() || matches!(k.as_str(), "matte" | "parent")),
                     "set requires explicit clip field values"
                 );
                 let c = &mut self.clips[index];
-                c.as_object_mut().unwrap().extend(fields);
+                for (key, value) in fields {
+                    if value.is_null() {
+                        c.as_object_mut().unwrap().remove(&key);
+                    } else {
+                        c[key] = value;
+                    }
+                }
                 check_clip(c)?;
             }
             Op::Split { id, at, new_id } => self.split(self.find(&id)?, at.into(), &new_id)?,
@@ -784,6 +849,23 @@ impl Project {
                     _ => bail!("media requires path, comp link, or sequence source"),
                 };
                 self.media.insert(id, value);
+            }
+            Op::Group { id, group } => {
+                identifier(&id)?;
+                ensure!(group.is_object(), "group requires an object");
+                self.settings
+                    .entry("groups".to_owned())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .context("invalid groups")?
+                    .insert(id, group);
+            }
+            Op::Ungroup { id } => {
+                self.settings
+                    .get_mut("groups")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|g| g.remove(&id))
+                    .context("unknown group")?;
             }
             Op::Generate { id, source } => {
                 identifier(&id)?;
@@ -943,6 +1025,28 @@ impl Project {
     fn inverse(&self, next: &Self, revision: &str) -> Result<Vec<Value>> {
         let mut undo = vec![json!({"op":"guard","revision":revision})];
         let mut delta = json!({"op":"delta"});
+        let empty = serde_json::Map::new();
+        let a = self
+            .settings
+            .get("groups")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let b = next
+            .settings
+            .get("groups")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        for name in b.keys().filter(|name| !a.contains_key(*name)) {
+            undo.push(json!({"op":"ungroup","id":name}));
+        }
+        for (name, value) in a {
+            if Some(value) != b.get(name) {
+                undo.push(json!({"op":"group","id":name,"group":value}));
+            }
+        }
+        if !self.settings.contains_key("groups") && next.settings.contains_key("groups") {
+            delta["group_map"] = json!(false);
+        }
         if self.settings.get("shutter_deg") != next.settings.get("shutter_deg")
             || self.settings.get("shutter_samples") != next.settings.get("shutter_samples")
         {
@@ -1071,6 +1175,8 @@ impl Project {
                 change(asset)?;
             } else if asset["type"] == "comp" {
                 change(&mut asset["path"])?;
+            } else if crate::plate::custom_font(asset).is_some() {
+                change(&mut asset["font"])?;
             } else if matches!(
                 asset["type"].as_str(),
                 Some("image_sequence" | "exr_sequence")

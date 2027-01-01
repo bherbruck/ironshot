@@ -71,7 +71,7 @@ cargo run --release --no-default-features --features import --example gltf_scene
 | [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy) | Strength controls the GGX stretch. Rotation acts in the first usable triangle’s tangent frame. The loader accounts for tangent handedness, mirrored nodes and animation. Each primitive has one world-space axis, so curved UV islands are approximate. |
 | [Specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular) | On opaque materials, select a dielectric index that matches the normal-incidence reflection strength. Optional colored reflections use linear luminance. This approximation changes the angular response. Transmitting materials retain their physical index of refraction. |
 | Transmission, IOR, volume | Transmission factor and red channel, refractive index, thickness factor and green channel, and Beer–Lambert absorption. |
-| [Iridescence](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_iridescence) | CPU reflection and transmission through a dielectric film. GLB export includes the strength, index, thickness range and both maps. GPU rendering uses the underlying material. |
+| [Iridescence](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_iridescence) | CPU and GPU reflection and transmission through a dielectric film. GLB export includes the strength, index, thickness range and both maps. |
 | [Dispersion](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_dispersion) | For transmitting glass with IOR above one, both path tracers use Abbe number `20 / dispersion`. Zero disables separation. Strengths beyond the tracer’s stable Cauchy range return an error. Rasterization uses the reference index. |
 | Emissive strength | Multiplies linear emission before applying the emissive map. |
 
@@ -108,15 +108,19 @@ transforms and sampling modes. Replacing `TextureSet::transmission` resets
 these bindings. Existing exhaustive `Material` literals need
 `iridescence: None` to retain their previous appearance.
 
-The CPU tracer evaluates polarized interference at three representative RGB
-wavelengths. It approximates a metal's optical index separately per channel
-from its normal-incidence color. For glass, reflection and transmission use
-complementary RGB weights. At nested interfaces the model uses the relative
-index with an air-side film approximation. The CPU rasterizer includes film
-color on direct, studio and HDR reflections and approximates transmission
-against the backdrop. The GPU preview and GPU tracer retain the underlying
-glTF material response without this film. An explicit OpenPBR override uses
-its own layer settings.
+CPU and GPU renderers evaluate polarized interference at three representative
+RGB wavelengths. They approximate a metal's optical index separately per channel
+from its normal-incidence color. On glass the path tracers use complementary RGB
+weights for reflection and transmission. At nested interfaces the model uses
+the relative index with an air-side film approximation. OpenPBR and fibre
+bindings replace the glTF material response with their own scattering models.
+
+The CPU rasterizer and the native and browser WebGPU previews apply film
+color to direct and studio reflections and approximate transmission against
+the backdrop. The CPU rasterizer also applies it to HDR environment
+reflections. WebGPU previews share the two map samplers between instances of
+the same texture set. Editing the factor, film index or thickness endpoints
+on one instance leaves the shared texture data intact.
 
 ## Textured glass
 

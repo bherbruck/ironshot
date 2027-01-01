@@ -79,7 +79,84 @@ class PlateAsset {
     throw Error("Invalid or truncated image header in " + this.name + ".");
   }
 
-  constructor(name, bytes) {
+  static color(text) {
+    if (typeof text !== "string" || !/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(text))
+      throw Error("Use #RRGGBB or #RRGGBBAA for a solid.");
+    return [1, 3, 5, 7].map((i) => {
+      const c = parseInt(text.slice(i, i + 2) || "ff", 16) / 255;
+      if (i === 7) return c;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+  }
+
+  get hex() {
+    return (
+      "#" +
+      this.solid
+        .slice(0, 3)
+        .map((c) => {
+          const encoded = c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055;
+          return Math.round(255 * encoded)
+            .toString(16)
+            .padStart(2, "0");
+        })
+        .join("")
+    );
+  }
+
+  static solid(color) {
+    return new PlateAsset("Solid", new Uint8Array(), color);
+  }
+  static series(files, clock) {
+    const first = files[0];
+    if (
+      !(first instanceof PlateAsset) ||
+      !files.length ||
+      files.length > 256 ||
+      files.some(
+        (f) =>
+          !(f instanceof PlateAsset) ||
+          f.solid ||
+          f.video ||
+          f.width !== first.width ||
+          f.height !== first.height ||
+          f.linear !== first.linear,
+      )
+    )
+      throw Error("Use up to 256 matching stills with the same dimensions and color format.");
+    const asset = new PlateAsset(first.name, first.bytes);
+    Object.assign(asset, {
+      frames: files,
+      video: true,
+      width: first.width,
+      height: first.height,
+      duration: clock.seconds(files.length),
+    });
+    if (first.linear) {
+      for (const field of ["groups", "channels"]) {
+        asset[field] = first[field].filter((pass) => files.every((f) => f[field].includes(pass)));
+      }
+      asset.defaultPass = asset.groups[0] ?? asset.channels[0];
+      if (asset.defaultPass == null) throw Error("Choose a sequence with a common EXR pass.");
+    }
+    return asset;
+  }
+
+  constructor(name, bytes, solid) {
+    if (solid != null) {
+      if (
+        !Array.isArray(solid) ||
+        solid.length !== 4 ||
+        !solid.every((x) => Number.isFinite(x) && x >= 0 && x <= 1)
+      )
+        throw Error("Use four linear RGBA values in [0, 1] for a solid.");
+      this.name = name;
+      this.bytes = bytes;
+      this.solid = solid;
+      this.width = this.height = 1;
+      this.video = false;
+      return;
+    }
     if (
       typeof name !== "string" ||
       name.length > 240 ||
@@ -87,7 +164,7 @@ class PlateAsset {
       !PlateAsset.accepts(name)
     )
       throw Error(
-        "Choose a PNG, JPEG, HDR, EXR, WebM, MP4, M4V or MOV plate. Numbered images need the native renderer.",
+        "Choose a PNG, JPEG, HDR, EXR, WebM, MP4, M4V or MOV plate. Import image sequences through film JSON.",
       );
     if (!bytes?.length || bytes.length > 64 << 20) throw Error("Choose a plate up to 64 MiB.");
     this.name = name;
@@ -190,7 +267,7 @@ class PlateAsset {
   }
 
   static async unpack(manifest, bytes) {
-    if (!Array.isArray(manifest) || !manifest.length || manifest.length > 32)
+    if (!Array.isArray(manifest) || !manifest.length || manifest.length > 256)
       throw Error("Invalid plate asset list.");
     let offset = 0;
     const assets = [];
@@ -211,7 +288,7 @@ class PlateClock {
   constructor(spec, length) {
     const { first, speed, rate } = spec;
     if (
-      Object.keys(spec).some((k) => !["first", "speed", "rate"].includes(k)) ||
+      Object.keys(spec).some((k) => !["first", "speed", "rate", "pictures"].includes(k)) ||
       !Number.isInteger(first) ||
       first < 0 ||
       first > 0xffffffff ||
@@ -225,6 +302,8 @@ class PlateClock {
       throw Error(
         "plate_clock needs a nonnegative first frame, a signed speed pair and a rate pair.",
       );
+    if (spec.pictures != null && spec.pictures !== false)
+      throw Error("Picture-index clocks require native rendering. Use time-based media.");
     this.clock = FrameRate.read({ rate });
     this.first = BigInt(first);
     this.step = BigInt(speed[0]);
@@ -262,7 +341,7 @@ class PlateClip {
       offset = 0,
       scale = 1,
       plate_exposure = 0,
-      fit = "contain",
+      fit = asset.solid ? "stretch" : "contain",
       position = [0.5, 0.5],
     } = settings;
     if (!["contain", "cover", "stretch"].includes(fit))
@@ -294,6 +373,8 @@ class PlateClip {
       (asset.linear !== "exr" || typeof pass !== "string" || !pass.length || pass.length > 255)
     )
       throw Error("Use a named EXR pass on an EXR plate.");
+    if (asset.frames && asset.duration !== this.plateClock.seconds(asset.frames.length))
+      asset = PlateAsset.series(asset.frames, this.plateClock);
     this.asset = asset;
     this.settings = {
       ...this.clock.fields(),
@@ -307,9 +388,36 @@ class PlateClip {
       position,
       plate_exposure,
     };
+    if (settings.plate_rect != null) {
+      const r = settings.plate_rect;
+      if (
+        !Array.isArray(r) ||
+        r.length !== 4 ||
+        !r.every(Number.isFinite) ||
+        r[2] <= 0 ||
+        r[3] <= 0
+      )
+        throw Error("Expected a finite plate rectangle with positive width and height.");
+      this.settings.plate_rect = r;
+    }
+    if (settings.plate_canvas != null) {
+      const size = settings.plate_canvas;
+      if (
+        !Array.isArray(size) ||
+        size.length !== 2 ||
+        !size.every((n) => Number.isInteger(n) && n > 0 && n <= 8192)
+      )
+        throw Error("Expected a two-dimensional plate canvas.");
+      this.settings.plate_canvas = size;
+    }
+    if (asset.solid)
+      this.plane = () => wasm_bindgen.LinearPlate.solid(Float32Array.from(asset.solid));
     if (asset.linear) {
       const selected = pass ?? asset.defaultPass;
-      this.plane = asset.plane(selected);
+      if (!asset.frames) this.plane = asset.plane(selected);
+      else if (!asset.groups.includes(selected) && !asset.channels.includes(selected))
+        throw Error("Choose a pass shared by every sequence frame.");
+      else for (const image of asset.frames) image.plane(selected);
       if (selected) this.settings.exr_pass = selected;
     }
     if (plate_keys) this.settings.plate_keys = plate_keys;
@@ -373,13 +481,19 @@ class PlateClip {
     const { first, last, rate } = shot;
     const { fit, scale, position, offset, keys, plate_keys, plate_clock } = this.settings;
     const spec = {
-      plate: reference(this.asset.name, this.asset.bytes),
+      ...(this.asset.solid
+        ? { solid: this.asset.solid }
+        : this.asset.frames
+          ? { plate_files: this.asset.frames.map((f) => reference(f.name, f.bytes)) }
+          : { plate: reference(this.asset.name, this.asset.bytes) }),
       fit,
       scale,
       position,
       ...this.plateClock.fields("plate_"),
     };
     if (this.settings.plate_exposure) spec.plate_exposure = this.settings.plate_exposure;
+    if (this.settings.plate_rect) spec.plate_rect = this.settings.plate_rect;
+    if (this.settings.plate_canvas) spec.plate_canvas = this.settings.plate_canvas;
     if (this.settings.exr_pass) spec.exr_pass = this.settings.exr_pass;
     if (plate_clock && !offset && !first && rate === 1) return { ...spec, plate_clock };
     if (
@@ -453,7 +567,21 @@ class PlatePool {
       if (!current()) return;
       // Linear sources stay in float storage on the Wasm side. Release each
       // inactive pass before loading the next shot, even across hard cuts.
-      const visible = new Set(plan.layers.map((layer) => layer.shot.plate?.plane));
+      const visible = new Set();
+      for (const layer of plan.layers) {
+        const plate = layer.shot.plate;
+        if (!plate) continue;
+        const { asset } = plate;
+        const time = plate.frameTime(layer.frame);
+        const image = asset.frames ? asset.frames[Math.round(time * plate.plateClock.fps)] : asset;
+        if (!image) throw Error("Frame outside the supplied image sequence.");
+        layer.source = image;
+        layer.time = time;
+        layer.decode =
+          plate.plane ??
+          (image.linear ? image.plane(plate.settings.exr_pass ?? asset.defaultPass) : null);
+        if (layer.decode) visible.add(layer.decode);
+      }
       for (const [decode, plane] of this.#linear) {
         if (visible.has(decode)) continue;
         plane.free();
@@ -463,13 +591,12 @@ class PlatePool {
         const plate = layer.shot.plate;
         if (!plate) continue;
         if (!current()) return;
-        if (plate.plane) {
-          if (!this.#linear.has(plate.plane)) this.#linear.set(plate.plane, plate.plane());
-          layer.media = this.#linear.get(plate.plane);
+        if (layer.decode) {
+          if (!this.#linear.has(layer.decode)) this.#linear.set(layer.decode, layer.decode());
+          layer.media = this.#linear.get(layer.decode);
           continue;
         }
-        const { asset } = plate;
-        layer.media = await this.#frame(asset, plate.frameTime(layer.frame), current);
+        layer.media = await this.#frame(layer.source, layer.source.video ? layer.time : 0, current);
       }
       if (current()) return plan;
     });

@@ -39,7 +39,7 @@ pub struct Material {
     /// Applies to transmitting solids with [Self::base_ior] above one.
     /// The rasterizer uses the reference index only.
     pub abbe: f32,
-    /// Optional glTF interference film below the clearcoat. CPU shading only.
+    /// Optional glTF interference film below the clearcoat.
     pub iridescence: Option<Iridescence>,
     /// Fraction of the surface covered by a dielectric coating.
     pub clearcoat: f32,

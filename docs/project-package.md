@@ -2,6 +2,8 @@
 
 An Ironshot package gathers a supported Bloodshot v1 edit or native film into a new directory. It contains a resolved native film and copies of the referenced media. The format is specific to Ironshot. Keep the entire directory together when moving it to another computer.
 
+Explicit local [font files](bloodshot-text.md) and [Cube lookup tables](bloodshot-effects.md) travel with their layers. Symbolic fonts such as `system` resolve on the receiving computer. For repeatable titles, use a file you have permission to redistribute.
+
 ```sh
 ironshot project package edit.json -o cut
 ironshot project verify-package cut

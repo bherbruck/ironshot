@@ -112,6 +112,10 @@ try {
     console.log(fallback ? "WebGPU disabled" : "Auto", mode);
     if (fallback || process.env.REQUIRE_GPU) assert.equal(mode, fallback ? "cpu" : "gpu");
     assert.equal(await page.textContent("#parts"), "56 parts");
+    await page.selectOption("#scene", "coated");
+    assert.equal(await page.textContent("#scene option:checked"), "F6 thin film");
+    assert.equal(await page.textContent("#parts"), "15 parts");
+    assert.equal(await page.inputValue("#gltfCamera"), "0");
     await page.selectOption("#scene", "coupling");
     assert.equal(await page.textContent("#parts"), "15 parts");
     assert.equal(await page.inputValue("#gltfCamera"), "0");

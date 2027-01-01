@@ -52,6 +52,8 @@ struct Hit {
 pub(super) struct Voice {
     source: usize,
     pan: Pan,
+    envelope: envelope::Envelope,
+    sample_origin: Option<i128>,
     fader: ironshot::master::mix::Fader,
     offset: usize,
     hits: Vec<Hit>,
@@ -60,6 +62,14 @@ pub(super) struct Voice {
 impl Voice {
     pub fn compile(strip: &Strip, source: usize, pcm: &[[f32; 2]], fps: FrameRate) -> Result<Self> {
         let pan = Pan::new(strip.pan)?;
+        let envelope = envelope::Envelope::new(strip, fps)?;
+        // A v1 sample offset selects an integer source sample at the clip
+        // in-point. Anchor once, then advance by one per output sample.
+        let sample_origin = strip.audio_offset_samples.map(|shift| {
+            let seconds = strip.offset + strip.keys.first().map_or(0., |key| key.1);
+            let source = (seconds * f64::from(RATE)).round_ties_even() as i64;
+            i128::from(source) + i128::from(shift) - i128::from(boundary(strip.start, fps))
+        });
         let fader = routing::strip_fader(strip, fps)?;
         let mut offset = (strip.offset * f64::from(RATE)).round() as usize;
         let Some(events) = &strip.triggers else {
@@ -70,14 +80,16 @@ impl Voice {
             return Ok(Self {
                 source,
                 pan,
+                envelope,
+                sample_origin,
                 fader,
                 offset,
                 hits: vec![],
             });
         };
         ensure!(
-            strip.keys.is_empty(),
-            "use keys or triggers on one sound strip"
+            strip.keys.is_empty() && strip.audio_offset_samples.is_none(),
+            "source keys and audio_offset_samples cannot combine with triggers"
         );
         ensure!(
             !events.is_empty() && events.len() <= 65_536,
@@ -131,19 +143,31 @@ impl Voice {
         Ok(Self {
             source,
             pan,
+            envelope,
+            sample_origin,
             fader,
             offset,
             hits,
         })
     }
 
-    pub fn read(&self, buffers: &[Vec<[f32; 2]>], index: u64, sample: Sample) -> [f32; 2] {
+    pub fn read(&self, buffers: &[Vec<[f32; 2]>], index: u64, mut sample: Sample) -> [f32; 2] {
+        sample.gain *= self.envelope.sample(index);
         self.fader
             .apply(index, self.play(&buffers[self.source], index, sample))
     }
 
     fn play(&self, samples: &[[f32; 2]], index: u64, sample: Sample) -> [f32; 2] {
         if self.hits.is_empty() {
+            if let Some(origin) = self.sample_origin {
+                let at = origin + i128::from(index);
+                let pair = usize::try_from(at)
+                    .ok()
+                    .and_then(|i| samples.get(i))
+                    .copied()
+                    .unwrap_or_default();
+                return self.pan.apply(pair.map(|x| x * sample.gain));
+            }
             return self.pan.apply(
                 Pcm {
                     samples,

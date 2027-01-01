@@ -75,7 +75,7 @@ fn punctual_in_scatter(point:vec3f,forward:vec3f,g:f32,extinction:vec3f)->vec3f 
 }
 
 struct BoundaryEvent {
-    direction:vec3f, factor:f32, transmitted:bool, pdf:f32, reflection:vec3f,
+    direction:vec3f, factor:vec3f, transmitted:bool, pdf:f32, reflection:vec3f,
 }
 
 fn masking(l:vec3f, slopes:vec2f)->f32 {
@@ -95,7 +95,14 @@ fn evaluate_transmission(b:Lobe,l:vec3f,eta:f32)->Evaluation {
     let lh=dot(l,h);
     if vh<=0. || lh>=0. {return Evaluation(vec3f(0.),0.);}
     let density=2.*distribution(h,b.slopes)*visibility(b.view,b.slopes);
-    let pdf=refraction_pdf(eta,vh,lh,density,boundary(saturate(vh),eta));
+    let plain=boundary(saturate(vh),eta);
+    // @film if film_active(base_film) {
+    // @film     let response=coated_boundary(saturate(vh),eta,plain);
+    // @film     let kernel=refraction_pdf(eta,vh,lh,density,0.);
+    // @film     let value=(1.-response.rgb)*(eta*eta*kernel*masking(l,b.slopes)/abs(l.z));
+    // @film     return Evaluation(value,kernel*(1.-response.w));
+    // @film }
+    let pdf=refraction_pdf(eta,vh,lh,density,plain);
     let value=eta*eta*pdf*masking(l,b.slopes)/abs(l.z);
     return Evaluation(vec3f(value),pdf);
 }
@@ -104,7 +111,13 @@ fn cross_boundary(b:Lobe,eta:f32,rough:bool,origin:vec3f,geo:vec3f,primary_entry
     var h=vec3f(0.,0.,1.);
     if rough {h=visible_normal(b.view,b.slopes,sample_disk());}
     let vh=saturate(dot(b.view,h));
-    let reflectance=boundary(vh,eta);
+    var reflectance=boundary(vh,eta);
+    var reflected_rgb=vec3f(reflectance);
+    // @film if film_active(base_film) {
+    // @film     let response=coated_boundary(vh,eta,reflectance);
+    // @film     reflectance=response.w;
+    // @film     reflected_rgb=response.rgb;
+    // @film }
     var transmitted=random()>=reflectance;
     var outgoing=reflect(-b.view,h);
     var pdf=0.;
@@ -117,7 +130,10 @@ fn cross_boundary(b:Lobe,eta:f32,rough:bool,origin:vec3f,geo:vec3f,primary_entry
     // when reflection escapes. This removes branch noise from bright cards
     // while retaining the original MIS weights for each microfacet normal.
     // With a reflected blocker, sample one branch as usual.
-    var factor=1.;
+    var factor=vec3f(1.);
+    // @film if film_active(base_film) && reflectance>0. && reflectance<1. {
+    // @film     factor=select(reflected_rgb/reflectance,(1.-reflected_rgb)/(1.-reflectance),transmitted);
+    // @film }
     var reflection=vec3f(0.);
     if primary_entry && reflectance>0. && reflectance<1. && outgoing.z>0. {
         let ray=Ray(origin,normalize(b.basis*outgoing));
@@ -125,15 +141,15 @@ fn cross_boundary(b:Lobe,eta:f32,rough:bool,origin:vec3f,geo:vec3f,primary_entry
             // The escaping Fresnel branch is a direct glossy path even
             // when its paired continuation refracts through the solid.
             // @capture let saved_weight=aov_weight;
-            // @capture aov_weight*=reflectance*select(1.,masking(outgoing,b.slopes),rough);
+            // @capture aov_weight*=reflected_rgb*select(1.,masking(outgoing,b.slopes),rough);
             let sky=environment(ray.d);
             let hdr=dome_escape(ray.d,pdf);
             let radiance=cards(ray,FAR,pdf,vec3f(0.))+sky+hdr;
             // @capture aov_light(0u,sky+hdr);
             // @capture aov_weight=saved_weight;
-            reflection=reflectance*radiance*select(1.,masking(outgoing,b.slopes),rough);
+            reflection=reflected_rgb*radiance*select(1.,masking(outgoing,b.slopes),rough);
             transmitted=true;
-            factor=1.-reflectance;
+            factor=1.-reflected_rgb;
         }
     }
     if transmitted {
@@ -143,7 +159,7 @@ fn cross_boundary(b:Lobe,eta:f32,rough:bool,origin:vec3f,geo:vec3f,primary_entry
     }
     if rough {factor*=masking(outgoing,b.slopes);}
     if (outgoing.z<=0. && !transmitted) || (outgoing.z>=0. && transmitted) {
-        factor=0.;
+        factor=vec3f(0.);
     }
     return BoundaryEvent(b.basis*outgoing,factor,transmitted,pdf,reflection);
 }

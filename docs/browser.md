@@ -31,7 +31,7 @@ The viewer starts paused at the first frame. Choose a scene and press Space to p
 | Studio | Change materials, lighting, environment strength, rotation, ground plane and exposure |
 | Save project | Download the current scene and its assets as a single `.ironshot` file |
 | Open project, Open file or drop | Restore a viewer project or open a local model |
-| Studio → Native film JSON | Open or save a command-line film, package its models and change sequence frame rate |
+| Studio → Film JSON · Bloodshot v1 | Open a Bloodshot edit or native film, package local media and change the frame rate |
 | Pick part | Select one visible instance to edit its finish |
 | HDR | Load a local Radiance panorama, up to 16 MiB and 4,194,304 pixels |
 | Quality | Choose 32, 128 or 512 paths per pixel, or turn refinement off |
@@ -66,7 +66,7 @@ Sequences use version 2 with the same header. JSON holds the source, edit state,
 
 Sequences containing audio without plates use version 3. An additional little-endian 32-bit length after the CRC brings the header to 32 bytes. The original WAV files follow the HDR section and participate in the checksum. The JSON manifest stores file sizes, names and each clip's reference into this pool. Copied clips share one file. **Saving includes the entire WAV file, even for trimmed clips.**
 
-Sequences with plates use version 4. A little-endian 32-bit plate byte count at offset 32 extends the header to 36 bytes. The preceding WAV count may be zero. The final section concatenates the original media files in the order listed in the JSON `plates` table. The payload checksum includes this section. Shared references reuse one copy of a file. **Projects and film ZIPs include complete original movies, including trimmed footage, audio tracks and metadata.**
+Sequences with file-backed plates use version 4. A little-endian 32-bit plate byte count at offset 32 extends the header to 36 bytes. The preceding WAV count may be zero. The final section concatenates the original media files in the order listed in the JSON `plates` table. The payload checksum includes this section. Image sequences hold ordered references to that table. Shared references reuse one copy of a file. Solids store linear RGBA in the JSON settings and need no media section. **Projects and film ZIPs include complete original movies, including trimmed footage, audio tracks and metadata.**
 
 ## Edit a sequence
 
@@ -78,7 +78,7 @@ Sequences with plates use version 4. A little-endian 32-bit plate byte count at 
 
 Choose **Edit source** to load the selected shot into the source editor. This replaces the current source. Change its camera keys, clip or look and press **Replace** to update the shot. Switching to **Source** alone returns to the previous source without loading the selected shot. Closing the panel also returns to Source.
 
-Sequences support up to eight picture tracks, 32 shots in total and 72,000 frames. The default is 24 fps. Change **Studio → Native film JSON → Sequence fps** to set the sequence clock without changing frame numbers. Preview and export evaluate the same absolute frame plan.
+Sequences support up to eight picture tracks, 32 shots in total and 72,000 frames. The default is 24 fps. Change **Studio → Film JSON · Bloodshot v1 → Sequence fps** to set the sequence clock without changing frame numbers. Preview and export evaluate the same absolute frame plan.
 
 Enter a whole number, a fraction such as `30000/1001`, or a decimal. Both **Sequence fps** and **Plate fps** accept rates from 1 to 240 fps. The shortcuts `23.976`, `29.97`, `47.952`, `59.94` and `119.88` select the exact NTSC ratios with denominator 1001. The field shows the reduced fraction after you press Enter. To specify exactly 29.97 instead, enter `2997/100`. A 30,000-frame sequence at `30000/1001` lasts 1,001 seconds at normal speed.
 
@@ -123,9 +123,21 @@ To automate a clip, click **Keys** in its audio row. Seek inside the clip, enter
 
 The viewer supports eight audio tracks, 32 sound clips, up to 32 MiB per file and 64 MiB of WAV data per sequence. Use mono or stereo PCM at 8–192 kHz with 8, 16, 24 or 32 bits per sample, or 32-bit floating-point WAV. For an audio movie over ten minutes use the native renderer.
 
+## Open a Bloodshot v1 edit
+
+1. Choose **Studio → Film JSON · Bloodshot v1 → Open film**. In [examples/bloodshot](../examples/bloodshot), select [edit.json](../examples/bloodshot/edit.json), `coupling.mp4`, `openpbr.png` and `airflow.mp4` together. You can also drop the four files on the page. This example requires a browser with H.264 playback. The example directory contains several projects, so select the four files individually.
+2. Use **Markers** to jump to **finish** at frame 98, **fan** at 144 or **last** at 215. The sequence contains 216 frames on four tracks at `30000/1001` fps. Marker anchors resolve to absolute frame numbers during import and stay fixed during subsequent edits.
+3. Select **explode**. **Source in** is 9 and **Source speed** is `3/2`. These values map local frames to the original movie clock. Use an integer or signed fraction, including 0 for a hold. The ordinary **In**, **Out** and **Speed** fields trim and retime the result. **Reset fit** removes an imported crop rectangle.
+4. Select **studio** to edit its solid color and alpha. **+ Solid** appends a new color clip. Use the Layers controls for opacity, stacking and fades. The preview fits the authored canvas into the window. PNG at **Project canvas** uses the project dimensions up to the eight-megapixel output budget.
+5. **Save project** embeds the media and editable settings in one local `.ironshot` file. **Save JSON** and **Film + assets ZIP** write the native Ironshot film format. Keep your original JSON to edit in Bloodshot.
+
+The browser accepts local PNG, JPEG, Radiance HDR, flat EXR, browser-decodable WebM, MP4, M4V and MOV, solid colors and WAV tracks. It can also open `image_sequence` and `exr_sequence` media with a `files` list or a `pattern` and `count`. Patterns accept `####`, `%d` and `%04d`, with an optional signed `frame_origin`. Supply up to 256 plate files in total. Frames in a sequence must share dimensions and color format. The `pictures` clock counts sequence frames at unit speed. Movie clips use the project time base. Set `audio` to false for a hold or reverse.
+
+Embedded movie sound stays muted. Add a separate WAV track for preview and Opus export. Explicit embedded audio, picture-indexed movies, linked compositions, transform curves, effects, alternate blend modes and multiple shutter samples require the [native importer](bloodshot.md). The browser reports the affected field or clip and keeps the current edit open if loading fails.
+
 ## Exchange films with the native CLI
 
-Open **Studio → Native film JSON** and choose **Open film**. Select the JSON, local models, plates and WAV files together. You can also drop those files onto the viewer. Try [showreel.json](../examples/showreel.json) on its own for a three-shot edit with camera motion and a dissolve.
+Open **Studio → Film JSON · Bloodshot v1** and choose **Open film**. Select the JSON, local models, plates and WAV files together. You can also drop those files onto the viewer. Try [showreel.json](../examples/showreel.json) on its own for a three-shot edit with camera motion and a dissolve.
 
 For models in subdirectories, **Open folder** resolves paths relative to the JSON within the selected directory. Select a folder containing one film JSON. In browsers without directory selection, select the JSON and all referenced models together by filename. Duplicate names require a directory selection. The viewer reads only selected local files and never fetches a URL. Embed glTF buffers and textures in each model. A missing file, unsupported edit or model error leaves the current project open.
 
@@ -148,7 +160,7 @@ WebM accepts output rates from 1 to 240 fps, subject to browser encoder support.
 - The viewer supports image-relative and world-relative camera angles, orthographic projection, zoom from 0.35 to 4.5, shifts up to 75% of the frame, roll up to 180°, aperture ratios through 0.12 and focus ratios from 0.1 to 2. Each shot supports 2,048 camera keys and 8,192 motion keys. A film can have up to 4 MiB of JSON and 64 MiB of model data.
 - Assembly finishes, ground planes, clip or AgX tone mapping and native strip, softbox and catalog studios transfer. Choose the **Native film** group in the lighting menu for the CLI rigs. Viewer strip lights map to the native strip rig. Viewer softbox and warm presets map to native softbox. Differences in lighting, display transforms and the stage at which layers are blended can change pixel values.
 
-Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots carry `plate`, `fit`, `scale` and `position`. Position and scale use fractions in JSON. Optional `plate_exposure` is in stops. Optional `exr_pass` selects a group or single channel by name. The film's `tone_map` can be `clip` or `agx`. Numbered image sequences, EXR relighting and matte selection, and tracking pins require native rendering.
+Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots use one of `plate`, `plate_files` or `solid`. Solid values are straight linear RGBA. Placement uses `fit`, `scale`, `position` and an optional `plate_rect` in normalized coordinates. Optional `plate_exposure` is in stops. Optional `exr_pass` selects a group or single channel by name. The film's `tone_map` can be `clip` or `agx`. EXR relighting and matte selection, and tracking pins require native rendering.
 
 Video sampling uses `plate_fps` or a separate `plate_rate` pair. An `offset` in seconds can precede normalized `keys` or `plate_keys` in source seconds. Alternatively, `"plate_clock": {"first": 117, "speed": [-2, 1], "rate": [30000, 1001]}` starts at source frame 117 and backs up two frames per output frame. This clock replaces the offset and keys. The viewer preserves unedited mappings, exports simple retimes as a rational clock and bakes more complex edits to source seconds. If a mapping requires more than 8,192 keys, split the shot or save a portable project.
 
@@ -289,7 +301,7 @@ For video export load [movie.js](../web/movie.js) as a classic script and check 
 ## Verify
 
 ```sh
-node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs web/tests/audio.test.mjs web/tests/plate.test.mjs
+node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs web/tests/audio.test.mjs web/tests/plate.test.mjs web/tests/bloodshot.test.mjs
 npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 node web/tests/audio.mjs dist/ironshot.html

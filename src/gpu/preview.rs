@@ -65,9 +65,11 @@ impl Assets {
                     atlas.sampler(set.base_color.as_ref())?,
                     atlas.sampler(set.metallic_roughness.as_ref())?,
                     atlas.sampler(set.emission.as_ref())?,
-                    atlas.sampler(set.transmission.as_ref())?,
+                    atlas.sampler(set.transmission_texture())?,
                     atlas.sampler(set.normal.as_ref())?,
                     set.normal_scale.to_bits(),
+                    atlas.sampler(set.iridescence_texture())?,
+                    atlas.sampler(set.iridescence_thickness_texture())?,
                 ];
                 let offset = atlas.offset(record.len())?;
                 atlas.data.extend(record);
@@ -150,9 +152,61 @@ mod tests {
     use super::*;
     use crate::{
         Material,
+        shading::Iridescence,
         texture::{Texture, TextureMap},
     };
     use glam::{Mat4, Vec2, Vec3};
+
+    #[test]
+    fn film_samplers_share_texels_but_keep_per_instance_parameters() {
+        let mesh = Mesh::new(vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![[0, 1, 2]]).unwrap();
+        let coating = Iridescence {
+            factor: 0.75,
+            ior: 1.45,
+            minimum_nm: 375.,
+            maximum_nm: 0.,
+        };
+        let map = TextureMap::new(Texture::from_rgba8(1, 1, vec![127, 64, 0, 255]).unwrap());
+        let set = TextureSet::default().with_iridescence_textures(Some(map.clone()), Some(map));
+        let mut inst = Instance::new(
+            mesh.clone(),
+            Material {
+                iridescence: Some(coating),
+                ..Default::default()
+            },
+        )
+        .with_textures(set);
+
+        // Without UVs the tracer falls back to uniform thickness, here zero.
+        let mut atlas = Atlas::new(1024);
+        assert_eq!(atlas.iridescence(&inst).unwrap(), 0);
+        assert_eq!(atlas.data, [0]);
+
+        inst.mesh = Arc::new(mesh.with_uvs(vec![Vec2::ZERO, Vec2::X, Vec2::Y]).unwrap());
+        let offset = atlas.iridescence(&inst).unwrap() as usize;
+        assert_ne!(offset, 0);
+        assert_eq!(
+            atlas.data[offset..offset + 4],
+            [0.75_f32, 1.45, 375., 0.].map(f32::to_bits)
+        );
+        let samplers = &atlas.data[offset + 4..offset + 6];
+        assert!(samplers.iter().all(|&s| atlas.data[s as usize] == 1));
+
+        let mut scene = Scene::default();
+        scene.push(inst.clone());
+        let (assets, data) = Assets::pack(&scene, 1024).unwrap();
+        let record = assets.sets[&key(inst.textures.as_ref().unwrap())].1 as usize;
+        assert_eq!(data[record + 3], 0); // no implicit transmission map
+        assert_eq!(&data[record + 6..record + 8], samplers);
+        inst.material.iridescence = Some(Iridescence {
+            factor: 0.,
+            ..coating
+        });
+        scene.push(inst.clone());
+        assert!(assets.matches(&scene));
+        assert_eq!(Assets::pack(&scene, 1024).unwrap().1, data);
+        assert_eq!(atlas.iridescence(&inst).unwrap(), 0);
+    }
 
     #[test]
     fn atlas_cost_depends_on_assets_not_instance_count() {
@@ -176,7 +230,7 @@ mod tests {
         }
         // A null word, one shared texel, two sampler descriptors, one set,
         // and the stride plus three UV pairs.
-        let words = 1 + 1 + 20 + 6 + 7;
+        let words = 1 + 1 + 20 + 8 + 7;
         let (assets, data) = Assets::pack(&scene, words * 4).unwrap();
         assert_eq!(data.len(), words);
         assert_eq!(data[1], 0x04030201);

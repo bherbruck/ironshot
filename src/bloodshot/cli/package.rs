@@ -80,6 +80,9 @@ fn check_media(input: &Input, root: &Path) -> Result<()> {
 fn check_document(document: &Value, root: &Path, child: bool) -> Result<()> {
     if let Some(media) = document["media"].as_object() {
         for source in media.values() {
+            if let Some(name) = crate::plate::custom_font(source) {
+                local(root, name, false)?;
+            }
             if source["type"] == "comp" {
                 ensure!(!child, "nested child composition");
                 let file = local(
@@ -132,6 +135,8 @@ fn extension(name: &str, kind: Kind) -> Result<String> {
         "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "gif"
     );
     let supported = match kind {
+        Kind::Font => matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc"),
+        Kind::Cube => ext == "cube",
         Kind::Model => matches!(ext.as_str(), "glb" | "gltf" | "obj" | "stl"),
         Kind::Plate => movie || matches!(ext.as_str(), "png" | "jpg" | "exr" | "hdr"),
         Kind::Sound => {

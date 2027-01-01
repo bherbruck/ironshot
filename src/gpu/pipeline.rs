@@ -82,6 +82,7 @@ struct Object {
     albedo: [f32; 4],
     emission: [f32; 4],
     surface: [f32; 4],
+    iridescence: [f32; 4],
     keys: [u32; 4],
 }
 use super::light::Light;
@@ -141,6 +142,7 @@ pub(super) fn snapshot(
                 albedo: m.albedo.extend(m.metallic).to_array(),
                 emission: m.emission.extend(m.roughness).to_array(),
                 surface: [m.base_ior, m.clearcoat, m.coat_roughness, m.coat_ior],
+                iridescence: super::atlas::film_parameters(i),
                 keys: textures.keys(i),
             }
         })

@@ -1,10 +1,13 @@
 //! Frame-timed project audio backed by the Rust timeline mixer.
+mod envelope;
 mod routing;
 mod sampler;
 mod sidechain;
 
 use super::Args;
+use crate::plate::transform::Curve;
 use anyhow::{Context, Result, ensure};
+use envelope::Level;
 use ironshot::{
     animation::FrameRate,
     edit::{Clip, Fades, Pcm, Timeline, Track},
@@ -22,6 +25,23 @@ use std::{
     time::Duration,
 };
 pub const RATE: u32 = 48_000;
+
+pub(crate) fn unity() -> Curve {
+    Curve::Constant(0.)
+}
+
+pub(crate) fn sample_offset<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<i32>, D::Error> {
+    let n = i32::deserialize(input)?;
+    if (-480_000..=480_000).contains(&n) {
+        Ok(Some(n))
+    } else {
+        Err(serde::de::Error::custom(
+            "audio_offset_samples must be in -480000..480000",
+        ))
+    }
+}
 
 fn boundary(frame: u32, fps: FrameRate) -> u64 {
     fps.first_sample(u64::from(frame), RATE)
@@ -41,7 +61,11 @@ pub struct Strip {
     #[serde(default)]
     offset: f64,
     #[serde(default)]
-    gain_db: f32,
+    gain_db: Level,
+    #[serde(default)]
+    equal_power_fades: bool,
+    #[serde(default, deserialize_with = "sample_offset")]
+    audio_offset_samples: Option<i32>,
     bus: Option<String>,
     #[serde(default)]
     gain_keys: Vec<(u32, f32)>,
@@ -217,11 +241,13 @@ pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> 
                 voices.len(),
                 rate.time(strip.start.into())..rate.time(strip.end.into()),
             );
-            clip.audio_fades = Fades {
-                fade_in: rate.time(strip.fade_in.into()),
-                fade_out: rate.time(strip.fade_out.into()),
-            };
-            clip.gain = gain(strip.gain_db)?;
+            if !strip.equal_power_fades {
+                clip.audio_fades = Fades {
+                    fade_in: rate.time(strip.fade_in.into()),
+                    fade_out: rate.time(strip.fade_out.into()),
+                };
+            }
+            clip.gain = strip.gain_db.base_gain()?;
             let offset = seconds(strip.offset)?;
             if strip.keys.is_empty() {
                 let duration = clip.span.end - clip.span.start;

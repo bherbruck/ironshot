@@ -446,9 +446,16 @@
     cpu.getContext("2d", { alpha: false }).putImageData(image, 0, 0);
     return image.data;
   }
-  function draw(exporting = false, plan) {
+  function frameDimensions() {
     const w = Math.max(1, viewport.clientWidth),
       h = Math.max(1, viewport.clientHeight);
+    const size = sourceTimeline && editor.sequence.meta.size;
+    if (!size) return [w, h];
+    const k = Math.min(w / size[0], h / size[1]);
+    return [size[0] * k, size[1] * k];
+  }
+  function draw(exporting = false, plan) {
+    const [w, h] = frameDimensions();
     // Cap the bitmap, not the logical viewport. Keep orbit math independent of density.
     const limit = quality.disabled ? 0 : Number(quality.value);
     // GPU tracing also needs linear color, ray accumulation and picking buffers.
@@ -461,6 +468,8 @@
     const width = Math.max(1, Math.round(w * density)),
       height = Math.max(1, Math.round(h * density));
     if (sourceTimeline) {
+      $("program").style.width = w + "px";
+      $("program").style.height = h + "px";
       try {
         sequenceJob(timeline.frame, width, height, 0, false, plan).step();
         if (
@@ -695,13 +704,16 @@
   function setLocalModel(model) {
     localModel = model ? { ...model, sceneIndex: engine.scene_index() } : null;
     scene.querySelector('[value="local"]')?.remove();
-    scene.querySelector('[value="coupling"]')?.remove();
-    if (!model?.sample) scene.add(new Option("F6 coupling", "coupling"));
-    if (model) scene.add(new Option(model.sample ? "F6 coupling" : model.name, "local"));
+    for (const [key, label] of [["coupling", "F6 coupling"], ["coated", "F6 thin film"]]) {
+      scene.querySelector(`[value="${key}"]`)?.remove();
+      scene.add(new Option(label, model?.sample === key ? "local" : key));
+    }
+    if (model && !model.sample) scene.add(new Option(model.name, "local"));
   }
-  function openCoupling() {
-    const bytes = Uint8Array.from(atob("__COUPLING__"), (c) => c.charCodeAt(0));
-    loadModel({ name: "coupling.glb", bytes, sample: true });
+  function openCoupling(sample) {
+    const header = atob(sample === "coated" ? "__COATED__" : "__COUPLING__");
+    const bytes = Uint8Array.from(header + atob("__ASSEMBLY__"), (c) => c.charCodeAt(0));
+    loadModel({ name: sample + ".glb", bytes, sample });
     engine.select_camera(0);
     $("gltfCamera").value = "0";
     queueDraw();
@@ -960,7 +972,8 @@
             project.sequence.items.length +
             " shots at " +
             project.sequence.clock +
-            " fps.",
+            " fps." +
+            (project.warning ? " " + project.warning : ""),
         );
     } catch (error) {
       if (id === importId) notify("Could not open project. " + error);
@@ -1020,19 +1033,19 @@
   }
   function stillSize() {
     const edge = Number($("resolution").value);
+    const canvas = sourceTimeline && editor.sequence.meta.size;
+    $("resolution").options[0].textContent = canvas ? "Project canvas" : "Current view";
     const size = outputSize(
-      Math.max(1, viewport.clientWidth),
-      Math.max(1, viewport.clientHeight),
-      edge,
+      ...(canvas || frameDimensions()),
+      edge || (canvas ? Math.max(...canvas) : 1),
     );
-    $("imageSize").hidden = !edge;
+    $("imageSize").hidden = !edge && !canvas;
     $("imageSize").textContent = size.join(" × ") + " px";
     return size;
   }
   function animationSize(movie) {
     const dimensions = outputSize(
-      Math.max(1, viewport.clientWidth),
-      Math.max(1, viewport.clientHeight),
+      ...frameDimensions(),
       Number($(movie ? "movieSize" : "gifSize").value),
     );
     // The chroma planes in the VP8 stream are subsampled in both axes.
@@ -1253,19 +1266,20 @@
     toggle(false);
     cancelAnimationFrame(raf);
     raf = 0;
-    const [width, height] = Number($("resolution").value)
-      ? stillSize()
-      : outputSize(
-          Math.max(1, viewport.clientWidth),
-          Math.max(1, viewport.clientHeight),
-          Math.max(
-            1,
-            Math.min(
-              2048,
-              Math.max(viewport.clientWidth, viewport.clientHeight) * devicePixelRatio,
+    const [width, height] =
+      Number($("resolution").value) || (sourceTimeline && editor.sequence.meta.size)
+        ? stillSize()
+        : outputSize(
+            Math.max(1, viewport.clientWidth),
+            Math.max(1, viewport.clientHeight),
+            Math.max(
+              1,
+              Math.min(
+                2048,
+                Math.max(viewport.clientWidth, viewport.clientHeight) * devicePixelRatio,
+              ),
             ),
-          ),
-        );
+          );
     const ticket = revision;
     let plan;
     if (sourceTimeline && editor.sequence.plateGrade) {
@@ -1322,7 +1336,10 @@
     try {
       if (busy) return queueDraw();
       if ($("format").value !== "png") return renderAnimation();
-      if (Number($("resolution").value) || (sourceTimeline && editor.sequence.plateGrade))
+      if (
+        Number($("resolution").value) ||
+        (sourceTimeline && (editor.sequence.plateGrade || editor.sequence.meta.size))
+      )
         return await renderStill();
       if (sourceTimeline) {
         if (timeline.playing || !trace.samples) {
@@ -1604,7 +1621,7 @@
     scene.onchange = () => {
       importId++;
       try {
-        if (scene.value === "coupling") return openCoupling();
+        if (["coupling", "coated"].includes(scene.value)) return openCoupling(scene.value);
         if (scene.value === "local") {
           engine.open(localModel.name, localModel.bytes, localModel.sceneIndex);
           if (localModel.sample) engine.select_camera(0);
@@ -1699,7 +1716,7 @@
       }
     } else disableGpu();
     backend.disabled = false;
-    if (location.hash === "#coupling") openCoupling();
+    if (["#coupling", "#coated"].includes(location.hash)) openCoupling(location.hash.slice(1));
     draw();
     loading.hidden = true;
     document.body.dataset.ready = "true";

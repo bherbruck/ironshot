@@ -60,6 +60,7 @@ const js = [
     "movie.js",
     "plate.js",
     "sequence.js",
+    "bloodshot.js",
     "film.js",
     "passes.js",
     "app.js",
@@ -67,11 +68,22 @@ const js = [
 ].join("\n");
 const wasm = readFileSync(join(out, "ironshot_bg.wasm")).toString("base64");
 const template = source("index.html");
+// The two exported material studies share all geometry and animation bytes.
+function splitAssembly(name) {
+  const glb = readFileSync(join(root, "examples", name + ".glb"));
+  const end = 20 + glb.readUInt32LE(12);
+  return { header: glb.subarray(0, end), data: glb.subarray(end) };
+}
+const plain = splitAssembly("coupling");
+const coated = splitAssembly("coated");
+if (!plain.data.equals(coated.data)) throw Error("Re-export both coupling variants together");
 const html = template
   .replace("/* style */", () => source("style.css"))
   .replace("/* script */", () => js.replace(/<\/script/gi, "<\\/script"))
   .replace("__WASM__", () => wasm)
-  .replace("__COUPLING__", () => readFileSync(join(root, "examples", "coupling.glb")).toString("base64"))
+  .replace("__COUPLING__", () => plain.header.toString("base64"))
+  .replace("__COATED__", () => coated.header.toString("base64"))
+  .replace("__ASSEMBLY__", () => plain.data.toString("base64"))
   .replace("__LICENSE__", () => notices(root));
 const output = join(out, "index.html");
 writeFileSync(output, html);

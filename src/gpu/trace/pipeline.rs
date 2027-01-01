@@ -96,7 +96,8 @@ const CUTOUTS: usize = 2;
 const SCATTERING: usize = 4;
 const FIBERS: usize = 8;
 const OPENPBR: usize = 16;
-const GRIDS: usize = 32;
+const IRIDESCENCE: usize = 32;
+const GRIDS: usize = 64;
 const VARIANTS: usize = 3 * GRIDS;
 
 fn variant(world: &World) -> usize {
@@ -105,6 +106,7 @@ fn variant(world: &World) -> usize {
         + usize::from(world.scattering) * SCATTERING
         + usize::from(!world.bindings.fibers.is_empty()) * FIBERS
         + usize::from(!world.bindings.openpbr.is_empty()) * OPENPBR
+        + usize::from(world.iridescent) * IRIDESCENCE
         + match world.volumes.len() {
             0 => 0,
             1 | 2 => GRIDS,
@@ -202,6 +204,11 @@ impl Pipelines {
                 "\n",
                 include_str!("layers.wgsl")
             ));
+        }
+        if index & IRIDESCENCE != 0 {
+            source = source.replace("// @film ", "");
+            source.push('\n');
+            source.push_str(include_str!("iridescence.wgsl"));
         }
         if index >= GRIDS {
             source = source
@@ -341,11 +348,11 @@ impl Pipelines {
         let mut globals = Globals::new(scene, settings, world, image);
         let index = variant(world);
         let integrate = self.integrate[index].get_or_init(|| {
-            if index & (FIBERS | OPENPBR) == 0 && index < GRIDS {
+            if index & (FIBERS | OPENPBR | IRIDESCENCE) == 0 && index < GRIDS {
                 return Self::compute(device, &self.module, index);
             }
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Ironshot layered, fibre and volume paths"),
+                label: Some("Ironshot layered, iridescent, fibre and volume paths"),
                 source: wgpu::ShaderSource::Wgsl(Self::source(self.ray_query, index).into()),
             });
             Self::compute(device, &module, index)

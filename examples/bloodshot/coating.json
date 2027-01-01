@@ -1,0 +1,411 @@
+{
+  "version": 1,
+  "size": [960, 540],
+  "rate": "24",
+  "media": {
+    "ink": {
+      "type": "solid",
+      "color": "#0A1023"
+    },
+    "hub": "coated.mp4",
+    "falloff": {
+      "type": "gradient",
+      "from": "#0A1023",
+      "to": "#0A102300",
+      "angle": 0
+    },
+    "hairline": {
+      "type": "path",
+      "viewbox": [318, 6],
+      "commands": [
+        [
+          "M",
+          0,
+          3
+        ],
+        [
+          "L",
+          318,
+          3
+        ]
+      ],
+      "stroke": "#445169",
+      "stroke_width": 1,
+      "trim_end": [
+        {
+          "at": 1,
+          "value": 0,
+          "ease": "bezier",
+          "bezier": [0.22, 0.85, 0.2, 1]
+        },
+        {
+          "at": 33,
+          "value": 100
+        }
+      ]
+    },
+    "mark": {
+      "type": "path",
+      "viewbox": [32, 26],
+      "commands": [
+        [
+          "M",
+          1,
+          20
+        ],
+        [
+          "L",
+          14,
+          1
+        ],
+        [
+          "L",
+          20,
+          1
+        ],
+        [
+          "L",
+          4,
+          24
+        ],
+        [
+          "M",
+          13,
+          23
+        ],
+        [
+          "L",
+          27,
+          3
+        ],
+        [
+          "M",
+          23,
+          23
+        ],
+        [
+          "L",
+          31,
+          11
+        ]
+      ],
+      "stroke": "#FF9860",
+      "stroke_width": 3
+    },
+    "brand": {
+      "type": "text",
+      "text": "IRONSHOT",
+      "size": 16,
+      "align": "left",
+      "weight": "bold",
+      "color": "#F4F1ED",
+      "tracking_em": 0.13
+    },
+    "folio": {
+      "type": "text",
+      "text": "MATERIAL STUDY   /   01",
+      "size": 13,
+      "align": "right",
+      "weight": "regular",
+      "color": "#AAB6CB",
+      "font": "mono"
+    },
+    "small": {
+      "type": "text",
+      "text": "F6   /   FLEXIBLE COUPLING",
+      "size": 14,
+      "align": "left",
+      "weight": "regular",
+      "color": "#FF9860",
+      "font": "mono"
+    },
+    "titlecard": {
+      "type": "text",
+      "text": "Thin film",
+      "size": 68,
+      "align": "left",
+      "weight": "semibold",
+      "color": "#F4F1ED",
+      "tracking_em": -0.04,
+      "animator": {
+        "ty": 18,
+        "opacity": 0,
+        "selector": {
+          "basis": "characters_excluding_spaces",
+          "shape": "ramp_up",
+          "end": 0.42,
+          "offset": [
+            {
+              "at": 1,
+              "value": -0.42,
+              "ease": "bezier",
+              "bezier": [0.22, 0.85, 0.2, 1]
+            },
+            {
+              "at": 28,
+              "value": 1
+            }
+          ]
+        }
+      }
+    },
+    "body": {
+      "type": "text",
+      "text": "The coating shifts color with the\nangle of the reflected light.",
+      "size": 18,
+      "align": "left",
+      "weight": "regular",
+      "color": "#AAB6CB",
+      "line_height": 26
+    },
+    "swatch": {
+      "type": "solid",
+      "color": "#C2ADD9",
+      "radius": 7
+    },
+    "drive": {
+      "type": "text",
+      "text": "320 nm   Drive hub",
+      "size": 15,
+      "align": "left",
+      "weight": "regular",
+      "color": "#F4F1ED",
+      "font": "mono"
+    },
+    "swatch2": {
+      "type": "solid",
+      "color": "#EDAA88",
+      "radius": 7
+    },
+    "output": {
+      "type": "text",
+      "text": "435 nm   Driven hub",
+      "size": 15,
+      "align": "left",
+      "weight": "regular",
+      "color": "#F4F1ED",
+      "font": "mono"
+    },
+    "baseline": {
+      "type": "solid",
+      "color": "#374054"
+    },
+    "time": {
+      "type": "path",
+      "viewbox": [848, 4],
+      "commands": [
+        [
+          "M",
+          0,
+          3
+        ],
+        [
+          "L",
+          848,
+          3
+        ]
+      ],
+      "stroke": "#FF9860",
+      "stroke_width": 2,
+      "trim_end": [
+        {
+          "at": 0,
+          "value": 0
+        },
+        {
+          "at": 143,
+          "value": 100
+        }
+      ]
+    }
+  },
+  "markers": {
+    "explode": 26,
+    "seated": 72
+  },
+  "groups": {
+    "title": {
+      "isolate": true,
+      "transform": {
+        "ty": [
+          {
+            "at": 0,
+            "value": 22,
+            "ease": "bezier",
+            "bezier": [0.22, 0.85, 0.2, 1]
+          },
+          {
+            "at": 24,
+            "value": 0
+          }
+        ],
+        "opacity": [
+          {
+            "at": 0,
+            "value": 0,
+            "ease": "bezier",
+            "bezier": [0.22, 0.85, 0.2, 1]
+          },
+          {
+            "at": 15,
+            "value": 1
+          }
+        ]
+      }
+    }
+  },
+  "clips": [
+    {
+      "id": "ground",
+      "src": "ink",
+      "at": 0,
+      "in": 0,
+      "track": 0,
+      "duration": 144
+    },
+    {
+      "id": "assembly",
+      "src": "hub",
+      "at": 0,
+      "in": 0,
+      "track": 1,
+      "duration": 144,
+      "rect": [192, 22, 896, 504],
+      "audio": false
+    },
+    {
+      "id": "falloff",
+      "src": "falloff",
+      "at": 0,
+      "in": 0,
+      "track": 2,
+      "duration": 144,
+      "rect": [148, 0, 282, 540]
+    },
+    {
+      "id": "hairline",
+      "src": "hairline",
+      "at": 0,
+      "in": 0,
+      "track": 3,
+      "duration": 144,
+      "rect": [56, 88, 318, 6]
+    },
+    {
+      "id": "mark",
+      "src": "mark",
+      "at": 0,
+      "in": 0,
+      "track": 4,
+      "duration": 144,
+      "rect": [56, 42, 32, 26]
+    },
+    {
+      "id": "brand",
+      "src": "brand",
+      "at": 0,
+      "in": 0,
+      "track": 5,
+      "duration": 144,
+      "rect": [102, 36, 230, 40]
+    },
+    {
+      "id": "folio",
+      "src": "folio",
+      "at": 0,
+      "in": 0,
+      "track": 6,
+      "duration": 144,
+      "rect": [602, 36, 302, 40]
+    },
+    {
+      "id": "small",
+      "src": "small",
+      "at": 0,
+      "in": 0,
+      "track": 7,
+      "duration": 144,
+      "rect": [56, 146, 350, 34],
+      "parent": "title"
+    },
+    {
+      "id": "titlecard",
+      "src": "titlecard",
+      "at": 0,
+      "in": 0,
+      "track": 8,
+      "duration": 144,
+      "rect": [52, 174, 370, 114],
+      "parent": "title"
+    },
+    {
+      "id": "body",
+      "src": "body",
+      "at": 0,
+      "in": 0,
+      "track": 9,
+      "duration": 144,
+      "rect": [56, 278, 338, 70],
+      "parent": "title",
+      "fade_in": 18
+    },
+    {
+      "id": "swatch",
+      "src": "swatch",
+      "at": 0,
+      "in": 0,
+      "track": 10,
+      "duration": 144,
+      "rect": [56, 380, 14, 14],
+      "parent": "title"
+    },
+    {
+      "id": "drive",
+      "src": "drive",
+      "at": 0,
+      "in": 0,
+      "track": 11,
+      "duration": 144,
+      "rect": [84, 368, 316, 38],
+      "parent": "title"
+    },
+    {
+      "id": "swatch2",
+      "src": "swatch2",
+      "at": 0,
+      "in": 0,
+      "track": 12,
+      "duration": 144,
+      "rect": [56, 414, 14, 14],
+      "parent": "title"
+    },
+    {
+      "id": "output",
+      "src": "output",
+      "at": 0,
+      "in": 0,
+      "track": 13,
+      "duration": 144,
+      "rect": [84, 402, 316, 38],
+      "parent": "title"
+    },
+    {
+      "id": "baseline",
+      "src": "baseline",
+      "at": 0,
+      "in": 0,
+      "track": 14,
+      "duration": 144,
+      "rect": [56, 490, 848, 2]
+    },
+    {
+      "id": "time",
+      "src": "time",
+      "at": 0,
+      "in": 0,
+      "track": 15,
+      "duration": 144,
+      "rect": [56, 488, 848, 4]
+    }
+  ]
+}

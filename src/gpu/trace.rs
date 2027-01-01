@@ -11,6 +11,8 @@
 //! normals, GGX transmission, absorption and homogeneous volume scattering.
 //! Set [crate::Material::abbe] on transmitting glass for wavelength-dependent
 //! refraction. Only camera samples that reach this glass replay other bands.
+//! [Iridescence](crate::Material::iridescence) on glass, metals and dielectrics
+//! uses the same RGB thin-film response and texture channels as the CPU.
 //! Rectangular lights and RGBE panoramas combine direct light samples with
 //! scattered directions via the power heuristic. The dome distribution
 //! accounts for the solid angle of each texel, including at the poles.

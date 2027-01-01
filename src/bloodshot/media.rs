@@ -208,6 +208,14 @@ impl Asset {
             }
             return Ok(asset);
         }
+        if matches!(spec["type"].as_str(), Some("text" | "gradient" | "path"))
+            || (spec["type"] == "solid"
+                && (spec.get("radius").is_some() || spec.get("alpha").is_some()))
+        {
+            asset.visual = Some(json!({"generator":spec}));
+            asset.animated = true;
+            return Ok(asset);
+        }
         let kind = spec
             .as_object_mut()
             .context("expected media object")?
