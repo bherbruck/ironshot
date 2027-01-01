@@ -25,9 +25,12 @@ pub mod demo;
 mod exposure;
 mod frame;
 pub mod geometry;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 #[cfg(feature = "import")]
 pub mod import;
 pub mod raster;
+mod renderer;
 mod scene;
 pub mod shading;
 pub mod trace;
@@ -37,6 +40,7 @@ pub use exposure::Exposure;
 pub use frame::{Frame, Pick, SizeError};
 pub use glam;
 pub use raster::Rasterizer;
+pub use renderer::{FramePlanes, RenderError, Renderer};
 pub use scene::{Instance, Mesh, MeshError, Scene, SceneError, Transform};
 pub use shading::{DirectionalLight, Lighting, Material, Studio, ToneMap};
 pub use trace::PathTracer;

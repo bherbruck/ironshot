@@ -2,7 +2,7 @@
 mod output;
 use anyhow::{Context, Result, ensure};
 use bloodshot::{
-    Camera, Exposure, Frame, PathTracer, Rasterizer,
+    Camera, Exposure, Frame, PathTracer, Rasterizer, Renderer,
     animation::{FrameRate, Shutter, ShutterKernel},
     demo, import,
 };
@@ -42,7 +42,10 @@ struct Args {
     /// Use a parallel projection.
     #[arg(long)]
     ortho: bool,
-    /// Paths per pixel. Zero uses the CPU rasterizer.
+    /// Use the headless GPU rasterizer (requires the gpu Cargo feature).
+    #[arg(long, conflicts_with = "trace")]
+    gpu: bool,
+    /// Trace this many paths per pixel on the CPU. Zero selects rasterization.
     #[arg(long, default_value_t = 0)]
     trace: u32,
     /// Indirect scattering events per path.
@@ -64,8 +67,38 @@ struct Args {
     #[arg(long)]
     bench: bool,
 }
+
+fn renderer(args: &Args, tracer: PathTracer) -> Result<Box<dyn Renderer>> {
+    if args.gpu {
+        #[cfg(feature = "gpu")]
+        {
+            let gpu = bloodshot::gpu::GpuRenderer::headless()
+                .context("initializing the headless GPU renderer")?;
+            if let Some(name) = gpu.adapter_name() {
+                eprintln!("GPU adapter: {name}");
+            }
+            return Ok(Box::new(gpu));
+        }
+        #[cfg(not(feature = "gpu"))]
+        anyhow::bail!(
+            "--gpu requires GPU support. Rebuild with `cargo build --release --features gpu` or omit --gpu"
+        );
+    }
+    if args.trace > 0 {
+        Ok(Box::new(tracer))
+    } else {
+        Ok(Box::new(Rasterizer::default()))
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    let tracer = PathTracer {
+        samples: args.trace,
+        bounces: args.bounces,
+        ..Default::default()
+    };
+    let mut renderer = renderer(&args, tracer)?;
     let mut frame = Frame::new(args.width, args.height)?;
     if let Some(p) = &args.pick {
         ensure!(
@@ -107,12 +140,6 @@ fn main() -> Result<()> {
     }
     ensure!(base.is_valid(), "invalid camera for these scene bounds");
     let lighting = scene.lighting.clone();
-    let mut raster = Rasterizer::default();
-    let mut tracer = PathTracer {
-        samples: args.trace,
-        bounces: args.bounces,
-        ..Default::default()
-    };
     // A camera-only turntable keeps the same world-space acceleration structure.
     let model = (args.input.is_some() && args.trace > 0).then(|| std::mem::take(&mut scene));
     let prepared = model.as_ref().map(|s| tracer.prepare(s));
@@ -125,11 +152,10 @@ fn main() -> Result<()> {
             base
         };
         if let Some(static_scene) = &prepared {
-            static_scene.render(&cam, target)
-        } else if args.trace != 0 {
-            tracer.render(&scene, &cam, target)
+            static_scene.render(&cam, target);
+            Ok(())
         } else {
-            raster.render(&scene, &cam, target)
+            renderer.render_frame(&scene, &cam, target)
         }
     };
     let mut out = output::Output::new(&args)?;
@@ -143,7 +169,7 @@ fn main() -> Result<()> {
         let index = u64::from(args.at) + u64::from(i);
         let start = Instant::now();
         if let Some(exposure) = &mut exposure {
-            exposure.render(
+            exposure.try_render(
                 &mut frame,
                 &lighting,
                 shutter.samples(rate, index),
@@ -152,6 +178,7 @@ fn main() -> Result<()> {
         } else {
             draw(rate.time(index), &mut frame)
         }
+        .with_context(|| format!("rendering frame {index}"))?;
         if let Some(id) = args.outline {
             frame.outline(id, [255, 159, 45, 255])
         }
@@ -172,9 +199,9 @@ fn main() -> Result<()> {
     }
     out.finish()?;
     let seconds = elapsed.as_secs_f64();
+    let unit = if count == 1 { "frame" } else { "frames" };
     eprintln!(
-        "{} frames at {}x{} | {:.2} ms/frame | {:.2} fps (render only)",
-        count,
+        "{count} {unit} at {}x{} | {:.2} ms/frame | {:.2} fps (render only)",
         args.width,
         args.height,
         1000. * seconds / f64::from(count),

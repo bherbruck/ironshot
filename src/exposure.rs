@@ -37,6 +37,22 @@ impl Exposure {
         samples: impl ExactSizeIterator<Item = (T, f32)>,
         mut draw: impl FnMut(T, &mut Frame),
     ) {
+        let Ok(()) = self.try_render(output, lighting, samples, |time, frame| {
+            draw(time, frame);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    /// Like [Self::render], but stop at the first failed sample and return
+    /// its error. Discard the output on failure, since its picking buffers
+    /// may already contain the center sample. The exposure can be reused.
+    pub fn try_render<T, E>(
+        &mut self,
+        output: &mut Frame,
+        lighting: &Lighting,
+        samples: impl ExactSizeIterator<Item = (T, f32)>,
+        mut draw: impl FnMut(T, &mut Frame) -> Result<(), E>,
+    ) -> Result<(), E> {
         let Self {
             scratch,
             sums,
@@ -51,7 +67,7 @@ impl Exposure {
         let center = samples.len() / 2;
         sums.fill(Vec3::ZERO);
         for (k, (time, weight)) in samples.enumerate() {
-            draw(time, scratch);
+            draw(time, scratch)?;
             let width = output.width;
             let gain = weight / (s * s) as f32;
             sums.par_iter_mut()
@@ -86,5 +102,34 @@ impl Exposure {
             .par_chunks_exact_mut(4)
             .zip(sums.par_iter())
             .for_each(|(rgba, &rgb)| rgba.copy_from_slice(&lighting.rgba(rgb)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_sample_stops_the_exposure() {
+        let mut output = Frame::new(8, 8).unwrap();
+        let mut exposure = Exposure::new(&output, 1).unwrap();
+        let samples = [(0, 0.25), (1, 0.5), (2, 0.25)];
+        let mut drawn = Vec::new();
+        let result = exposure.try_render(
+            &mut output,
+            &Lighting::default(),
+            samples.into_iter(),
+            |time, frame| {
+                drawn.push(time);
+                if time == 1 {
+                    return Err("sample failed");
+                }
+                frame.linear.fill(Vec3::ONE);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err("sample failed"));
+        assert_eq!(drawn, [0, 1]);
     }
 }

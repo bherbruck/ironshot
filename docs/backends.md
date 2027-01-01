@@ -1,0 +1,52 @@
+# Standalone and embedded rendering
+
+[Run the example](../examples/standalone.rs) with either command. It generates and animates a brass cam entirely in memory. No application, assets or window system are required.
+
+```sh
+cargo run --release --no-default-features --example standalone
+cargo run --release --no-default-features --features gpu --example standalone -- --gpu
+```
+
+## A CPU-readable frame
+
+Use this interface for files, thumbnails or other consumers that need pixels in host memory. The caller owns the scene and the frame. Keep the renderer alive across frames to reuse resources.
+
+```rust
+use bloodshot::{Camera, Frame, RenderError, Renderer, Scene};
+
+fn draw(backend: &mut dyn Renderer, scene: &Scene, camera: &Camera,
+        output: &mut Frame) -> Result<(), RenderError> {
+    backend.render_frame(scene, camera, output)
+}
+```
+
+Pass a `Rasterizer`, `PathTracer`, or, with the `gpu` feature, a `gpu::GpuRenderer::headless()?`. Headless initialization selects a high-performance adapter and reports failures to the caller. The CLI uses CPU rasterization unless you specify `--gpu` or `--trace N`. The latter performs path tracing on the CPU.
+
+The GPU uses a single staging buffer for color, half-float radiance, picking keys and depth. Budget 24 bytes per pixel plus row alignment for staging alone. Calling `render_frame` submits commands and waits for readback. This is useful for exports. An interactive viewport can stay on the GPU.
+
+## A host-owned GPU texture
+
+Enable `gpu` without enabling `cli`. The host and renderer must resolve to the same wgpu 30 package and source. Use the re-export at `bloodshot::gpu::wgpu` or unify the dependency in the host workspace. Keep any workspace-level wgpu patch at the application root.
+
+```rust
+use bloodshot::{Camera, RenderError, Scene, gpu::{GpuRenderer, wgpu}};
+
+fn record(renderer: &mut GpuRenderer, encoder: &mut wgpu::CommandEncoder,
+          scene: &Scene, camera: &Camera, target: &wgpu::Texture)
+          -> Result<(), RenderError> {
+    renderer.encode(encoder, scene, camera, target)
+}
+```
+
+1. Construct `GpuRenderer::from_device(device.clone(), queue.clone())?` once per viewport. These are shared handles to the host device.
+2. Create a 2D `gpu::COLOR` (RGBA8 sRGB) texture on that same device, with a single mip level, layer and sample. Include `RENDER_ATTACHMENT | TEXTURE_BINDING` to sample it in a later pass. A BGRA swap chain can composite this texture in the host's final pass.
+3. Record the preview with `encode`. The host owns submission and presentation. This path creates neither a staging buffer nor a CPU image.
+4. Access `picking_texture()` (RG32Uint instance and face), `depth_texture()` (Depth32Float), and `linear_texture()` (RGBA16Float) after encoding. Copy or consume those attachments before the next encode, which may reuse them. Each pass snapshots camera and object data, so multiple poses can share a command buffer.
+
+Only visible meshes remain resident. Instances holding the same `Arc<Mesh>` reuse the vertex buffer. Adjacent occurrences of one asset share a draw. Animated poses update the transform and material data. The pipeline expands triangles on initial upload to retain face labels and flat normals. Each triangle costs 84 bytes in GPU vertex storage.
+
+## Another renderer
+
+Implement [Renderer](../src/renderer.rs) in your own crate. Use `frame.planes_mut()` to fill all requested planes, or `frame.replace_rgba(bytes)?` for an sRGB-only image. The latter clears picks and decodes display RGB into the optional linear buffer. Supply true scene radiance via the planes for HDR or shutter accumulation. Use `RenderError::Backend` to preserve a backend-specific error.
+
+The [renderer tests](../tests/renderer.rs) exercise a third-party implementation. The [GPU tests](../tests/gpu.rs) check CPU agreement on interior pixels and multi-view command recording. Small differences near edges, highlights and half-float limits are expected.

@@ -1,0 +1,260 @@
+//! Optional native GPU preview. The headless path returns a CPU [Frame].
+//! Embedded hosts can instead encode into a texture on their own device.
+mod meshes;
+mod pipeline;
+mod readback;
+
+use crate::{Camera, Frame, RenderError, Renderer, Scene, renderer::validate};
+use readback::Readback;
+use thiserror::Error;
+pub use wgpu;
+use wgpu::{Device, Queue, Texture, TextureFormat, TextureUsages};
+
+/// A single-sample 2D attachment in this format is accepted by [GpuRenderer::encode].
+pub const COLOR: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+const LINEAR: TextureFormat = TextureFormat::Rgba16Float;
+const IDS: TextureFormat = TextureFormat::Rg32Uint;
+const DEPTH: TextureFormat = TextureFormat::Depth32Float;
+
+#[derive(Debug, Error)]
+pub enum GpuError {
+    #[error("no suitable graphics adapter: {0}")]
+    Adapter(#[from] wgpu::RequestAdapterError),
+    #[error("device creation failed: {0}")]
+    Device(#[from] wgpu::RequestDeviceError),
+    #[error("GPU validation failed: {0}")]
+    Validation(String),
+    #[error("GPU limit: {0}")]
+    Limit(&'static str),
+    #[error("GPU readback failed: {0}")]
+    Readback(String),
+    #[error(
+        "expected a single-sample RGBA8 sRGB 2D render attachment with one layer and one mip level"
+    )]
+    Target,
+}
+
+impl From<GpuError> for RenderError {
+    fn from(value: GpuError) -> Self {
+        Self::Backend(Box::new(value))
+    }
+}
+
+/// One renderer per viewport. Cached meshes are shared across frame submissions.
+pub struct GpuRenderer {
+    device: Device,
+    queue: Queue,
+    adapter_name: Option<String>,
+    pipeline: wgpu::RenderPipeline,
+    meshes: meshes::MeshCache,
+    attachments: Option<Attachments>,
+    export: Option<(Texture, Readback)>,
+}
+
+struct Attachments {
+    linear: Texture,
+    ids: Texture,
+    depth: Texture,
+}
+
+fn texture(device: &Device, size: wgpu::Extent3d, format: TextureFormat) -> Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Bloodshot attachment"),
+        size,
+        format,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        usage: TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::COPY_SRC
+            | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+impl GpuRenderer {
+    /// Create a native high-performance adapter without opening a window.
+    pub fn headless() -> Result<Self, GpuError> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))?;
+        let info = adapter.get_info();
+        let mut desc = wgpu::DeviceDescriptor::default();
+        desc.required_limits.max_buffer_size = adapter.limits().max_buffer_size;
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
+        let mut renderer = Self::from_device(device, queue)?;
+        renderer.adapter_name = Some(format!("{} ({:?})", info.name, info.backend));
+        Ok(renderer)
+    }
+
+    /// Share an existing device and its matching queue. Cloning wgpu handles
+    /// preserves the underlying device and does not create another GPU context.
+    pub fn from_device(device: Device, queue: Queue) -> Result<Self, GpuError> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline = pipeline::create(&device);
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            return Err(GpuError::Validation(e.to_string()));
+        }
+        Ok(Self {
+            device,
+            queue,
+            adapter_name: None,
+            pipeline,
+            meshes: Default::default(),
+            attachments: None,
+            export: None,
+        })
+    }
+
+    pub fn adapter_name(&self) -> Option<&str> {
+        self.adapter_name.as_deref()
+    }
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+    pub fn cached_meshes(&self) -> usize {
+        self.meshes.len()
+    }
+
+    /// GPU-side picking keys (instance, face), overwritten by the next render.
+    pub fn picking_texture(&self) -> Option<&Texture> {
+        self.attachments.as_ref().map(|a| &a.ids)
+    }
+    pub fn depth_texture(&self) -> Option<&Texture> {
+        self.attachments.as_ref().map(|a| &a.depth)
+    }
+    pub fn linear_texture(&self) -> Option<&Texture> {
+        self.attachments.as_ref().map(|a| &a.linear)
+    }
+
+    /// Record a preview pass on the host device. Both resources must belong
+    /// to this device. The caller submits the encoder. No CPU readback occurs.
+    pub fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        target: &Texture,
+    ) -> Result<(), RenderError> {
+        validate(scene, camera)?;
+        let size = target.size();
+        if target.format() != COLOR
+            || target.sample_count() != 1
+            || target.mip_level_count() != 1
+            || size.depth_or_array_layers != 1
+            || target.dimension() != wgpu::TextureDimension::D2
+            || !target.usage().contains(TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(GpuError::Target.into());
+        }
+        let device = &self.device;
+        self.meshes.prepare(device, scene)?;
+        let bindings = pipeline::snapshot(
+            device,
+            &self.pipeline,
+            scene,
+            camera,
+            size.width as f32 / size.height as f32,
+        )?;
+        let a = self
+            .attachments
+            .get_or_insert_with(|| Attachments::new(device, size));
+        if a.depth.size() != size {
+            *a = Attachments::new(device, size)
+        }
+        let [color, linear, ids, depth] =
+            [target, &a.linear, &a.ids, &a.depth].map(|tex| tex.create_view(&Default::default()));
+        let light = &scene.lighting;
+        let bg = light.background;
+        let mapped = light.tone_map.apply(bg * light.exposure.exp2());
+        let clear = |c: glam::Vec3| wgpu::Color {
+            r: c.x as f64,
+            g: c.y as f64,
+            b: c.z as f64,
+            a: 1.,
+        };
+        let colors = [
+            (&color, clear(mapped)),
+            (&linear, clear(bg)),
+            (&ids, wgpu::Color::TRANSPARENT),
+        ]
+        .map(|(view, value)| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(value),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Bloodshot preview"),
+            color_attachments: &colors,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        self.meshes.draw(&mut pass, scene);
+        Ok(())
+    }
+}
+
+impl Attachments {
+    fn new(device: &Device, size: wgpu::Extent3d) -> Self {
+        Self {
+            linear: texture(device, size, LINEAR),
+            ids: texture(device, size, IDS),
+            depth: texture(device, size, DEPTH),
+        }
+    }
+}
+
+impl Renderer for GpuRenderer {
+    fn render_frame(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        frame: &mut Frame,
+    ) -> Result<(), RenderError> {
+        let size = wgpu::Extent3d {
+            width: frame.width(),
+            height: frame.height(),
+            depth_or_array_layers: 1,
+        };
+        if self
+            .export
+            .as_ref()
+            .is_none_or(|(color, _)| color.size() != size)
+        {
+            if size.width.max(size.height) > self.device.limits().max_texture_dimension_2d {
+                return Err(GpuError::Limit("maximum texture dimension").into());
+            }
+            let readback = Readback::new(&self.device, size.width, size.height)?;
+            self.export = Some((texture(&self.device, size, COLOR), readback));
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let color = self.export.as_ref().unwrap().0.clone();
+        self.encode(&mut encoder, scene, camera, &color)?;
+        let a = self.attachments.as_ref().unwrap();
+        let readback = &self.export.as_ref().unwrap().1;
+        readback.copy(&mut encoder, &color, &a.linear, &a.ids, &a.depth);
+        self.queue.submit([encoder.finish()]);
+        readback.read(&self.device, frame)?;
+        Ok(())
+    }
+}

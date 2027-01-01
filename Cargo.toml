@@ -19,7 +19,13 @@ default = ["cli"]
 cli = ["dep:clap", "dep:anyhow", "dep:gif", "dep:png", "import"]
 import = ["dep:gltf", "dep:base64"]
 
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
+
 [dependencies]
+wgpu = { version = "30", default-features = false, features = ["std","dx12","metal","vulkan","wgsl"], optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+pollster = { version = "0.4", optional = true }
+half = { version = "2", optional = true }
 glam = "0.33"
 rayon = "1.12"
 thiserror = "2"
