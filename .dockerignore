@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!src/
+!container/
+!dist/
+dist/*
+!dist/ironshot.html

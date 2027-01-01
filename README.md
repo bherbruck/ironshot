@@ -10,6 +10,29 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 
 Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline and export PNGs. WebGPU and the CPU fallback both run offline. [Browser controls, build and embedding](docs/browser.md)
 
+## Run with Docker
+
+The private [GHCR package](https://github.com/users/bherbruck/packages/container/package/ironshot) includes both the browser viewer and the GPU-enabled Linux x86-64 CLI. Sign in with a GitHub account that has package access. At the Docker password prompt use a classic personal access token with `read:packages`.
+
+```sh
+docker login ghcr.io -u YOUR_GITHUB_USERNAME
+docker pull ghcr.io/bherbruck/ironshot:latest
+docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/bherbruck/ironshot:latest
+```
+
+Open [localhost:8080](http://localhost:8080). Models stay in your browser. WebGPU runs on the client and needs localhost or HTTPS. The viewer falls back to CPU rendering.
+
+Pass CLI arguments to render directly. Mount your working directory at `/data`. On Linux, use your own UID and GID so the CLI can write to your directory.
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/bherbruck/ironshot:latest -o bearing.png
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/bherbruck/ironshot:latest part.stl --z-up -o turntable.gif --frames 48
+```
+
+On PowerShell with Docker Desktop, use `-v "${PWD}:/data"` and omit `--user`. CPU rendering works without a GPU. For native NVIDIA Vulkan rendering on Linux with NVIDIA Container Toolkit and a compatible host driver, add `--gpus all -e NVIDIA_DRIVER_CAPABILITIES=graphics,utility,compute` **before** the image name and `--gpu` **after** it. The image includes the Vulkan loader. Device access and vendor drivers come from the host.
+
+[GitHub Actions](.github/workflows/container.yml) publishes `latest` from main, `sha-<full-commit>` for each build and version tags like `v0.1.0` on matching Git tags. To build and test locally, run `docker build -t ironshot:local .` and `bash container/smoke.sh ironshot:local` on Linux. The image serves the checked-in viewer. When changing browser code, [rebuild the viewer](docs/browser.md) and update `dist/ironshot.html` before pushing.
+
 ## Run the desktop CLI
 
 The checkout pins Rust 1.100.0. Cargo builds the library and CLI without a Blood toolchain, GPU SDK or external encoder.

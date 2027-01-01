@@ -1,0 +1,53 @@
+name: Publish container
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/bherbruck/ironshot
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build Linux image
+        run: |
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE:sha-$GITHUB_SHA" .
+      - name: Test viewer and headless render
+        run: bash container/smoke.sh "$IMAGE:sha-$GITHUB_SHA"
+      - name: Publish and verify by digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          ref="$IMAGE:sha-$GITHUB_SHA"
+          docker push "$ref"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$ref")
+          docker pull "$digest"
+          bash container/smoke.sh "$digest"
+          echo "Verified `$digest`" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tag=latest
+          elif [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
+            tag=$GITHUB_REF_NAME
+          else
+            exit 0
+          fi
+          docker tag "$ref" "$IMAGE:$tag"
+          docker push "$IMAGE:$tag"
