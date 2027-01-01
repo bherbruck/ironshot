@@ -25,28 +25,47 @@ fn phase(forward:vec3f,g:f32)->vec3f {
     return forward*cosine+ring*sqrt(max(0.,1.-cosine*cosine));
 }
 
-struct BoundaryEvent { direction:vec3f, factor:f32, transmitted:bool, pdf:f32 }
+struct BoundaryEvent {
+    direction:vec3f, factor:f32, transmitted:bool, pdf:f32, reflection:vec3f,
+}
 
-fn cross_boundary(b:Lobe,eta:f32,rough:bool)->BoundaryEvent {
+fn masking(l:vec3f, slopes:vec2f)->f32 {
+    return 2.*abs(l.z)*visibility(vec3f(l.xy,abs(l.z)),slopes);
+}
+
+fn cross_boundary(b:Lobe,eta:f32,rough:bool,origin:vec3f,geo:vec3f,primary_entry:bool)->BoundaryEvent {
     var h=vec3f(0.,0.,1.);
     if rough {h=visible_normal(b.view,b.slopes,sample_disk());}
-    let cosine=saturate(dot(b.view,h));
-    let reflectance=boundary(cosine,eta);
-    let transmitted=random()>=reflectance;
+    let reflectance=boundary(saturate(dot(b.view,h)),eta);
+    var transmitted=random()>=reflectance;
     var outgoing=reflect(-b.view,h);
     var pdf=0.;
-    if transmitted {
-        outgoing=refract(-b.view,h,eta);
-    } else if rough {
+    if rough {
         pdf=0.5*reflectance*distribution(h,b.slopes)*visibility(b.view,b.slopes);
     }
-    var factor=select(1.,eta*eta,transmitted);
-    if rough {
-        let l=vec3f(outgoing.xy,abs(outgoing.z));
-        factor *= 2.*l.z*visibility(l,b.slopes);
+    // At the first air/glass interface, integrate both Fresnel outcomes
+    // when reflection escapes. This removes branch noise from bright cards
+    // while retaining the original MIS weights for each microfacet normal.
+    // With a reflected blocker, sample one branch as usual.
+    var factor=1.;
+    var reflection=vec3f(0.);
+    if primary_entry && reflectance>0. && reflectance<1. && outgoing.z>0. {
+        let ray=Ray(origin,normalize(b.basis*outgoing));
+        if dot(ray.d,geo)>0. && intersect(ray,0.,FAR,true).index==MISS {
+            let radiance=cards(ray,FAR,pdf,vec3f(0.))+environment(ray.d)+dome_escape(ray.d,pdf);
+            reflection=reflectance*radiance*select(1.,masking(outgoing,b.slopes),rough);
+            transmitted=true;
+            factor=1.-reflectance;
+        }
     }
+    if transmitted {
+        outgoing=refract(-b.view,h,eta);
+        pdf=0.;
+        factor*=eta*eta;
+    }
+    if rough {factor*=masking(outgoing,b.slopes);}
     if (outgoing.z<=0. && !transmitted) || (outgoing.z>=0. && transmitted) {
         factor=0.;
     }
-    return BoundaryEvent(b.basis*outgoing,factor,transmitted,pdf);
+    return BoundaryEvent(b.basis*outgoing,factor,transmitted,pdf,reflection);
 }

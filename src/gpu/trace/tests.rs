@@ -221,6 +221,40 @@ fn mirror_reflects_a_skew_card_without_double_counting_it() {
 
 #[test]
 #[ignore = "requires a GPU"]
+fn internal_reflection_cannot_see_the_sky_at_the_bounce_limit() {
+    let mut scene = Scene::default();
+    scene.lighting.ambient = Vec3::ONE;
+    scene.lighting.lights.clear();
+    scene.push(Instance::new(
+        geometry::cuboid(Vec3::splat(2.)).unwrap(),
+        Material {
+            roughness: 0.,
+            ..Material::glass()
+        },
+    ));
+    // Looking diagonally from inside a cube, every interface exceeds the
+    // critical angle. Each reflection only flips a direction component.
+    let mut camera = Camera {
+        eye: Vec3::ZERO,
+        target: Vec3::new(0.92, 1., 1.07),
+        projection: crate::Projection::Orthographic { height: 0.02 },
+        ..Camera::default()
+    };
+    let mut tracer = GpuPathTracer::headless(4, 4).unwrap();
+    let mut frame = Frame::new(8, 8).unwrap();
+    frame.enable_linear();
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    assert!(frame.ids().iter().all(|&id| id == 1));
+    assert!(frame.linear().unwrap().iter().all(|&c| c == Vec3::ZERO));
+
+    // A normal ray through the same solid can reach the environment.
+    camera.target = Vec3::Z;
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    assert!(frame.linear().unwrap().iter().all(|c| c.x > 0.));
+}
+
+#[test]
+#[ignore = "requires a GPU"]
 fn nested_glass_tracks_each_distance_and_samples_volume_scattering() {
     let mut scene = Scene::default();
     scene.lighting.ambient = Vec3::ONE;
@@ -332,6 +366,9 @@ fn glass_mis_weights_only_the_competing_reflection() {
     let mut frame = Frame::new(24, 24).unwrap();
     frame.enable_linear();
     for roughness in [0., 0.15] {
+        // At a smooth unobstructed interface, both Fresnel outcomes are
+        // available without a second path. A single sample should be exact.
+        tracer.samples = if roughness == 0. { 1 } else { 64 };
         scene.instances[0].material = Material {
             roughness,
             base_ior: 1.5,
@@ -341,6 +378,9 @@ fn glass_mis_weights_only_the_competing_reflection() {
         let values = frame.linear().unwrap();
         let avg = values.iter().copied().sum::<Vec3>() / values.len() as f32;
         let expected = Vec3::new(0.96 / (1.5 * 1.5), 0.04, 0.);
+        if roughness == 0. {
+            assert!(values.iter().all(|c| c.abs_diff_eq(expected, 0.0005)));
+        }
         assert!(
             avg.abs_diff_eq(expected, 0.005),
             "roughness={roughness}, average={avg}"

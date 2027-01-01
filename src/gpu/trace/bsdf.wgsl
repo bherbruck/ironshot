@@ -17,8 +17,10 @@ fn lobe(m:Material,n:vec3f,view:vec3f,f0:vec3f)->Lobe {
     }
     let basis = mat3x3f(x,cross(n,x),n);
     let aspect = sqrt(1.-0.92*abs(m.axis.w));
-    let alpha = slope(m.emission.w);
-    let stretch = vec2f(alpha/aspect,max(alpha*aspect,0.0004));
+    // Local half-vectors preserve the narrow GGX peak of polished glass.
+    // Clamp only the slopes, after applying the anisotropic stretch.
+    let alpha = m.emission.w*m.emission.w;
+    let stretch = max(vec2f(alpha/aspect,alpha*aspect),vec2f(0.0001));
     let slopes = select(stretch,stretch.yx,m.axis.w<0.);
     let specular = clamp(max(m.albedo.w,peak(f0)),0.2,1.);
     let coat = m.surface.y*0.25;

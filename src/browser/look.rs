@@ -6,7 +6,70 @@ use crate::{
 };
 use glam::{Mat4, Quat, Vec3, vec3};
 
+#[derive(Default)]
+pub(super) struct Materials {
+    base: Option<Material>,
+    // A present entry containing None explicitly preserves authored PBR maps.
+    parts: std::collections::HashMap<u32, Option<Material>>,
+}
+
+fn preset(finish: &str) -> Result<Option<Material>, String> {
+    let material = match finish {
+        "original" => None,
+        "aluminum" => Some(Material::brushed_aluminum()),
+        "steel" => Some(Material::steel()),
+        "copper" => Some(Material::copper()),
+        "anodized" => Some(Material::anodized(vec3(0.018, 0.19, 0.49))),
+        "plastic" => Some(Material::plastic(vec3(0.84, 0.115, 0.035))),
+        "rubber" => Some(Material::rubber()),
+        "glass" => Some(Material::glass()),
+        _ => return Err("Unknown material".into()),
+    };
+
+    Ok(material)
+}
+
 impl Shot {
+    pub(super) fn part_finish(&mut self, id: u32, finish: &str) -> Result<(), String> {
+        if !self.original.instances.iter().any(|part| part.id == id) {
+            return Err("Part is not in this model".into());
+        }
+        if finish == "inherit" {
+            self.materials.parts.remove(&id);
+        } else {
+            self.materials.parts.insert(id, preset(finish)?);
+        }
+        self.apply_materials();
+        Ok(())
+    }
+
+    pub(super) fn clear_part_finishes(&mut self) {
+        self.materials.parts.clear();
+        self.apply_materials();
+    }
+
+    fn apply_materials(&mut self) {
+        for (part, original) in self
+            .scene
+            .instances
+            .iter_mut()
+            .zip(&self.original.instances)
+        {
+            let choice = self
+                .materials
+                .parts
+                .get(&part.id)
+                .copied()
+                .unwrap_or(self.materials.base);
+            part.material = choice.unwrap_or(original.material);
+            part.textures = if choice.is_some() {
+                None
+            } else {
+                original.textures.clone()
+            };
+        }
+    }
+
     pub(super) fn load_environment(&mut self, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > 16 * 1024 * 1024 {
             return Err("Choose a Radiance HDR file no larger than 16 MiB.".into());
@@ -36,17 +99,7 @@ impl Shot {
         if !(-4.0..=4.0).contains(&exposure) || !(-180.0..=180.0).contains(&angle) {
             return Err("Invalid exposure or rotation".into());
         }
-        let material = match finish {
-            "original" => None,
-            "aluminum" => Some(Material::brushed_aluminum()),
-            "steel" => Some(Material::steel()),
-            "copper" => Some(Material::copper()),
-            "anodized" => Some(Material::anodized(vec3(0.018, 0.19, 0.49))),
-            "plastic" => Some(Material::plastic(vec3(0.84, 0.115, 0.035))),
-            "rubber" => Some(Material::rubber()),
-            "glass" => Some(Material::glass()),
-            _ => return Err("Unknown material".into()),
-        };
+        let material = preset(finish)?;
         let (lo, hi) = match &self.source {
             super::Source::Animated(_, lo, hi) => (*lo, *hi),
             _ => self.original.bounds().ok_or("Empty scene")?,
@@ -152,19 +205,8 @@ impl Shot {
             self.scene.instances.truncate(parts);
         }
         self.scene.lighting = light;
-        for (part, original) in self
-            .scene
-            .instances
-            .iter_mut()
-            .zip(&self.original.instances)
-        {
-            part.material = material.unwrap_or(original.material);
-            part.textures = if material.is_some() {
-                None
-            } else {
-                original.textures.clone()
-            };
-        }
+        self.materials.base = material;
+        self.apply_materials();
         Ok(())
     }
 }
@@ -181,6 +223,32 @@ mod tests {
         ortho: false,
     };
 
+    #[test]
+    fn per_part_finishes_survive_seeking_and_preserve_shared_meshes() {
+        let mut shot = Shot::example("bearing").unwrap();
+        let id = shot.scene.instances[0].id;
+        assert!(shot.part_finish(0, "plastic").is_err());
+        assert!(shot.part_finish(id, "invalid").is_err());
+        shot.part_finish(id, "copper").unwrap();
+        shot.look("steel", "softbox", 0., 0., true, 1.).unwrap();
+        shot.sample(0.45, VIEW);
+        assert_eq!(shot.scene.instances[0].material, Material::copper());
+        assert_eq!(shot.scene.instances[1].material, Material::steel());
+        assert!(std::sync::Arc::ptr_eq(
+            &shot.scene.instances[0].mesh,
+            &shot.scene.instances[1].mesh
+        ));
+        shot.part_finish(id, "original").unwrap();
+        assert_eq!(
+            shot.scene.instances[0].material,
+            shot.original.instances[0].material
+        );
+        shot.part_finish(id, "inherit").unwrap();
+        assert_eq!(shot.scene.instances[0].material, Material::steel());
+        shot.part_finish(id, "glass").unwrap();
+        shot.clear_part_finishes();
+        assert_eq!(shot.scene.instances[0].material, Material::steel());
+    }
     #[test]
     fn hdr_can_rotate_and_failed_import_keeps_the_previous_environment() {
         let mut shot = Shot::example("bearing").unwrap();

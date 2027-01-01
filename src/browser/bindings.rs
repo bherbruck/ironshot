@@ -53,7 +53,16 @@ impl Player {
             .sum()
     }
 
-    /// Select a nondestructive whole-assembly material and lighting override.
+    pub fn part_finish(&mut self, id: u32, finish: &str) -> Result<(), JsValue> {
+        self.shot.part_finish(id, finish)?;
+        Ok(())
+    }
+
+    pub fn clear_part_finishes(&mut self) {
+        self.shot.clear_part_finishes();
+    }
+
+    /// Select the assembly's default material and lighting.
     pub fn look(
         &mut self,
         finish: &str,
@@ -82,6 +91,15 @@ impl Player {
 
     /// Return normalized focus distance for a top-left-origin viewport pick.
     pub fn focus_at(&self, aspect: f32, x: f32, y: f32) -> Option<f32> {
+        self.hit(aspect, x, y).map(|hit| hit.focus)
+    }
+
+    /// Select the nearest visible model instance. The floor is excluded.
+    pub fn part_at(&self, aspect: f32, x: f32, y: f32) -> Option<u32> {
+        self.hit(aspect, x, y).map(|hit| hit.part)
+    }
+
+    fn hit(&self, aspect: f32, x: f32, y: f32) -> Option<super::lens::Hit> {
         let shot = &self.shot;
         super::lens::pick(
             &shot.scene.instances[..shot.original.instances.len()],
@@ -161,6 +179,18 @@ impl WebGpu {
     }
     pub fn trace_error(&self) -> Option<String> {
         self.0.trace_error()
+    }
+    /// Render one raster frame for immediate canvas readback. Unlike an
+    /// interactive draw, this reports a timeout instead of skipping a frame.
+    pub fn capture(&mut self, player: &Player, width: u32, height: u32) -> Result<(), JsValue> {
+        self.0.draw(
+            &player.shot.scene,
+            &player.camera,
+            width,
+            height,
+            Pass::Capture,
+        )?;
+        Ok(())
     }
     pub fn bounces(&mut self, depth: u32) -> Result<(), JsValue> {
         self.0.bounces(depth)?;

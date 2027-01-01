@@ -26,6 +26,8 @@ pub(super) struct SurfaceRenderer {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Pass {
     Preview,
+    // Raster exports cannot skip a pose if the canvas is unavailable.
+    Capture,
     Refine,
     Snapshot,
 }
@@ -141,7 +143,7 @@ impl SurfaceRenderer {
             CurrentSurfaceTexture::Success(output) => (output, false),
             CurrentSurfaceTexture::Suboptimal(output) => (output, true),
             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded
-                if pass != Pass::Snapshot =>
+                if matches!(pass, Pass::Preview | Pass::Refine) =>
             {
                 return Ok(self.tracer.as_ref().map_or(0, |t| t.accumulated_samples()));
             }
@@ -150,7 +152,7 @@ impl SurfaceRenderer {
         let target = self.target.as_ref().expect("configured canvas");
         let mut encoder = device.create_command_encoder(&Default::default());
         let samples = match pass {
-            Pass::Preview => {
+            Pass::Preview | Pass::Capture => {
                 if let Ok(tracer) = &mut self.tracer {
                     tracer.reset();
                 }

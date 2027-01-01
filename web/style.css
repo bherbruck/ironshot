@@ -811,3 +811,40 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
   content: "×";
   font-size: 21px;
 }
+#gifOptions {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+.part-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 106px;
+  align-items: center;
+  gap: 8px;
+}
+.part-controls select {
+  grid-column: 1;
+}
+#pickPart {
+  padding: 0;
+  gap: 6px;
+  height: 32px;
+}
+#pickPart svg {
+  width: 15px;
+}
+#selected {
+  position: absolute;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--accent);
+  box-shadow:
+    0 0 0 1px #141e30,
+    inset 0 0 0 1px #141e30;
+}
+.panel {
+  overscroll-behavior: contain;
+}

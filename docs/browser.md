@@ -17,17 +17,25 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Projection | Perspective or orthographic |
 | Backend | Switch between available renderers |
 | Studio | Change materials, lighting, environment strength, rotation, ground plane and exposure |
+| Pick part | Select one visible instance to edit its finish |
 | HDR | Load a local Radiance panorama, up to 16 MiB and 4,194,304 pixels |
 | Quality | Choose 32, 128 or 512 paths per pixel, or turn refinement off |
 | Camera & light paths | Set secondary bounces, aperture and focus distance |
 | Pick focus on model | Click or tap a visible model surface to set the focal plane |
 | PNG size | Use the current view or request a long edge of 1920, 2560 or 3840 pixels |
 | Export PNG | Save an image without the controls |
-| Escape | Cancel a focus pick, cancel a still render or close Studio |
+| Looping GIF | Render one complete animation from frame zero |
+| Escape | Cancel a pick, cancel an export or close Studio |
 
 The WebGPU path submits the same Rust preview pipeline and WGSL shaders as the desktop renderer. A fullscreen triangle transfers the color attachment to the browser surface. A separate Canvas2D surface uses the Rust CPU rasterizer compiled to Wasm when WebGPU is unavailable, initialization times out, or the device is lost. CPU playback uses a smaller image budget to keep interaction responsive. Browser playback samples absolute time and can skip frames on slower devices.
 
-On a supported WebGPU device the image starts refining after 280 ms of stillness. Moving the view or playing the animation returns to rasterization. GPU preview uses material factors. Texture detail, glass, area-light shadows and indirect reflections resolve during path tracing. CPU fallback uses rasterization only.
+On a supported WebGPU device the image starts refining after 280 ms of stillness. Moving the view or playing the animation returns to rasterization. GPU preview samples material maps. Refraction, area-light shadows and indirect reflections resolve during path tracing. CPU fallback uses rasterization only.
+
+## Part finishes
+
+Open **Studio** and choose **Pick part**. Click or tap a visible surface to pause playback and select the nearest instance. The ground plane is excluded. Choose a finish for that part or use the target menu to switch back to **Assembly**. Previously picked parts remain in the menu.
+
+**Use assembly** removes the selected part's override. **As modeled** keeps its original material and texture maps even when the assembly finish changes. **Clear part finishes** removes all overrides. Edits persist through playback and export, and reset when you switch scenes. For imported models the selectable unit is a placed mesh primitive.
 
 ## Focus and lighting
 
@@ -41,7 +49,15 @@ Two bounces is the default. Try four or more for glass and multiple reflections,
 
 With **Current view**, **Export PNG** saves the image at its current refinement level. For a larger still, choose a long edge under **PNG size**. The dimensions below the menu preserve the viewport proportions within a budget of 8,388,608 pixels. A 16:9 view can reach 3840 × 2160. Square views use a shorter edge.
 
-The larger sizes pause playback. With WebGPU path tracing enabled, the renderer starts a fresh accumulation at the requested resolution and downloads the PNG when it reaches the selected sample count. **Cancel render**, Escape or a view change stops the export. The preview resolution returns after completion or cancellation. With tracing off, the renderer saves a rasterized still directly. For GIF, EXR, movie or frame sequence export use the [native CLI](studio.md).
+The larger sizes pause playback. With WebGPU path tracing enabled, the renderer starts a fresh accumulation at the requested resolution and downloads the PNG when it reaches the selected sample count. **Cancel render**, Escape or a view change stops the export. The preview resolution returns after completion or cancellation. With tracing off, the renderer saves a rasterized still directly.
+
+## Save an animation
+
+In **Studio**, set **Export** to **Looping GIF** and choose a long edge of 320, 640 or 960 pixels. **Fast preview** uses rasterization on either backend. With WebGPU path tracing enabled you can also choose 4, 16 or 32 samples per pixel for each frame. Use tracing for glass, depth of field and indirect lighting. The sample count for the interactive viewport is independent.
+
+Press **Export GIF** to render from frame zero. The exporter evaluates every requested frame in order, even on slower devices. At normal playback speed it writes 24 frames per second. **Every other frame** halves the frame rate and preserves the loop duration. The playback speed menu scales the output rate. GIF stores time in hundredths of a second, so the encoder rounds each frame boundary to keep the loop in sync.
+
+Keep the tab visible while rendering. Progress appears over the preview. Press Escape or **Cancel render** to discard the partial file. The viewer returns to the previous pose and stays paused. The Rust encoder compresses each frame immediately and holds the output in memory up to 128 MiB. Reduce the size or use every other frame if a long animation exceeds this limit. For EXR, movie or frame sequence export use the [native CLI](studio.md).
 
 ## Local models
 
@@ -83,6 +99,10 @@ player.free();
 
 For a CPU-only canvas, pass `player.pixels(width, height)` to `context.putImageData(image, 0, 0)`. For local import use `player.open(file.name, new Uint8Array(await file.arrayBuffer()))`, then call `pose(phase, aspect, yaw, pitch, zoom, orthographic)` before drawing. Angles are radians and one complete loop spans phases 0 to 1. For `focus_at`, viewport coordinates start at the top left and run from 0 to 1. Call `lens` after each pose. Call `bounces` only before starting a new accumulation because it clears the previous sample count.
 
+Use `player.part_at(aspect, x, y)` with the same normalized coordinates as `focus_at`. On a hit, pass the returned instance ID to `player.part_finish(id, "copper")`. Use `"original"` for the authored finish or `"inherit"` to remove that override. Call `player.clear_part_finishes()` to reset every part.
+
+For animation export create `new wasm_bindgen.GifEncoder(width, height, fps)` with dimensions from 1 to 1280 and a frame rate from 1 to 50. Call `encoder.push(image.data)` once per full RGBA frame. Yield to the browser between frames for cancellation and progress. Call `encoder.finish()` to consume the encoder and return a `Uint8Array` or `encoder.free()` to cancel.
+
 ## Verify
 
 ```sh
@@ -91,4 +111,4 @@ npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 ```
 
-To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Set `REQUIRE_GPU=1` to require WebGPU in the second run. The first run always hides WebGPU and exercises the CPU fallback. Both runs validate local imports, failure recovery, timeline controls, resizing, PNG contents and the absence of additional HTTP requests from the page. Tests ran on Chromium under Windows, including a simulated portrait viewport.
+To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Set `REQUIRE_GPU=1` to require WebGPU in the second run. The first run always hides WebGPU and exercises the CPU fallback. Both runs validate local imports, failure recovery, timeline controls, part selection, resizing, PNG contents, GIF cancellation and decoded animation frames, and the absence of additional HTTP requests from the page. Tests ran on Chromium under Windows, including a simulated portrait viewport.

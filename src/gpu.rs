@@ -3,8 +3,18 @@
 //! Share the host's device via [GpuRenderer::from_device_async], record a pass
 //! with [GpuRenderer::encode], then submit the encoder through the same queue.
 //! Native hosts can also render headless into a CPU-readable [crate::Frame].
+//!
+//! The preview applies all five [crate::texture::TextureSet] maps, including
+//! tangent-space normals. Transmission approximates a pane against the
+//! backdrop. Use the path tracer for refracted geometry and absorption.
+//! Visible maps and UV streams must fit one storage buffer binding. Count
+//! four bytes per texel of each distinct image, sampler descriptors, and
+//! eight bytes per textured triangle corner (24 with authored tangents).
+//! Instances share data across frames, including animated poses.
+mod atlas;
 mod meshes;
 mod pipeline;
+mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 mod readback;
 pub mod trace;
@@ -56,6 +66,7 @@ pub struct GpuRenderer {
     adapter_name: Option<String>,
     pipeline: wgpu::RenderPipeline,
     meshes: meshes::MeshCache,
+    textures: Option<preview::Textures>,
     attachments: Option<Attachments>,
     #[cfg(not(target_arch = "wasm32"))]
     export: Option<(Texture, Readback)>,
@@ -94,6 +105,8 @@ impl GpuRenderer {
         let info = adapter.get_info();
         let mut desc = wgpu::DeviceDescriptor::default();
         desc.required_limits.max_buffer_size = adapter.limits().max_buffer_size;
+        desc.required_limits.max_storage_buffer_binding_size =
+            adapter.limits().max_storage_buffer_binding_size;
         let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
         let mut renderer = Self::from_device(device, queue)?;
         renderer.adapter_name = Some(format!("{} ({:?})", info.name, info.backend));
@@ -121,6 +134,7 @@ impl GpuRenderer {
             adapter_name: None,
             pipeline,
             meshes: Default::default(),
+            textures: None,
             attachments: None,
             #[cfg(not(target_arch = "wasm32"))]
             export: None,
@@ -173,9 +187,11 @@ impl GpuRenderer {
         }
         let device = &self.device;
         self.meshes.prepare(device, scene)?;
+        let textures = preview::prepare(&mut self.textures, device, scene)?;
         let bindings = pipeline::snapshot(
             device,
             &self.pipeline,
+            textures,
             scene,
             camera,
             size.width as f32 / size.height as f32,

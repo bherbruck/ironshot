@@ -2,6 +2,7 @@ FROM rust:1.100.0-slim-trixie AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock LICENSE ./
 COPY src/ src/
+COPY examples/titles.rs examples/
 RUN cargo build --locked --release --features gpu --bin ironshot && strip target/release/ironshot
 RUN apt-get update && apt-get install -y --no-install-recommends python3
 COPY container/licenses.py ./
@@ -20,6 +21,7 @@ COPY --from=build /build/target/release/ironshot /usr/local/bin/
 COPY --from=build /build/licenses/ /usr/share/doc/ironshot/
 COPY container/nginx.conf /etc/nginx/nginx.conf
 COPY --chmod=755 container/entrypoint.sh /usr/local/bin/ironshot-entrypoint
+COPY examples/showreel.json /usr/share/doc/ironshot/showreel.json
 COPY dist/ironshot.html /srv/ironshot/index.html
 ENV XDG_RUNTIME_DIR=/tmp/ironshot
 USER 10001:10001

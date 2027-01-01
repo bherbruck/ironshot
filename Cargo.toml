@@ -15,15 +15,20 @@ name = "ironshot"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[example]]
+name = "titles"
+required-features = ["cli"]
+
 [features]
+graphics = ["dep:tiny-skia", "dep:fontdue"]
 default = ["cli"]
-cli = ["dep:clap", "dep:gif", "dep:png", "cycles"]
+cli = ["dep:clap", "dep:gif", "dep:png", "cycles", "graphics", "dep:serde"]
 cycles = ["import", "dep:anyhow", "dep:exr", "dep:tempfile"]
 import = ["dep:gltf", "dep:base64", "dep:image", "dep:serde_json"]
 
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
 
-browser = ["import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+browser = ["dep:gif", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { version = "=0.2.129", optional = true }
@@ -31,6 +36,9 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", features = ["HtmlCanvasElement","CanvasRenderingContext2d","ImageData"], optional = true }
 
 [dependencies]
+serde = {version="1", features=["derive"], optional=true}
+tiny-skia = { version = "0.12", optional = true }
+fontdue = { version = "0.9", optional = true }
 tempfile = { version = "3", optional = true }
 serde_json = { version = "1", optional = true }
 wgpu = { version = "30", default-features = false, features = ["std","dx12","metal","vulkan","wgsl"], optional = true }

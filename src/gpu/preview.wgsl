@@ -4,6 +4,7 @@ struct Globals {
     eye: vec4f,
     ambient: vec4f,
     studio: vec4f,
+    background: vec4f,
     counts: vec4u,
 }
 struct Light { direction: vec4f, radiance: vec4f }
@@ -17,6 +18,7 @@ struct Object {
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var<storage,read> objects: array<Object>;
 @group(0) @binding(2) var<storage,read> lights: array<Light>;
+@group(0) @binding(3) var<storage,read> atlas: array<u32>;
 
 struct Vertex {
     @builtin(position) clip: vec4f,
@@ -24,13 +26,52 @@ struct Vertex {
     @location(1) normal: vec3f,
     @location(2) @interpolate(flat) index: u32,
     @location(3) @interpolate(flat) face: u32,
+    @location(4) uv: vec2f,
+    @location(5) tangent: vec4f,
 }
 @vertex
 fn vertex(@location(0) pos: vec3f, @location(1) normal: vec3f,
-          @location(2) face: u32, @builtin(instance_index) i: u32) -> Vertex {
+          @location(2) face: u32, @builtin(instance_index) i: u32,
+          @builtin(vertex_index) vertex_id: u32) -> Vertex {
     let p = objects[i].model * vec4f(pos, 1.);
     let n = objects[i].normal * vec4f(normal, 0.);
-    return Vertex(globals.vp * p, p.xyz, n.xyz, i, face);
+    var uv = vec2f(0.);
+    var tangent = vec4f(0.);
+    let stream = objects[i].keys.z;
+    if stream != 0u {
+        let stride = atlas[stream];
+        let addr = stream + 1u + stride * vertex_id;
+        uv = pair(addr);
+        if stride == 6u {
+            let t = read_tangent(addr + 2u);
+            let m = objects[i].model;
+            let basis = mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz);
+            tangent = vec4f(basis * t.xyz, t.w * sign(determinant(basis)));
+        }
+    }
+    return Vertex(globals.vp * p, p.xyz, n.xyz, i, face, uv, tangent);
+}
+
+fn surface_normal(n: vec3f, v: Vertex, dx: vec3f, dy: vec3f, du: vec2f, dv: vec2f,
+                  map: u32, scale: f32) -> vec3f {
+    var t = v.tangent.xyz;
+    var b = cross(n,t) * sign(v.tangent.w);
+    if atlas[objects[v.index].keys.z] == 2u {
+        // Solve the tangent basis using the same UV gradients as the triangle,
+        // preserving mirrored islands and falling back for degenerate UVs.
+        let s = sign(du.x * dv.y - du.y * dv.x);
+        t = (dx * dv.y - dy * du.y) * s;
+        b = (dy * du.x - dx * dv.x) * s;
+    }
+    t -= n * dot(n,t);
+    if dot(t,t) == 0. { return n; }
+    t = normalize(t);
+    let axis = cross(n,t);
+    let side = select(-1., 1., dot(axis,b) >= 0.);
+    let local = sample_map(map,v.uv,false) * 2. - vec3f(1.);
+    let world = (t * local.x + axis * side * local.y) * scale + n * local.z;
+    if dot(world,world) == 0. { return n; }
+    return normalize(world);
 }
 
 struct Fragment {
@@ -42,11 +83,30 @@ struct Fragment {
 fn fragment(v: Vertex) -> Fragment {
     let obj = objects[v.index];
     let view = normalize(globals.eye.xyz - v.world * globals.eye.w);
-    var geom = normalize(cross(dpdx(v.world), dpdy(v.world)));
+    let dx = dpdx(v.world);
+    let dy = dpdy(v.world);
+    let du = dpdx(v.uv);
+    let dv = dpdy(v.uv);
+    var geom = normalize(cross(dx,dy));
     if dot(geom,view) < 0. { geom = -geom; }
     var n = normalize(v.normal);
     if dot(n,geom) < 0. { n = -n; }
     if dot(v.normal,v.normal) == 0. || dot(n,view) <= 0. { n = geom; }
-    let rgb = shade(obj.material,n,view);
+    var m = obj.material;
+    var transmission = bitcast<f32>(obj.keys.w);
+    let maps = obj.keys.y;
+    if maps != 0u {
+        let albedo = sample_map(atlas[maps], v.uv, true);
+        let mr = sample_map(atlas[maps+1u], v.uv, false);
+        let emission = sample_map(atlas[maps+2u], v.uv, true);
+        m.albedo *= vec4f(albedo, mr.b);
+        m.emission *= vec4f(emission, mr.g);
+        transmission *= sample_map(atlas[maps+3u], v.uv, false).r;
+        let normal_map = atlas[maps+4u];
+        if normal_map != 0u {
+            n = surface_normal(n, v, dx, dy, du, dv, normal_map, bitcast<f32>(atlas[maps+5u]));
+        }
+    }
+    let rgb = shade(m,n,view,transmission);
     return Fragment(vec4f(grade(rgb),1.), vec4f(rgb,1.), vec2u(obj.keys.x, v.face));
 }

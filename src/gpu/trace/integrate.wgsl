@@ -8,6 +8,7 @@ fn path(start: Ray) -> vec3f {
     var count = 0u;
     var pdf = 0.;
     var eta_compensation = 1.;
+    var opaque_bounces = 0u;
     for (var depth = 0u; depth <= globals.counts.z; depth++) {
         var absorption = vec3f(0.);
         var incident_ior = 1.;
@@ -86,25 +87,17 @@ fn path(start: Ray) -> vec3f {
             let rough = m.emission.w>0. && eta!=1.;
             if rough {
                 m.medium.w = eta;
-                result += weight * direct(origin,geo,m,b,depth<globals.counts.z);
+                result += weight * direct(origin,geo,m,b);
             }
-            let event = cross_boundary(b,eta,rough);
+            let event = cross_boundary(b,eta,rough,origin,geo,depth==0u && entering);
+            result += weight * event.reflection;
             let side = dot(geo,event.direction);
             if event.factor<=0. || (event.transmitted && side>=0.) || (!event.transmitted && side<=0.) {break;}
-            if depth==globals.counts.z {
-                var sky=environment(event.direction);
-                if globals.panorama.w>0. {
-                    let escape=Ray(select(origin,p-geo*bias,event.transmitted),normalize(event.direction));
-                    if intersect(escape,0.,FAR,true).index==MISS {
-                        sky+=event.factor*dome_escape(escape.d,event.pdf);
-                    }
-                }
-                return result + weight * sky;
-            }
             weight *= event.factor;
             pdf = event.pdf;
             if event.transmitted {
                 if entering {
+                    if count>=32u {break;}
                     media[count] = tri.object;
                     count++;
                 } else if count>0u {
@@ -116,33 +109,36 @@ fn path(start: Ray) -> vec3f {
                 ray=Ray(origin,normalize(event.direction));
             }
         } else {
+            opaque_bounces++;
             if transmission>0. {m.albedo.w=min(m.albedo.w/(1.-transmission),1.);}
             let f0 = mix(vec3f(dielectric(m.surface.x)),m.albedo.rgb,m.albedo.w);
             let b = lobe(m,n,v,f0);
-            result += weight * direct(origin,geo,m,b,depth<globals.counts.z);
-            if depth == globals.counts.z {
-                var indirect = globals.ambient.rgb*m.albedo.rgb;
-                if globals.studio.x>0. {
-                    indirect += studio_reflection(m,n,v,f0);
-                }
-                if globals.panorama.w>0. {
-                    // A terminal BSDF visibility ray keeps sharp metallic
-                    // reflections low-variance, even with zero extra bounces.
-                    let event=scatter(m,b);
-                    if event.pdf>0. && dot(event.direction,geo)>0. &&
-                       intersect(Ray(origin,event.direction),0.,FAR,true).index==MISS {
-                        indirect += event.weight*dome_escape(event.direction,event.pdf);
-                    }
-                }
-                return result + weight*indirect;
-            }
+            result += weight * direct(origin,geo,m,b);
             let event = scatter(m,b);
             if event.pdf<=0. || dot(event.direction,geo)<=0. { break; }
             pdf = event.pdf;
             weight *= event.weight;
             ray = Ray(origin,event.direction);
         }
-        if depth >= 2u {
+        // Trace one final visibility ray for direct illumination. In particular,
+        // a path trapped by total internal reflection cannot see the sky.
+        if depth==globals.counts.z {
+            let blocker=intersect(ray,0.,FAR,false);
+            var extinction=vec3f(0.);
+            if count>0u {
+                let medium=objects[media[count-1u]];
+                extinction=medium.glass.rgb+medium.material.medium.y;
+            }
+            result+=weight*cards(ray,blocker.t,pdf,extinction);
+            if blocker.index==MISS {
+                result+=weight*(environment(ray.d)+dome_escape(ray.d,pdf));
+            }
+            break;
+        }
+        // Let the first diffuse bounce finish its glass chain before roulette.
+        // Otherwise only a few paths connect a dark receiver to a bright light
+        // through the refractive boundaries above it.
+        if depth >= 2u && opaque_bounces>=2u {
             let survival = clamp(peak(weight)*eta_compensation,0.05,0.95);
             if random()>=survival { break; }
             weight /= survival;
@@ -152,19 +148,8 @@ fn path(start: Ray) -> vec3f {
     return result;
 }
 
-// First two Sobol dimensions with an independent digital shift per pixel.
-// The second direction matrix is Pascal's triangle modulo two. Factor the
-// transform into butterfly stages. Batch boundaries never reset the sequence.
-fn film(index: u32, seed: u32, pixel: vec2u) -> vec2f {
-    let x = reverseBits(index);
-    var y = x;
-    y ^= (y & 0x55555555u) << 1u;
-    y ^= (y & 0x33333333u) << 2u;
-    y ^= (y & 0x0f0f0f0fu) << 4u;
-    y ^= (y & 0x00ff00ffu) << 8u;
-    y ^= y << 16u;
-    let shift = vec2u(scramble(seed ^ 0x7389b3ddu),scramble(seed ^ 0x5c419b79u));
-    let uv = (vec2f((vec2u(x,y) ^ shift) >> vec2u(9u)) + 0.5) / 8388608.;
+fn film(pixel: vec2u) -> vec2f {
+    let uv = vec2f(random(),random());
     // Inverse CDF of a normalized tent. Widen the footprint across pixel edges.
     let lo = select(vec2f(0.),vec2f(0.125),pixel == vec2u(0u));
     let hi = select(vec2f(1.),vec2f(0.875),pixel + 1u == globals.image.xy);
@@ -192,11 +177,11 @@ fn integrate(@builtin(global_invocation_id) id: vec3u) {
     } else {
         accum = sums[i];
     }
+    pixel_seed = scramble(i+globals.counts.w*0x9e3779b9u);
     for (var s=0u; s<globals.image.w; s++) {
-        state = scramble(i+globals.counts.w*0x9e3779b9u) ^ scramble(globals.image.z+s);
-        let pixel = vec2f(id.xy)+film(globals.image.z+s,i+globals.counts.w*0x9e3779b9u,id.xy);
-        // Keep the existing independent lens and bounce dimensions.
-        state += 0x3c6ef372u;
+        path_index = globals.image.z+s;
+        dimension = 0u;
+        let pixel = vec2f(id.xy)+film(id.xy);
         let value = path(primary(pixel,sample_disk()));
         accum = vec4f(accum.rgb + clamp(value,vec3f(0.),vec3f(65504.)),accum.w);
     }

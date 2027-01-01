@@ -24,3 +24,11 @@ render --frames 3 --hevc -o test.mp4
 docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ffprobe "$image" \
     -v error -select_streams v:0 -show_entries stream=codec_name,nb_frames \
     -of csv=p=0 /data/test.mp4 | grep -Fx 'hevc,3'
+
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ffmpeg "$image" \
+    -v error -f lavfi -i anullsrc=r=44100:cl=mono -t 0.1 /data/silence.wav
+printf '%s\n' '{"tracks":[[{"start":0,"end":13,"orbit":[0,30]}]]}' > "$tmp/edit.json"
+render --project edit.json --at 1 --audio silence.wav --lufs -16 -o mix.mp4
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ffprobe "$image" \
+    -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,duration \
+    -of csv=p=0 /data/mix.mp4 | grep -Fx 'aac,48000,2,0.500000'

@@ -21,6 +21,8 @@
 pub mod animation;
 pub mod cad;
 pub mod camera;
+#[cfg(feature = "graphics")]
+pub mod compositor;
 #[cfg(all(feature = "cycles", not(target_arch = "wasm32")))]
 pub mod cycles;
 pub mod demo;
@@ -32,12 +34,14 @@ pub use film::FilmError;
 #[cfg(feature = "import")]
 pub mod export;
 pub mod fluid;
+pub mod fracture;
 mod frame;
 pub mod geometry;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "import")]
 pub mod import;
+pub mod master;
 pub mod nodes;
 pub mod post;
 pub mod product;
@@ -47,6 +51,7 @@ pub mod rigid;
 mod scene;
 pub mod shading;
 pub mod simulation;
+pub mod smoke;
 pub mod texture;
 pub mod trace;
 

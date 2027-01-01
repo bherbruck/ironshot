@@ -82,10 +82,11 @@ impl Globals {
 pub(super) struct Pipelines {
     integrate: wgpu::ComputePipeline,
     resolve: wgpu::RenderPipeline,
+    sobol: wgpu::TextureView,
 }
 
 impl Pipelines {
-    pub fn new(device: &Device) -> Self {
+    pub fn new(device: &Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot path tracing"),
             source: wgpu::ShaderSource::Wgsl(
@@ -95,6 +96,8 @@ impl Pipelines {
                     include_str!("../lighting.wgsl"),
                     "\n",
                     include_str!("atlas.wgsl"),
+                    "\n",
+                    include_str!("../sampler.wgsl"),
                     "\n",
                     include_str!("scatter.wgsl"),
                     "\n",
@@ -152,7 +155,35 @@ impl Pipelines {
             multiview_mask: None,
             cache: None,
         });
-        Self { integrate, resolve }
+        // Share the CPU tracer's digital net. An integer texture keeps the
+        // compute shader within WebGPU's eight portable storage bindings.
+        let net = &crate::trace::NET;
+        let sobol = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("Sobol directions"),
+                    size: wgpu::Extent3d {
+                        width: net[0].len() as u32,
+                        height: net.len() as u32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R16Uint,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                bytemuck::cast_slice(net.as_flattened()),
+            )
+            .create_view(&Default::default());
+        Self {
+            integrate,
+            resolve,
+            sobol,
+        }
     }
 
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, pass: Pass<'_>) {
@@ -196,6 +227,10 @@ impl Pipelines {
                     wgpu::BindGroupEntry {
                         binding: 11,
                         resource: wgpu::BindingResource::TextureView(&world.distribution.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::TextureView(&self.sobol),
                     },
                 ],
             });

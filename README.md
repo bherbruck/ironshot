@@ -12,7 +12,18 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 
 ## Open in a browser
 
-Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline and export PNGs. Pause to path trace with WebGPU. Change the material, load an HDR environment or adjust the exposure in Studio. Both WebGPU and the CPU raster fallback run offline. [Browser controls, build and embedding](docs/browser.md)
+Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline, select individual parts, change finishes and export PNGs or animated GIFs. Pause to path trace with WebGPU. Change the material, load an HDR environment or adjust the exposure in Studio. Both WebGPU and the CPU raster fallback run offline. [Browser controls, build and embedding](docs/browser.md)
+
+## Cut a short film
+
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/film-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/film-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md)
+
+The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
+
+```sh
+ironshot --project examples/showreel.json --at 34 -o cut.png
+ironshot --project examples/showreel.json --gpu --trace 96 --bounces 6 --denoise --vignette 0.23 --width 1280 --height 720 -o film.mp4
+```
 
 ## Finish a shot in Cycles
 
@@ -126,7 +137,8 @@ The starting point is Anomaly's MIT-licensed [Bloodshot, revision b3410cf](https
 | geometry and procedural modeling | [Loop subdivision and displacement](src/geometry/refine.rs), [strand meshes](src/geometry/strands.rs), [signed distance fields, booleans and meshing](src/geometry/sdf.rs) |
 | geometry/io | [OBJ, STL and glTF 2.0 triangle lists](src/import.rs), [PNG/JPEG PBR maps](src/texture.rs) and [glTF clips with skins and morph targets](src/import/motion.rs), [GLB export](src/export.rs). OBJ expects convex faces. |
 | trace and grading | [CPU](src/trace.rs) and [GPU](src/gpu/trace.rs) path tracing, [materials](src/shading/material.rs), [procedural texture graphs](src/nodes.rs), [HDR and area lights](src/shading/environment.rs), [denoising](src/denoise.rs), [LUTs and effects](src/post.rs) |
-| rigging and simulation | [Skeletons, joint tracks and weighted skinning](src/animation/rig.rs), [particles, springs, cloth and contact planes](src/simulation.rs), [rigid bodies](src/rigid.rs), [liquid pours](src/fluid.rs) |
+| rigging and simulation | [Skeletons, joint tracks and weighted skinning](src/animation/rig.rs), [particles, springs, cloth and contact planes](src/simulation.rs), [rigid bodies](src/rigid.rs), [liquid pours](src/fluid.rs), [convex fracture](src/fracture.rs) and [smoke](src/smoke.rs) |
+| film tools | [JSON edits](docs/film.md), [vector compositing and titles](src/compositor.rs), [stereo mastering](src/master.rs) |
 | editing and output | [Layer compositing and mattes](src/film.rs), [timeline and stereo PCM mixing](src/edit.rs), [PNG, EXR, GIF and video](src/output.rs) |
 | CAD additions | [Raster preview](src/raster.rs), [coordinate conversion](src/cad.rs), [picking and outlines](src/frame.rs), [product lighting](src/product.rs) |
 

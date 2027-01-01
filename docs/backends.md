@@ -43,7 +43,7 @@ fn record(renderer: &mut GpuRenderer, encoder: &mut wgpu::CommandEncoder,
 3. Record the preview with `encode`. The host owns submission and presentation. This path creates neither a staging buffer nor a CPU image.
 4. Access `picking_texture()` (RG32Uint instance and face), `depth_texture()` (Depth32Float), and `linear_texture()` (RGBA16Float) after encoding. Copy or consume those attachments before the next encode, which may reuse them. Each pass snapshots camera and object data, so multiple poses can share a command buffer.
 
-Only visible meshes remain resident. Instances holding the same `Arc<Mesh>` reuse the vertex buffer. Adjacent occurrences of one asset share a draw. Animated poses update the transform and material data. The pipeline expands triangles on initial upload to retain face labels and flat normals. Each triangle costs 84 bytes in GPU vertex storage.
+Only visible meshes remain resident. Instances holding the same `Arc<Mesh>` reuse the vertex buffer. Adjacent occurrences of one asset share a draw. Animated poses update the transform and material data. The pipeline expands triangles on initial upload to retain face labels and flat normals. Each triangle costs 84 bytes in GPU vertex storage. The preview uses a separate storage buffer for unique RGBA8 images, descriptors and texture attributes. Textured vertices add 8 bytes each for UVs or 24 bytes with tangents. Instances share these uploads.
 
 ## Progressive tracing
 

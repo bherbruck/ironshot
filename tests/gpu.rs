@@ -147,6 +147,10 @@ fn headless_matches_cpu_across_resizes_and_mesh_changes() {
 #[ignore = "requires a GPU"]
 fn host_can_record_two_distinct_poses_before_submission() {
     use ironshot::gpu::{COLOR, wgpu};
+    use ironshot::{
+        glam::Vec2,
+        texture::{Texture, TextureMap, TextureSet},
+    };
     let host = GpuRenderer::headless().unwrap();
     let device = host.device();
     let queue = host.queue();
@@ -186,12 +190,21 @@ fn host_can_record_two_distinct_poses_before_submission() {
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let panel = &mut scene.instances[1];
+    panel.mesh = Arc::new((*panel.mesh).clone().with_uvs(vec![Vec2::ZERO; 4]).unwrap());
     for (index, image) in poses.iter().enumerate() {
-        scene.instances[1].material.emission = if index == 0 {
-            Vec3::X * 10.
+        // A new material and atlas for each pass. The first draw must still
+        // see its red map after the renderer replaces it with green.
+        scene.instances[1].material.emission = Vec3::splat(10. + index as f32);
+        let texel = if index == 0 {
+            vec![255, 0, 0, 255]
         } else {
-            Vec3::Y * 10.
+            vec![0, 255, 0, 255]
         };
+        scene.instances[1].textures = Some(Arc::new(TextureSet {
+            emission: Some(TextureMap::new(Texture::from_rgba8(1, 1, texel).unwrap())),
+            ..Default::default()
+        }));
         embedded
             .encode(&mut commands, &scene, &camera, image)
             .unwrap();
@@ -223,4 +236,80 @@ fn host_can_record_two_distinct_poses_before_submission() {
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let pixels = buffer.get_mapped_range(..).unwrap();
     assert!(pixels[0] > pixels[1] && pixels[257] > pixels[256]);
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn preview_samples_shared_maps_and_invalidates_edited_materials() {
+    use ironshot::glam::{Affine2, Vec2, Vec4};
+    use ironshot::texture::{Filter, Texture, TextureMap, TextureSet, Wrap};
+    let mut renderer = GpuRenderer::headless().unwrap();
+    eprintln!("adapter: {:?}", renderer.adapter_name());
+    let mut scene = panels();
+    let camera = Camera {
+        eye: Vec3::Z * 5.5,
+        near: 0.5,
+        far: 20.0,
+        ..Camera::default()
+    };
+    let uv = vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
+    let flat = Arc::new(
+        (*scene.instances[0].mesh)
+            .clone()
+            .with_uvs(uv.clone())
+            .unwrap(),
+    );
+    let smooth = Arc::new(
+        (*scene.instances[1].mesh)
+            .clone()
+            .with_uvs(uv)
+            .unwrap()
+            .with_tangents(vec![Vec4::new(0., 1., 0., -1.); 4])
+            .unwrap(),
+    );
+    let mut tiled = TextureMap::new(
+        Texture::from_rgba8(
+            2,
+            2,
+            vec![
+                255, 120, 50, 255, 12, 242, 89, 255, 197, 130, 208, 255, 79, 147, 241, 255,
+            ],
+        )
+        .unwrap(),
+    );
+    tiled.transform =
+        Affine2::from_scale_angle_translation(Vec2::new(1.6, 1.9), 0.25, Vec2::new(-0.6, -0.2));
+    tiled.wrap_v = Wrap::Mirror;
+    let mut scalar = tiled.clone();
+    scalar.filter = Filter::Nearest;
+    scalar.wrap_u = Wrap::Clamp;
+    scalar.transform = Affine2::from_translation(Vec2::new(-0.3, 0.2));
+    let maps = Arc::new(TextureSet {
+        base_color: Some(tiled.clone()),
+        metallic_roughness: Some(scalar.clone()),
+        emission: Some(tiled),
+        transmission: Some(scalar),
+        normal: Some(TextureMap::new(
+            Texture::from_rgba8(1, 1, vec![185, 91, 220, 255]).unwrap(),
+        )),
+        normal_scale: 0.61,
+    });
+    for (i, instance) in scene.instances.iter_mut().enumerate() {
+        instance.mesh = if i == 1 { smooth.clone() } else { flat.clone() };
+        instance.textures = Some(maps.clone());
+        instance.material.metallic = 0.42;
+        instance.material.transmission = 0.6;
+    }
+    scene.instances[1].transform *= Mat4::from_scale(vec3(-1., 1., 1.));
+    let mut frame = Frame::new(377, 211).unwrap();
+    frame.enable_linear();
+    compare_frame(&mut renderer, &scene, camera, &mut frame);
+    scene.instances[1].transform *= Mat4::from_rotation_z(0.25);
+    compare_frame(&mut renderer, &scene, camera, &mut frame);
+    Arc::make_mut(scene.instances[0].textures.as_mut().unwrap()).base_color = None;
+    scene.instances.swap(1, 2); // Adjacent instances of one mesh, different texture sets.
+    compare_frame(&mut renderer, &scene, camera, &mut frame);
+    scene.instances[1].textures = None;
+    compare_frame(&mut renderer, &scene, camera, &mut frame);
+    assert_eq!(renderer.cached_meshes(), 2);
 }

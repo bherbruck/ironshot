@@ -45,7 +45,7 @@ const EXTRA: [u64; AXES - 8] = [
     0x1ed413a542aa,0x136bdbfefa88,0x0c9ed606b535,0x1511c5e70716,
 ];
 
-static NET: [[u16; AXES]; SAMPLES] = {
+pub(crate) static NET: [[u16; AXES]; SAMPLES] = {
     let mut net = [[0u16; AXES]; SAMPLES];
     let mut axis = 0;
     while axis < AXES {

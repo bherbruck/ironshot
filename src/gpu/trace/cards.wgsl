@@ -38,8 +38,8 @@ fn cards(ray:Ray,far:f32,pdf:f32,absorption:vec3f)->vec3f {
 }
 
 // Sample each rectangle uniformly in area, converting the pdf to inverse
-// steradians. Only compare techniques when a BSDF sample will also be drawn.
-fn direct(origin:vec3f,geo:vec3f,m:Material,b:Lobe,secondary:bool)->vec3f {
+// steradians. Every depth also draws a BSDF sample for direct visibility.
+fn direct(origin:vec3f,geo:vec3f,m:Material,b:Lobe)->vec3f {
     var result=dome_direct(origin,geo,m,b);
     for (var i=0u;i<globals.counts.x;i++) {
         let light=lights[i];
@@ -61,7 +61,7 @@ fn direct(origin:vec3f,geo:vec3f,m:Material,b:Lobe,secondary:bool)->vec3f {
         if local.z<=0. || dot(geo,l)<=0. {continue;}
         if intersect(Ray(origin,l),0.,distance_to_light,true).index!=MISS {continue;}
         let e=evaluate(m,b,local);
-        let weight=select(1.,mis(pdf,e.pdf),secondary && finite);
+        let weight=select(1.,mis(pdf,e.pdf),finite);
         result+=e.value*light.radiance.rgb*(local.z*weight/pdf);
     }
     return result;

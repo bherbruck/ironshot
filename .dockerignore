@@ -3,6 +3,10 @@
 !Cargo.lock
 !LICENSE
 !src/
+!examples/
+examples/*
+!examples/titles.rs
+!examples/showreel.json
 !container/
 !dist/
 dist/*

@@ -1,0 +1,197 @@
+use super::*;
+use crate::{
+    Camera, DirectionalLight, Frame, Instance, PathTracer, Scene, geometry, shading::AreaLight,
+};
+use glam::Mat4;
+use rayon::ThreadPoolBuilder;
+
+fn studio(sphere: bool, ior: f32, scale: f32) -> Scene {
+    let mut scene = Scene::default();
+    scene.lighting.ambient = Vec3::ZERO;
+    scene.lighting.lights = vec![DirectionalLight::new(Vec3::Z, Vec3::ONE)];
+    let receiver = Material {
+        albedo: Vec3::ONE,
+        roughness: 1.0,
+        base_ior: 1.0,
+        ..Default::default()
+    };
+    let floor = geometry::cuboid(Vec3::new(12., 12., 0.1) * scale).unwrap();
+    scene.push(
+        Instance::new(floor, receiver)
+            .with_transform(Mat4::from_translation(-Vec3::Z * 0.05 * scale)),
+    );
+    let lens = if sphere {
+        geometry::sphere(scale, 32, 16).unwrap()
+    } else {
+        geometry::cuboid(Vec3::new(2., 2., 0.5) * scale).unwrap()
+    };
+    let glass = Material {
+        roughness: 0.0,
+        base_ior: ior,
+        ..Material::glass()
+    };
+    scene.push(
+        Instance::new(lens, glass).with_transform(Mat4::from_translation(Vec3::Z * 1.5 * scale)),
+    );
+    scene
+}
+
+fn prepare(scene: &Scene, photons: u32, radius: f32) -> PreparedScene<'_> {
+    PathTracer {
+        samples: 1,
+        bounces: 0,
+        seed: 13,
+    }
+    .prepare(scene)
+    .with_caustics(Caustics {
+        photons,
+        radius,
+        ..Default::default()
+    })
+}
+
+fn center(scene: &PreparedScene<'_>, scale: f32) -> Vec3 {
+    let camera = Camera {
+        eye: Vec3::new(4.0, 0.0, 0.8) * scale,
+        target: Vec3::ZERO,
+        near: 0.01 * scale,
+        far: 10.0 * scale,
+        ..Default::default()
+    };
+    let mut frame = Frame::new(1, 1).unwrap();
+    frame.enable_linear();
+    scene.render(&camera, &mut frame);
+    assert_eq!(frame.pick(0, 0).unwrap().id, scene.scene.instances[0].id);
+    frame.linear().unwrap()[0]
+}
+
+#[test]
+fn lens_focus_is_refraction_and_not_shadow_brightening() {
+    let flat = studio(true, 1.0, 1.0);
+    let lens = studio(true, 1.5, 1.0);
+    assert_eq!(center(&prepare(&lens, 0, 0.), 1.), Vec3::ZERO);
+    let uniform = center(&prepare(&flat, 4096, 0.18), 1.).x;
+    let focused = center(&prepare(&lens, 4096, 0.18), 1.).x;
+    assert!(uniform > 0.15 && uniform < 0.55, "{uniform}");
+    assert!(
+        focused > 5.0 * uniform,
+        "focused {focused} vs clear {uniform}"
+    );
+}
+
+#[test]
+fn slab_conserves_incident_flux_across_budgets_and_shared_sources() {
+    let mut scene = studio(false, 1., 1.);
+    scene.instances[1].material.absorption = Vec3::X * (2.0 * std::f32::consts::LN_2);
+    // Projected area is four, path length inside the slab is 0.5.
+    for count in [256, 2048] {
+        let map = prepare(&scene, count, 0.2);
+        assert_eq!(map.caustic_photons(), count as usize);
+        let flux = map
+            .caustics
+            .unwrap()
+            .points
+            .iter()
+            .map(|p| p.flux)
+            .sum::<Vec3>();
+        assert!(flux.abs_diff_eq(Vec3::new(2.0, 4.0, 4.0), 1e-4), "{flux:?}");
+        scene.lighting.lights = vec![DirectionalLight::new(Vec3::Z, Vec3::splat(0.5)); 2];
+    }
+}
+
+#[test]
+fn scale_and_parallel_schedule_preserve_the_kernel() {
+    let probe = |workers, scale| {
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        let scene = studio(false, 1.0, scale);
+        pool.install(|| {
+            let prepared = prepare(&scene, 1024, 0.);
+            (
+                prepared.caustic_radius().unwrap() / scale,
+                center(&prepared, scale),
+            )
+        })
+    };
+    let baseline = probe(1, 1.0);
+    assert_eq!(baseline, probe(3, 1.0));
+    let large = probe(2, 100.);
+    assert!((baseline.0 - large.0).abs() < 1e-5);
+    assert!(baseline.1.abs_diff_eq(large.1, 1e-4));
+}
+
+#[test]
+fn area_source_focus_and_blockers() {
+    let mut scene = studio(true, 1.5, 1.0);
+    scene.lighting.lights.clear();
+    scene.lighting.areas.push(AreaLight::new(
+        Vec3::Z * 6.,
+        Vec3::X * 0.5,
+        -Vec3::Y * 0.5,
+        Vec3::splat(144.),
+    ));
+    let lit = prepare(&scene, 4096, 0.22);
+    assert!(lit.caustic_photons() > 300);
+    assert!(center(&lit, 1.0).x > 0.4);
+    let blocker = geometry::cuboid(Vec3::new(5., 5., 0.1)).unwrap();
+    scene.push(
+        Instance::new(blocker, Material::default())
+            .with_transform(Mat4::from_translation(Vec3::Z * 4.)),
+    );
+    let dark = prepare(&scene, 512, 0.22);
+    assert_eq!(dark.caustic_photons(), 0);
+    assert_eq!(center(&dark, 1.), Vec3::ZERO);
+}
+
+/// Index-matched glass introduces no bending. Its area-light estimate
+/// should match the unobstructed panel, including when camera paths have
+/// enough bounces to traverse both interfaces and reach the same source.
+#[test]
+fn area_paths_are_not_counted_again_after_refraction() {
+    let mut scene = studio(false, 1.0, 1.0);
+    scene.lighting.lights.clear();
+    scene.lighting.areas.push(AreaLight::new(
+        Vec3::Z * 4.,
+        Vec3::X * 1.5,
+        -Vec3::Y * 1.5,
+        Vec3::splat(8.),
+    ));
+    let camera = Camera {
+        eye: Vec3::new(4.0, 0.0, 0.8),
+        target: Vec3::ZERO,
+        projection: crate::Projection::Orthographic { height: 0.0001 },
+        ..Default::default()
+    };
+    let render = |prepared: &PreparedScene<'_>| {
+        let mut frame = Frame::new(1, 1).unwrap();
+        frame.enable_linear();
+        prepared.render(&camera, &mut frame);
+        frame.linear().unwrap()[0].x
+    };
+    let tracer = PathTracer {
+        samples: 512,
+        bounces: 0,
+        seed: 12,
+    };
+    scene.instances[1].visible = false;
+    let reference = render(&tracer.prepare(&scene));
+    scene.instances[1].visible = true;
+    let mut prepared = tracer.prepare(&scene).with_caustics(Caustics {
+        photons: 8192,
+        radius: 0.4,
+        ..Default::default()
+    });
+    let forward = render(&prepared);
+    assert!(
+        reference > 0.0 && (forward / reference - 1.0).abs() < 0.2,
+        "{forward} vs {reference}"
+    );
+    prepared.settings.bounces = 3;
+    let combined = render(&prepared);
+    assert!(
+        (combined / forward - 1.0).abs() < 0.005,
+        "{combined} vs {forward}"
+    );
+}

@@ -6,10 +6,29 @@ fn scramble(x: u32) -> u32 {
     return k ^ (k >> 16u);
 }
 
-var<private> state: u32;
+// The first 1024 paths share the CPU tracer's digital net and nested
+// scramble. Hash dimensions beyond the table instead of cycling its rows.
+@group(0) @binding(12) var sobol: texture_2d<u32>;
+var<private> pixel_seed: u32;
+var<private> path_index: u32;
+var<private> dimension: u32;
 fn random() -> f32 {
-    state += 0x9e3779b9u;
-    return (f32(scramble(state) >> 9u) + 0.5) * (1.0 / 8388608.);
+    let cell = vec2u(dimension, path_index);
+    let key = pixel_seed + dimension;
+    dimension++;
+    var bits = 0u;
+    if all(cell < textureDimensions(sobol)) {
+        let seed = scramble(key);
+        var x = textureLoad(sobol, vec2i(cell), 0).x;
+        x ^= x * 0x3d20adeau;
+        x = (x + seed) * ((seed >> 16u) | 1u);
+        x ^= x * 0x05526c56u;
+        x ^= x * 0x53a22864u;
+        bits = reverseBits(x);
+    } else {
+        bits = scramble(key + path_index * 0x9e3779b9u);
+    }
+    return (f32(bits >> 9u) + 0.5) * (1.0 / 8388608.);
 }
 
 fn sample_disk() -> vec2f {

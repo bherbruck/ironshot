@@ -1,4 +1,4 @@
-use super::{COLOR, DEPTH, GpuError, IDS, LINEAR, meshes};
+use super::{COLOR, DEPTH, GpuError, IDS, LINEAR, meshes, preview::Textures};
 use crate::{Camera, Scene, ToneMap};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{BufferUsages, Device, RenderPipeline, util::DeviceExt};
@@ -9,6 +9,8 @@ pub(super) fn create(device: &Device) -> RenderPipeline {
         source: wgpu::ShaderSource::Wgsl(
             concat!(
                 include_str!("preview.wgsl"),
+                "\n",
+                include_str!("sampler.wgsl"),
                 "\n",
                 include_str!("lighting.wgsl")
             )
@@ -57,6 +59,7 @@ struct Globals {
     eye: [f32; 4],
     ambient: [f32; 4],
     studio: [f32; 4],
+    background: [f32; 4],
     counts: [u32; 4],
 }
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -81,6 +84,7 @@ struct Light {
 pub(super) fn snapshot(
     device: &Device,
     pipeline: &RenderPipeline,
+    textures: &Textures,
     scene: &Scene,
     camera: &Camera,
     aspect: f32,
@@ -113,6 +117,7 @@ pub(super) fn snapshot(
             0.,
         ],
         counts: [light.lights.len() as u32, 0, 0, 0],
+        background: light.background.extend(1.).to_array(),
     };
     let mut objects: Vec<_> = scene
         .instances
@@ -125,7 +130,7 @@ pub(super) fn snapshot(
                 albedo: m.albedo.extend(m.metallic).to_array(),
                 emission: m.emission.extend(m.roughness).to_array(),
                 surface: [m.base_ior, m.clearcoat, m.coat_roughness, m.coat_ior],
-                keys: [i.id, 0, 0, 0],
+                keys: textures.keys(i),
             }
         })
         .collect();
@@ -167,11 +172,12 @@ pub(super) fn snapshot(
             BufferUsages::STORAGE,
             bytemuck::cast_slice(&lights),
         ),
+        textures.buffer.clone(),
     ];
     Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Ironshot frame"),
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[0, 1, 2].map(|binding| wgpu::BindGroupEntry {
+        entries: &[0, 1, 2, 3].map(|binding| wgpu::BindGroupEntry {
             binding,
             resource: buffers[binding as usize].as_entire_binding(),
         }),

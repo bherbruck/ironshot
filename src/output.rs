@@ -139,8 +139,11 @@ fn save_exr(path: &Path, frame: &Frame) -> Result<()> {
     Ok(())
 }
 
-/// Stream frames without creating temporary files or buffering a full clip.
-pub struct Video(std::process::Child);
+/// Stream frames to FFmpeg. Optional decoded audio lives in a temporary directory.
+pub struct Video {
+    child: std::process::Child,
+    _audio: Option<tempfile::TempDir>,
+}
 impl Video {
     fn start(args: &Args, prores: bool) -> Result<Self> {
         use std::process::{Command, Stdio};
@@ -164,7 +167,8 @@ impl Video {
             .arg(format!("{}x{}", args.width, args.height))
             .arg("-framerate")
             .arg(args.fps.to_string())
-            .args(["-i", "pipe:0", "-an"]);
+            .args(["-i", "pipe:0"]);
+        let audio = super::audio::prepare(args, &mut ffmpeg, prores)?;
         if prores {
             ffmpeg.args([
                 "-c:v",
@@ -206,16 +210,17 @@ impl Video {
             ]);
         }
         let path = std::path::absolute(&args.output)?;
-        Ok(Self(
-            ffmpeg
+        Ok(Self {
+            _audio: audio,
+            child: ffmpeg
                 .arg(path)
                 .stdin(Stdio::piped())
                 .spawn()
                 .context("video output requires ffmpeg on PATH")?,
-        ))
+        })
     }
     fn write(&mut self, frame: &Frame) -> Result<()> {
-        self.0
+        self.child
             .stdin
             .as_mut()
             .context("video input closed")?
@@ -223,7 +228,7 @@ impl Video {
             .context("writing raw frame to ffmpeg")
     }
     fn finish(mut self) -> Result<()> {
-        let status = self.0.wait()?;
+        let status = self.child.wait()?;
         ensure!(status.success(), "ffmpeg failed with {status}");
         Ok(())
     }
@@ -232,6 +237,6 @@ impl Video {
 impl Drop for Video {
     fn drop(&mut self) {
         // Reap the encoder even on an early render or I/O error.
-        let _ = self.0.wait();
+        let _ = self.child.wait();
     }
 }

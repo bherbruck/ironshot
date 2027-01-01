@@ -13,7 +13,11 @@
   const quality = $("quality");
   let preferredSamples = quality.value;
   const progress = $("progress");
-  let renderingStill = false;
+  let busy = false;
+  let animation = null;
+  let baseFinish = "original";
+  const overrides = new Map();
+  const part = $("part");
   let engine,
     device,
     timeline,
@@ -32,8 +36,14 @@
   }
   function queueDraw() {
     trace.cancel();
-    if (renderingStill) exportState(false);
+    if (animation) {
+      cancelAnimationFrame(animation.raf);
+      animation.encoder?.free();
+      animation = null;
+    }
+    if (busy) exportState(false);
     progress.hidden = true;
+    $("selected").hidden = true;
     if (!raf) raf = requestAnimationFrame(render);
   }
   function render(now) {
@@ -75,12 +85,14 @@
           : "Path tracing requires a WebGPU device."
         : quality.disabled
           ? "Path tracing is unavailable on this device."
-          : "Pause to refine. Larger PNGs render to the selected sample count.";
+          : "Pause to refine. Higher sample counts reduce noise.";
     if (kind === "gpu" && quality.disabled) console.warn("Path tracing", device.trace_error());
     syncTracingControls();
   }
   function syncTracingControls() {
     const enabled = !quality.disabled && Number(quality.value) > 0;
+    $("gifSamples").disabled = !enabled;
+    if (!enabled) $("gifSamples").value = "0";
     $("bounces").disabled = !enabled;
     const lensEnabled = enabled && $("projection").selectedIndex === 0;
     for (const id of ["aperture", "focus", "pickFocus"]) $(id).disabled = !lensEnabled;
@@ -92,9 +104,38 @@
     viewport.classList.remove("picking");
     const finish = $("finish");
     finish.querySelector('[value="glass"]').disabled = !enabled;
-    if (!enabled && finish.value === "glass") {
-      finish.value = "original";
+  }
+  function syncFinish() {
+    const id = Number(part.value);
+    $("finish").querySelector('[value="inherit"]').disabled = !id;
+    $("finish").value = id ? (overrides.get(id) ?? "inherit") : baseFinish;
+    $("clearParts").hidden = overrides.size === 0;
+    $("clearParts").textContent = `Clear part finishes (${overrides.size})`;
+  }
+  function clearParts() {
+    engine.clear_part_finishes();
+    overrides.clear();
+    part.length = 1;
+    part.value = "0";
+    syncFinish();
+  }
+  function changeFinish() {
+    const id = Number(part.value);
+    const finish = $("finish").value;
+    if (!id) {
+      baseFinish = finish;
       applyLook();
+      return;
+    }
+    try {
+      engine.part_finish(id, finish);
+      if (finish === "inherit") overrides.delete(id);
+      else overrides.set(id, finish);
+      syncFinish();
+      queueDraw();
+    } catch (error) {
+      syncFinish();
+      notify(error);
     }
   }
   function applyLook() {
@@ -103,7 +144,7 @@
     $("stops").value = Number($("ev").value).toFixed(1) + " EV";
     try {
       engine.look(
-        $("finish").value,
+        baseFinish,
         $("light").value,
         Number($("ev").value),
         Number($("angle").value),
@@ -124,17 +165,36 @@
     $("distance").value = $("focus").value + "%";
     $("depth").value = $("bounces").value;
   }
-  function pickFocus(event) {
+  function pickSurface(event) {
     if (!viewport.classList.contains("picking") || event.button !== 0) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     viewport.classList.remove("picking");
     const rect = viewport.getBoundingClientRect();
-    const distance = engine.focus_at(
-      rect.width / rect.height,
-      (event.clientX - rect.left) / rect.width,
-      (event.clientY - rect.top) / rect.height,
-    );
+    const x = event.clientX - rect.left,
+      y = event.clientY - rect.top;
+    const uv = [rect.width / rect.height, x / rect.width, y / rect.height];
+    if (viewport.dataset.pick === "part") {
+      const id = engine.part_at(...uv);
+      if (id === undefined) {
+        notify("No model surface at that point.");
+        return;
+      }
+      $("notice").hidden = true;
+      if (![...part.options].some((option) => option.value === String(id)))
+        part.add(new Option(`Part ${id}`, String(id)));
+      part.value = String(id);
+      syncFinish();
+      $("studio").open = true;
+      $("finish").focus({ preventScroll: true });
+      part.scrollIntoView({ block: "nearest" });
+      const marker = $("selected");
+      marker.style.left = x + "px";
+      marker.style.top = y + "px";
+      marker.hidden = false;
+      return;
+    }
+    const distance = engine.focus_at(...uv);
     if (distance === undefined) {
       notify("No model surface at that point.");
       return;
@@ -162,9 +222,9 @@
     backend.options[0].disabled = true;
     useBackend("cpu");
   }
-  function pose(aspect) {
+  function pose(aspect, index = timeline.frame) {
     engine.pose(
-      timeline.frame / timeline.length,
+      index / timeline.length,
       aspect,
       orbit.yaw,
       orbit.pitch,
@@ -179,7 +239,9 @@
   function paintCpu(width, height) {
     if (cpu.width !== width) cpu.width = width;
     if (cpu.height !== height) cpu.height = height;
-    cpu.getContext("2d", { alpha: false }).putImageData(engine.pixels(width, height), 0, 0);
+    const image = engine.pixels(width, height);
+    cpu.getContext("2d", { alpha: false }).putImageData(image, 0, 0);
+    return image.data;
   }
   function draw(exporting = false) {
     const w = Math.max(1, viewport.clientWidth),
@@ -198,7 +260,8 @@
     pose(w / h);
     if (active === "gpu") {
       try {
-        device.draw(engine, width, height);
+        if (exporting) device.capture(engine, width, height);
+        else device.draw(engine, width, height);
         if (!timeline.playing && !exporting) {
           trace.start(
             limit,
@@ -216,12 +279,12 @@
     } else {
       paintCpu(width, height);
     }
-    seek.value = timeline.frame;
-    seek.parentElement.style.setProperty(
-      "--played",
-      (100 * timeline.frame) / (timeline.length - 1) + "%",
-    );
-    $("frame").value = pad(timeline.frame);
+    showFrame(timeline.frame);
+  }
+  function showFrame(index) {
+    seek.value = index;
+    seek.parentElement.style.setProperty("--played", (100 * index) / (timeline.length - 1) + "%");
+    $("frame").value = pad(index);
   }
   function toggle(play) {
     if (play) timeline.play(performance.now());
@@ -242,6 +305,8 @@
     current = name;
     scene.value = name;
     $("appearance").reset();
+    baseFinish = "original";
+    clearParts();
     $("optics").reset();
     optics();
     $("gain").value = "1.00×";
@@ -253,6 +318,7 @@
     $("stops").value = "0.0 EV";
     timeline = new Timeline(name === "planetary" ? 288 : name === "bearing" ? 96 : 192, 24);
     timeline.setSpeed(Number($("speed").value), performance.now());
+    exportOptions();
     seek.max = timeline.length - 1;
     $("total").textContent = " / " + pad(timeline.length - 1);
     $("marks").replaceChildren();
@@ -302,15 +368,108 @@
     $("imageSize").textContent = size.join(" × ") + " px";
     return size;
   }
-  function exportState(busy) {
-    renderingStill = busy;
+  function gifSize() {
+    return outputSize(
+      Math.max(1, viewport.clientWidth),
+      Math.max(1, viewport.clientHeight),
+      Number($("gifSize").value),
+    );
+  }
+  function exportOptions() {
+    const gif = $("format").value === "gif";
+    $("pngOptions").hidden = gif;
+    $("gifOptions").hidden = !gif;
+    if (gif) {
+      const { frames, fps } = gifPlan(timeline, Number($("gifStep").value));
+      $("imageSize").hidden = false;
+      $("imageSize").textContent = `${gifSize().join(" × ")} px · ${frames} frames · ${fps} fps`;
+    } else stillSize();
+    if (!busy) exportState(false);
+  }
+  function exportState(running) {
+    busy = running;
     document.body.toggleAttribute("data-exporting", busy);
     const button = $("export");
     button.classList.toggle("busy", busy);
-    const label = busy ? "Cancel render" : "Export PNG";
+    const label = busy ? "Cancel render" : "Export " + $("format").value.toUpperCase();
     button.title = label;
     button.setAttribute("aria-label", label);
     button.querySelector("span").textContent = label;
+  }
+  function basename() {
+    return current === "local" ? localModel.name.split(".").slice(0, -1).join(".") : current;
+  }
+  function renderGif() {
+    $("notice").hidden = true;
+    toggle(false);
+    cancelAnimationFrame(raf);
+    raf = 0;
+    const [width, height] = gifSize();
+    const { fps, frames, step } = gifPlan(timeline, Number($("gifStep").value));
+    const limit = Number($("gifSamples").value);
+    // Copy the GPU canvas while its current texture is still presented.
+    // CPU frames already have directly accessible RGBA bytes.
+    let reader;
+    if (active === "gpu") {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      reader = canvas.getContext("2d", { willReadFrequently: true });
+      if (!reader) throw Error("Could not read rendered frames.");
+    }
+    const job = { encoder: new wasm_bindgen.GifEncoder(width, height, fps), raf: 0 };
+    animation = job;
+    exportState(true);
+    let index = 0;
+    let posed = false;
+    function report(samples) {
+      const fraction = (index + (limit ? samples / limit : 0)) / frames;
+      progress.hidden = false;
+      progress.value =
+        `GIF · ${Math.min(index + 1, frames)} / ${frames} frames` +
+        (limit ? ` · ${samples} / ${limit} spp` : "");
+      progress.style.setProperty("--ratio", fraction);
+    }
+    function tick() {
+      try {
+        if (!posed) {
+          pose(width / height, index * step);
+          showFrame(index * step);
+          posed = true;
+        }
+        let pixels;
+        if (reader) {
+          if (limit) {
+            const samples = device.refine(engine, width, height);
+            report(samples);
+            if (samples < limit) {
+              job.raf = requestAnimationFrame(tick);
+              return;
+            }
+          } else device.capture(engine, width, height);
+          reader.drawImage(gpu, 0, 0);
+          pixels = reader.getImageData(0, 0, width, height).data;
+        } else pixels = paintCpu(width, height);
+        job.encoder.push(pixels);
+        index++;
+        if (index === frames) {
+          const encoder = job.encoder;
+          job.encoder = null;
+          const bytes = encoder.finish();
+          downloadBlob(new Blob([bytes], { type: "image/gif" }), basename() + ".gif");
+          queueDraw();
+          return;
+        }
+        posed = false;
+        report(0);
+        job.raf = requestAnimationFrame(tick);
+      } catch (error) {
+        notify("Could not export the GIF. " + error);
+        queueDraw();
+      }
+    }
+    report(0);
+    job.raf = requestAnimationFrame(tick);
   }
   function renderStill() {
     $("notice").hidden = true;
@@ -346,14 +505,15 @@
       );
       return;
     }
-    if (active === "gpu") device.draw(engine, width, height);
+    if (active === "gpu") device.capture(engine, width, height);
     else paintCpu(width, height);
     download();
     queueDraw();
   }
   function save() {
     try {
-      if (renderingStill) return queueDraw();
+      if (busy) return queueDraw();
+      if ($("format").value === "gif") return renderGif();
       if (Number($("resolution").value)) return renderStill();
       if (active === "gpu" && trace.samples > 0) {
         // Present the existing accumulation again in the same task as toBlob.
@@ -370,23 +530,22 @@
   }
   function download() {
     const canvas = active === "gpu" ? gpu : cpu;
-    const filename =
-      (current === "local" ? localModel.name.split(".").slice(0, -1).join(".") : current) +
-      "-" +
-      pad(timeline.frame) +
-      ".png";
+    const filename = basename() + "-" + pad(timeline.frame) + ".png";
     // Request the snapshot before WebGPU presents and releases the texture.
     canvas.toBlob((blob) => {
       if (!blob) {
         notify("This browser could not export the canvas.");
         return;
       }
-      const a = document.createElement("a");
-      a.download = filename;
-      a.href = URL.createObjectURL(blob);
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      downloadBlob(blob, filename);
     }, "image/png");
+  }
+  function downloadBlob(blob, filename) {
+    const a = document.createElement("a");
+    a.download = filename;
+    a.href = URL.createObjectURL(blob);
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   }
   try {
     await wasm_bindgen({
@@ -410,10 +569,12 @@
       syncTracingControls();
       queueDraw();
     };
-    $("resolution").onchange = () => {
-      if (renderingStill) queueDraw();
-      stillSize();
-    };
+    for (const id of ["resolution", "format", "gifStep", "gifSamples", "gifSize"]) {
+      $(id).onchange = () => {
+        if (busy) queueDraw();
+        exportOptions();
+      };
+    }
     $("tune").onclick = () => {
       $("optics").hidden = !$("optics").hidden;
       $("tune").setAttribute("aria-expanded", String(!$("optics").hidden));
@@ -422,19 +583,34 @@
       optics();
       queueDraw();
     };
-    $("pickFocus").onclick = () => {
+    function startPick(kind) {
       toggle(false);
       $("studio").open = false;
+      viewport.dataset.pick = kind;
       viewport.classList.add("picking");
-      notify("Click a model surface to focus. Escape cancels.");
-    };
-    viewport.addEventListener("pointerdown", pickFocus, { capture: true });
+      notify(
+        kind === "part"
+          ? "Click a part to change its finish. Escape cancels."
+          : "Click a model surface to focus. Escape cancels.",
+      );
+    }
+    $("pickFocus").onclick = () => startPick("focus");
+    $("pickPart").onclick = () => startPick("part");
+    viewport.addEventListener("pointerdown", pickSurface, { capture: true });
     quality.onchange = () => {
       preferredSamples = quality.value;
       syncTracingControls();
       queueDraw();
     };
-    $("appearance").oninput = applyLook;
+    $("appearance").oninput = (event) => {
+      if (event.target === part) return syncFinish();
+      if (event.target === $("finish")) return changeFinish();
+      applyLook();
+    };
+    $("clearParts").onclick = () => {
+      clearParts();
+      queueDraw();
+    };
     $("loadHdr").onclick = () => $("hdrFile").click();
     $("hdrFile").onchange = async (event) => {
       const file = event.target.files[0];
@@ -456,12 +632,17 @@
     };
     $("restore").onclick = () => {
       $("appearance").reset();
+      baseFinish = "original";
+      clearParts();
       $("optics").reset();
       optics();
       applyLook();
     };
     document.addEventListener("pointerdown", (event) => {
-      if (!$("studio").contains(event.target)) $("studio").open = false;
+      if (!$("studio").contains(event.target)) {
+        $("studio").open = false;
+        $("selected").hidden = true;
+      }
       if (!viewport.contains(event.target)) viewport.classList.remove("picking");
     });
     backend.onchange = () => {
@@ -470,6 +651,7 @@
     };
     $("speed").onchange = (e) => {
       timeline.setSpeed(Number(e.target.value), performance.now());
+      exportOptions();
       queueDraw();
     };
     seek.oninput = () => jump(Number(seek.value));
@@ -493,7 +675,7 @@
       }
     };
     window.addEventListener("keydown", (e) => {
-      if (e.code === "Escape" && (renderingStill || viewport.classList.contains("picking"))) {
+      if (e.code === "Escape" && (busy || viewport.classList.contains("picking"))) {
         viewport.classList.remove("picking");
         $("notice").hidden = true;
         queueDraw();
@@ -501,6 +683,7 @@
       }
       if (e.code === "Escape" && $("studio").open) {
         $("studio").open = false;
+        $("selected").hidden = true;
         $("studio").querySelector("summary").focus();
         return;
       }
@@ -537,7 +720,7 @@
       openModel(e.dataTransfer.files[0]);
     });
     new ResizeObserver(() => {
-      stillSize();
+      exportOptions();
       queueDraw();
     }).observe(viewport);
     if (navigator.gpu) {

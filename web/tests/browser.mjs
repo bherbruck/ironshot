@@ -88,6 +88,66 @@ try {
     await page.click("#restore");
     assert.equal(await page.inputValue("#finish"), "original");
     assert.ok(!(await page.isChecked("#floor")));
+    await page.click("#pickPart");
+    await page.locator("#viewport").click({ position: { x: 210, y: 321 } });
+    const id = await page.inputValue("#part");
+    assert.ok(Number(id) > 0);
+    assert.equal(await page.inputValue("#finish"), "inherit");
+    await page.selectOption("#finish", "copper");
+    await page.selectOption("#part", "0");
+    assert.equal(await page.inputValue("#finish"), "original");
+    await page.selectOption("#part", id);
+    assert.equal(await page.inputValue("#finish"), "copper");
+    await page.selectOption("#format", "gif");
+    await page.selectOption("#gifSize", "320");
+    await page.selectOption("#gifStep", "2");
+    if (mode === "gpu" && (await page.isEnabled("#quality"))) {
+      await page.selectOption("#quality", "32");
+      await page.selectOption("#gifSamples", "4");
+    }
+    await page.click("#export");
+    await page.waitForSelector("#export.busy");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#export:not(.busy)");
+    const gif = page.waitForEvent("download", { timeout: 90000 });
+    await page.click("#export");
+    const animation = await gif;
+    assert.equal(animation.suggestedFilename(), "bearing.gif");
+    const loop = await readFile(await animation.path());
+    assert.equal(loop.toString("ascii", 0, 6), "GIF89a");
+    assert.equal(loop.readUInt16LE(6), 320);
+    assert.equal(loop.readUInt16LE(8), 175);
+    assert.equal(loop.at(-1), 0x3b);
+    const decoded = await page.evaluate(async (encoded) => {
+      const decoder = new ImageDecoder({
+        type: "image/gif",
+        data: Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)),
+      });
+      await decoder.tracks.ready;
+      const count = decoder.tracks.selectedTrack.frameCount;
+      const canvas = document.createElement("canvas");
+      canvas.width = 64;
+      canvas.height = 40;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const frame = async (frameIndex) => {
+        const { image } = await decoder.decode({ frameIndex });
+        ctx.drawImage(image, 0, 0, 64, 40);
+        image.close();
+        return ctx.getImageData(0, 0, 64, 40).data;
+      };
+      const first = await frame(0);
+      const middle = await frame(24);
+      decoder.close();
+      return { count, changed: first.filter((v, i) => Math.abs(v - middle[i]) > 45).length };
+    }, loop.toString("base64"));
+    assert.equal(decoded.count, 48);
+    assert.ok(decoded.changed > 150, "Animation must contain moving parts");
+    console.log("GIF", mode, loop.length, "bytes", decoded.count, "frames");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "000");
+    await page.click("#studio summary");
+    await page.selectOption("#format", "png");
+    await page.click("#clearParts");
+    assert.equal(await page.inputValue("#part"), "0");
     await page.keyboard.press("Escape");
     await page.click("#play");
     await page.waitForFunction(() => Number(document.querySelector("#frame").value) > 2);

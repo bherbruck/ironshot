@@ -15,9 +15,11 @@
 //! define absorption and scattering in inverse scene units, and increase
 //! [PathTracer::bounces] to cover every crossed interface and volume event.
 //! The medium stack assumes nested solids. It does not resolve overlapping
-//! boundaries or explicitly connect refracted caustics to directional lights.
+//! boundaries. Use [PreparedScene::with_caustics] to focus directional and
+//! rectangular lights through glass onto opaque surfaces.
 
 mod bvh;
+mod caustics;
 mod dielectric;
 mod emitters;
 mod sampling;
@@ -26,9 +28,12 @@ mod transport;
 use crate::{Camera, Frame, Scene};
 use bvh::Ray;
 pub use bvh::{Bvh, BvhStats};
+pub use caustics::Caustics;
 use emitters::Emitters;
 use glam::{Vec2, Vec3};
 use rayon::{iter::Either, prelude::*};
+#[cfg(feature = "gpu")]
+pub(crate) use sampling::NET;
 use sampling::Sample;
 use std::{borrow::Cow, ops::Range};
 
@@ -105,6 +110,7 @@ impl PathTracer {
             scene,
             bvh: Cow::Owned(Bvh::new(scene)),
             emitters: Emitters::new(scene),
+            caustics: None,
             settings: *self,
         }
     }
@@ -116,6 +122,7 @@ impl PathTracer {
             scene,
             bvh: Cow::Borrowed(bvh),
             emitters: Emitters::new(scene),
+            caustics: None,
             settings: *self,
         }
     }
@@ -142,6 +149,7 @@ pub struct PreparedScene<'s> {
     scene: &'s Scene,
     bvh: Cow<'s, Bvh>,
     emitters: Emitters,
+    caustics: Option<Box<caustics::PhotonMap>>,
     settings: PathTracer,
 }
 

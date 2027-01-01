@@ -48,7 +48,10 @@
           <option value="0">Off</option><option value="32">32 samples</option><option value="128" selected>128 samples</option><option value="512">512 samples</option>
         </select>
       </label>
-      <label class="resolution">PNG size
+      <label class="resolution">Export
+        <select id="format"><option value="png">PNG still</option><option value="gif">Looping GIF</option></select>
+      </label>
+      <label class="resolution" id="pngOptions">PNG size
         <select id="resolution" aria-describedby="imageSize">
           <option value="0">Current view</option>
           <option value="1920">1920 px long edge</option>
@@ -56,6 +59,11 @@
           <option value="3840">3840 px long edge</option>
         </select>
       </label>
+      <div id="gifOptions" hidden>
+        <label>GIF size<select id="gifSize"><option value="320">320 px long edge</option><option value="640" selected>640 px long edge</option><option value="960">960 px long edge</option></select></label>
+        <label>Frame step<select id="gifStep"><option value="1">Every frame</option><option value="2">Every other frame</option></select></label>
+        <label>GIF renderer<select id="gifSamples"><option value="0">Fast preview</option><option value="4">Traced · 4 spp</option><option value="16">Traced · 16 spp</option><option value="32">Traced · 32 spp</option></select></label>
+      </div>
       <p id="imageSize" hidden></p>
       <p id="qualityHelp">Pause to refine the image with WebGPU.</p>
       <button id="tune" aria-controls="optics" aria-expanded="false">Camera &amp; light paths<svg><use href="#down"/></svg></button>
@@ -67,14 +75,20 @@
         <p id="lensHelp">Aperture and focus use the distance to the model center as 100%.</p>
       </form>
       <form id="appearance">
+        <div class="part-controls">
+          <select id="part" aria-label="Material target"><option value="0">Assembly</option></select>
+          <button type="button" id="pickPart" title="Select a part by clicking it in the viewport"><svg><use href="#fit"/></svg>Pick part</button>
+        </div>
         <label>Material
           <select id="finish">
             <option value="original">As modeled</option><option value="aluminum">Brushed aluminum</option>
             <option value="steel">Polished steel</option><option value="copper">Copper</option>
             <option value="anodized">Anodized blue</option><option value="plastic">Vermilion ABS</option>
             <option value="rubber">Rubber</option><option value="glass">Glass</option>
+            <option value="inherit" disabled>Use assembly</option>
           </select>
         </label>
+        <button type="button" id="clearParts" hidden>Clear part finishes</button>
         <label>Lighting
           <select id="light"><option value="original">As modeled</option><option value="softbox">Softbox</option><option value="warm">Warm studio</option><option id="environment" value="hdri" disabled>HDR panorama</option></select>
         </label>
@@ -97,6 +111,7 @@
     <canvas id="gpu"></canvas><canvas id="cpu" hidden></canvas>
   </div>
   <div id="stats"><span id="parts"></span><span id="tris"></span></div>
+  <div id="selected" hidden></div>
   <div class="tools">
     <label class="pick"><select id="projection" aria-label="Projection"><option>Perspective</option><option>Orthographic</option></select><svg class="chevron"><use href="#down"/></svg></label>
     <div class="rack">

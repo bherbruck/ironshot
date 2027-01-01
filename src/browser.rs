@@ -1,4 +1,5 @@
 //! Shared scene evaluation for the browser GPU surface and Canvas2D fallback.
+mod animation;
 #[cfg(target_arch = "wasm32")]
 mod bindings;
 mod lens;
@@ -24,6 +25,7 @@ struct Shot {
     scene: Scene,
     original: Scene,
     environment: Option<crate::shading::Hdri>,
+    materials: look::Materials,
     source: Source,
 }
 
@@ -34,6 +36,7 @@ impl Shot {
             original: scene.clone(),
             scene,
             environment: None,
+            materials: Default::default(),
             source,
         }
     }

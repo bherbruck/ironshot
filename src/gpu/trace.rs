@@ -1,6 +1,6 @@
 //! Progressive WebGPU path tracing on native and browser devices.
 //!
-//! Each pixel owns its path sum and RNG stream. Calling [GpuPathTracer::encode]
+//! Each pixel owns its path sum and scrambled Sobol sequence. Calling [GpuPathTracer::encode]
 //! repeatedly refines a fixed shot. Changing the camera, size, seed, bounce
 //! count or scene starts a new image. Submit each recorded pass in order.
 //! If a host discards a command encoder, call [GpuPathTracer::reset].
@@ -142,7 +142,7 @@ impl GpuPathTracer {
             ));
         }
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipelines = Pipelines::new(&device);
+        let pipelines = Pipelines::new(&device, &queue);
         if let Some(error) = scope.pop().await {
             return Err(GpuError::Validation(error.to_string()));
         }

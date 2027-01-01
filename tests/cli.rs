@@ -129,3 +129,49 @@ fn sequence_seeking_gif_timing_and_model_input() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn project_seek_matches_a_layered_dissolve() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("film.json");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ironshot"))
+            .current_dir(dir.path())
+            .args(["--width", "96", "--height", "54", "--project", "film.json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(
+        &file,
+        r#"{"tracks":[
+        [{"start":0,"end":5,"orbit":[0,30]},
+         {"start":3,"end":7,"material":"copper","keys":[[0,1],[4,0]]}],
+        [{"start":2,"end":6,"opacity":0.4,"zoom":[0.4,0.6],"transparent":true}]
+    ]}"#,
+    )
+    .unwrap();
+    for args in [vec!["-o", "frames"], vec!["--at", "4", "-o", "seek.png"]] {
+        let res = run(&args);
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let seq = dir.path().join("frames");
+    assert_eq!(fs::read_dir(&seq).unwrap().count(), 7);
+    let seek = fs::read(dir.path().join("seek.png")).unwrap();
+    assert_eq!(seek, fs::read(seq.join("f000004.png")).unwrap());
+    assert_ne!(seek, fs::read(seq.join("f000003.png")).unwrap());
+    assert!(!run(&["--at", "7"]).status.success());
+    for bad in [
+        r#"{"tracks":[]}"#,
+        r#"{"tracks":[[{"start":0,"end":4,"keys":[[0,1],[3,0]]}]]}"#,
+        r#"{"tracks":[[{"start":0,"end":4,"ignore_me":5}]]}"#,
+        r#"{"tracks":[[{"start":4,"end":4}]]}"#,
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert!(!run(&[]).status.success());
+    }
+}

@@ -21,7 +21,13 @@ pub(super) fn configure(
     Ok(())
 }
 
-pub(super) fn pick(parts: &[Instance], camera: &Camera, aspect: f32, uv: Vec2) -> Option<f32> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Hit {
+    pub part: u32,
+    pub focus: f32,
+}
+
+pub(super) fn pick(parts: &[Instance], camera: &Camera, aspect: f32, uv: Vec2) -> Option<Hit> {
     if !aspect.is_finite()
         || aspect <= 0.
         || !uv.is_finite()
@@ -59,7 +65,10 @@ pub(super) fn pick(parts: &[Instance], camera: &Camera, aspect: f32, uv: Vec2) -
             let depth = ac.dot(q) * inv;
             if v >= 0. && u + v <= 1. && (near..closest).contains(&depth) {
                 closest = depth;
-                hit = Some(depth * cosine / camera.eye.distance(camera.target));
+                hit = Some(Hit {
+                    part: part.id,
+                    focus: depth * cosine / camera.eye.distance(camera.target),
+                });
             }
         }
     }
@@ -78,14 +87,17 @@ mod tests {
             ..Default::default()
         };
         let mesh = geometry::cuboid(Vec3::splat(2.)).unwrap();
-        let front = Instance::new(mesh, Material::default()).with_transform(
+        let mut front = Instance::new(mesh, Material::default()).with_transform(
             Mat4::from_translation(Vec3::Z * 2.) * Mat4::from_scale(vec3(2., 1., 0.5)),
         );
         let mut back = front.clone();
+        front.id = 7;
+        back.id = 9;
         back.transform = Mat4::from_scale(vec3(2., 2., 1.));
         let point = pick(&[back, front], &camera, 1., vec2(0.7, 0.5)).unwrap();
-        assert!((point - 0.75).abs() < 1e-5);
-        configure(&mut camera, 0.04, point).unwrap();
+        assert_eq!(point.part, 7);
+        assert!((point.focus - 0.75).abs() < 1e-5);
+        configure(&mut camera, 0.04, point.focus).unwrap();
         assert!((camera.lens_radius - 0.2).abs() < 1e-6);
         assert!((camera.focus_distance.unwrap() - 7.5).abs() < 1e-5);
     }

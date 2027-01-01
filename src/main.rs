@@ -1,5 +1,7 @@
 //! Headless still, sequence, and video renderer.
+mod audio;
 mod output;
+mod project;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use ironshot::{
@@ -20,14 +22,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Set {
     Softbox,
     Strip,
     Catalog,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Finish {
     Steel,
     Aluminum,
@@ -52,7 +56,7 @@ impl Finish {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(
     version,
     about = "Render a CAD turntable or the built-in exploded bearing"
@@ -60,6 +64,21 @@ impl Finish {
 struct Args {
     /// A GLB, glTF, OBJ or STL file. Omit for the bearing.
     input: Option<PathBuf>,
+    /// Render an edit with layered shots and frame-accurate transitions from JSON.
+    #[arg(long,conflicts_with_all=["input","bake_motion","frames","temporal","shadow_catcher"])]
+    project: Option<PathBuf>,
+    /// Composite a lower-third title with --font.
+    #[arg(long, requires = "font")]
+    title: Option<String>,
+    /// Local TrueType or OpenType font for --title.
+    #[arg(long, requires = "title")]
+    font: Option<PathBuf>,
+    /// Mix a supplied local audio track into MP4 or MOV. Repeat for layers.
+    #[arg(long)]
+    audio: Vec<PathBuf>,
+    /// Normalize supplied audio to this LUFS target with a -1 dBTP ceiling.
+    #[arg(long, requires = "audio", allow_hyphen_values = true)]
+    lufs: Option<f32>,
     /// Scene (GLB, BLEND), still (PNG, EXR), animation (GIF, MP4, MOV), or PNG sequence (directory).
     #[arg(short, long, default_value = "bearing.png")]
     output: PathBuf,
@@ -111,6 +130,12 @@ struct Args {
     /// Stop converged pixels early (CPU path tracing or Cycles).
     #[arg(long)]
     adaptive: bool,
+    /// Launch this many photons for CPU refractive caustics.
+    #[arg(long, conflicts_with_all=["gpu","cycles"],value_parser=clap::value_parser!(u32).range(1..=10_000_000))]
+    caustics: Option<u32>,
+    /// Caustic gathering radius in scene units (default automatic).
+    #[arg(long, requires = "caustics")]
+    caustic_radius: Option<f32>,
     /// Filter still frames using guided denoising or Cycles Open Image Denoise.
     #[arg(long, conflicts_with = "temporal")]
     denoise: bool,
@@ -200,6 +225,7 @@ enum Backend {
     Cpu {
         bvh: Box<Bvh>,
         adaptive: bool,
+        caustics: Option<ironshot::trace::Caustics>,
         tracer: PathTracer,
     },
     #[cfg(feature = "gpu")]
@@ -247,6 +273,11 @@ impl Backend {
             return Ok(Self::Cpu {
                 bvh,
                 adaptive: args.adaptive,
+                caustics: args.caustics.map(|photons| ironshot::trace::Caustics {
+                    photons,
+                    radius: args.caustic_radius.unwrap_or(0.),
+                    ..Default::default()
+                }),
                 tracer: PathTracer {
                     samples: args.trace,
                     bounces: args.bounces.unwrap_or(2),
@@ -281,9 +312,13 @@ impl Backend {
                 tracer,
                 bvh,
                 adaptive,
+                caustics,
             } => {
                 tracer.seed = seed;
-                let prepared = tracer.prepare_cached(scene, bvh);
+                let mut prepared = tracer.prepare_cached(scene, bvh);
+                if let Some(options) = *caustics {
+                    prepared = prepared.with_caustics(options);
+                }
                 if *adaptive {
                     prepared.render_adaptive(cam, target, AdaptiveSampling::default());
                 } else {
@@ -306,10 +341,11 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
     ensure!(
         args.trace > 0
             || !(args.adaptive
+                || args.caustics.is_some()
                 || args.aperture.is_some()
                 || args.shadow_catcher
                 || args.bevel.is_some()),
-        "adaptive, aperture, shadow catcher and bevel need --trace N with N > 0"
+        "caustics, adaptive, aperture, shadow catcher and bevel need --trace N with N > 0"
     );
     ensure!(
         !(args.gpu && args.trace == 0 && (args.studio.is_some() || args.hdri.is_some())),
@@ -343,10 +379,7 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
     }
     if args.gpu
         && scene.instances.iter().any(|p| {
-            args.trace == 0
-                && (p.textures.is_some()
-                    || p.material.anisotropy != 0.
-                    || p.material.subsurface != 0.)
+            args.trace == 0 && (p.material.anisotropy != 0. || p.material.subsurface != 0.)
         })
     {
         eprintln!("Omit --gpu for full CPU material shading.");
@@ -456,7 +489,38 @@ fn main() -> Result<()> {
     if args.cycles && args.trace == 0 {
         args.trace = 64;
     }
+    ensure!(
+        args.audio.is_empty()
+            || (matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov") && !args.bench),
+        "--audio requires MP4 or MOV output"
+    );
+    ensure!(
+        !(save_blend || save_glb)
+            || (args.project.is_none() && args.title.is_none() && args.caustics.is_none()),
+        "projects, titles and photon maps require rendered output"
+    );
+    ensure!(
+        args.caustic_radius.is_none_or(|v| v.is_finite() && v > 0.),
+        "caustic radius must be finite and positive"
+    );
     let mut frame = Frame::new(args.width, args.height)?;
+    let mut project = args
+        .project
+        .as_ref()
+        .map(|path| project::Edit::load(path, &args, frame.aspect()))
+        .transpose()?;
+    if let Some(edit) = &project {
+        args.frames = edit.end - args.at;
+    }
+    let title = match (&args.title, &args.font) {
+        (Some(text), Some(path)) => Some(ironshot::compositor::Title::new(
+            &std::fs::read(path)?,
+            text,
+            args.width,
+            args.height,
+        )?),
+        _ => None,
+    };
     if let Some(p) = &args.pick {
         ensure!(
             p[0] < args.width && p[1] < args.height,
@@ -537,7 +601,10 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let lighting = scene.lighting.clone();
+    let lighting = project
+        .as_ref()
+        .map_or(&scene.lighting, |p| &p.lighting)
+        .clone();
     let mut renderer = Backend::new(&args)?;
     let mut exposure = (args.shutter > 1 || args.scale > 1)
         .then(|| Exposure::new(&frame, args.scale))
@@ -572,6 +639,8 @@ fn main() -> Result<()> {
         args.frames
     };
     if grade
+        || title.is_some()
+        || project.is_some()
         || args.denoise
         || args.temporal
         || args.shadow_catcher
@@ -596,6 +665,9 @@ fn main() -> Result<()> {
         let start = Instant::now();
         let seed = if args.temporal { index as u32 } else { 0 };
         let mut draw = |time: Duration, target: &mut Frame| -> Result<()> {
+            if let Some(edit) = &mut project {
+                return edit.render(&mut renderer, time, target, seed);
+            }
             let cam = pose(&mut scene, time)?;
             if motion.is_some() {
                 scene.validate()?;
@@ -620,7 +692,7 @@ fn main() -> Result<()> {
             draw(rate.time(index), &mut frame)
         }
         .with_context(|| format!("rendering frame {index}"))?;
-        if args.temporal || (args.denoise && !args.cycles) {
+        if args.temporal || (args.denoise && !args.cycles && project.is_none()) {
             let center = shutter
                 .samples(rate, index)
                 .nth(usize::from(args.shutter) / 2)
@@ -632,6 +704,9 @@ fn main() -> Result<()> {
             } else {
                 denoiser.spatial(&mut frame, &scene, &cam)?;
             }
+        }
+        if let Some(title) = &title {
+            title.draw(&mut frame, &lighting, 1.)?;
         }
         if grade {
             post.apply(

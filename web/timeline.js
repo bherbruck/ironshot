@@ -122,3 +122,14 @@ function outputSize(width, height, edge) {
   const h = Math.max(1, Math.round(height * scale));
   return [w, Math.min(h, Math.floor(8388608 / w))];
 }
+
+// Offline output samples fixed timeline indices, independent of RAF cadence.
+// A step of two halves the GIF frame rate while preserving the loop period.
+function gifPlan(timeline, step) {
+  const fps = (24 * timeline.speed) / step;
+  const frames = timeline.length / step;
+  if (!Number.isInteger(frames) || frames < 1 || !Number.isInteger(fps) || fps < 1 || fps > 50) {
+    throw new RangeError("Unsupported GIF frame step or speed");
+  }
+  return { fps, frames, step };
+}

@@ -149,12 +149,16 @@ impl PreparedScene<'_> {
         let mut eta_compensation = 1.0;
         // Delta events have no competing explicit light sample.
         let mut continuation: Option<f32> = None;
+        // Count interfaces since the last opaque receiver. Exclude the
+        // corresponding light-card paths only when the forward pass owns
+        // that exact family of paths. Glass viewed directly stays visible.
+        let mut chain: Option<u8> = None;
         for depth in 0..=self.settings.bounces {
             let stride = if self.emitters.is_empty() { 11 } else { 14 };
             let dim = 4 + stride * depth as usize;
             let flight = media.free_flight(sample, dim + 10);
             let boundary = next.as_ref().map_or(f32::INFINITY, |h| h.distance);
-            if depth != 0 {
+            if depth != 0 && !(chain.is_some_and(|n| n >= 2) && !media.inside()) {
                 let limit = boundary.min(flight);
                 for light in &lights.areas {
                     if let Some((distance, pdf)) = light.intersect(ray.origin, ray.direction)
@@ -167,6 +171,7 @@ impl PreparedScene<'_> {
                 }
             }
             if flight < boundary {
+                chain = None;
                 weight *= media.attenuation(flight);
                 let position = ray.origin + flight * ray.direction;
                 let direction = media.scatter(ray.direction, sample.pair(dim + 4));
@@ -233,6 +238,15 @@ impl PreparedScene<'_> {
                 eta,
             };
             let terminal = depth == self.settings.bounces;
+            if let Some(map) = &self.caustics {
+                if glass_fraction == 0.0 && material.metallic < 1.0 && !media.inside() {
+                    sum +=
+                        weight * map.radiance(hit.instance, p, hit.normal, normal, view, &material);
+                    chain = Some(0);
+                } else if !glass {
+                    chain = None;
+                }
+            }
             if !glass || (material.roughness > 0.0 && eta != Some(1.0)) {
                 sum += weight * self.direct(&surface, sample, dim, terminal, &media);
             }
@@ -243,12 +257,22 @@ impl PreparedScene<'_> {
                 break;
             }
             if glass {
+                let inside = media.inside();
                 let Some(event) =
                     media.cross(&material, normal, view, hit.front_face, sample, dim + 4)
                 else {
                     break;
                 };
                 let dir = event.direction;
+                if let Some(map) = &self.caustics {
+                    chain = if inside || event.transmitted {
+                        chain
+                            .and_then(|n| n.checked_add(1))
+                            .filter(|&n| n <= map.max_interfaces)
+                    } else {
+                        None
+                    };
+                }
                 let side = dir.dot(hit.normal);
                 if (event.transmitted && side >= 0.0) || (!event.transmitted && side <= 0.0) {
                     break;

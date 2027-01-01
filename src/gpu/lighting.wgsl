@@ -121,18 +121,34 @@ fn studio_reflection(m: Material, n: vec3f, v: vec3f, f0: vec3f) -> vec3f {
     return color * globals.studio.x;
 }
 
-fn shade(m: Material, n: vec3f, v: vec3f) -> vec3f {
-    let f0 = mix(vec3f(dielectric(m.surface.x)), m.albedo.rgb, m.albedo.w);
+fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32) -> vec3f {
+    let f = dielectric(m.surface.x);
+    let f0 = mix(vec3f(f), m.albedo.rgb, m.albedo.w);
+    let weight = transmission * (1.0 - m.albedo.w);
     var indirect = globals.ambient.rgb * m.albedo.rgb;
-    if globals.studio.x > 0.0 {
-        indirect += studio_reflection(m, n, v, f0);
+    // Match Lighting::terminal for a thin pane against the viewport background.
+    if weight > 0.0 {
+        let reflection = mix(f, 1.0, schlick_edge(dot(n,v)));
+        let backdrop = mix(globals.background.rgb, globals.ambient.rgb, reflection);
+        indirect = mix(indirect, backdrop, weight);
     }
+    if globals.studio.x > 0.0 {
+        var reflected = studio_reflection(m, n, v, f0);
+        if weight > 0.0 {
+            var pane = m;
+            pane.albedo = vec4f(0.);
+            reflected = mix(reflected, studio_reflection(pane,n,v,vec3f(f)), weight);
+        }
+        indirect += reflected;
+    }
+    var diffuse = m;
+    diffuse.albedo = vec4f(m.albedo.rgb * (1.0 - transmission), m.albedo.w);
     var rgb = m.emission.rgb + indirect;
     for (var i = 0u; i < globals.counts.x; i++) {
         let l = lights[i].direction.xyz;
         let cosine = dot(n, l);
         if cosine > 0.0 {
-            rgb += brdf(m, n, v, l, f0) * lights[i].radiance.rgb * cosine;
+            rgb += brdf(diffuse, n, v, l, f0) * lights[i].radiance.rgb * cosine;
         }
     }
     return rgb;
