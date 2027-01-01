@@ -6,6 +6,8 @@ The [coating edit](../examples/bloodshot/coating.json) combines a movie of a cou
 
 The editor accepts 32 shots on up to 32 tracks. The compositor handles [text paths](bloodshot-text.md), [shapes and gradients](bloodshot-generators.md), [groups and track mattes](groups.md), the [ten blend modes](blend-modes.md) and [18 clip effect types](bloodshot-effects.md). Set complex paths, groups and effect controls in the source JSON. Import and save preserve these settings. Video decoding and layer scheduling run in the browser. The Wasm module uses the same Rust text shaping, vector drawing, transforms, effect calculations and blend operators as the CLI. The WebGPU backend can supply 3D layers. Picture compositing runs on the CPU in both modes.
 
+**Smooth edges** is on by default. Turn it off on individual titles for single-sample outlines like those used by Bloodshot's animated and tracked glyphs. This changes edge coverage before compositing, so opacity animation still works. Static labels generally benefit from smoothing. The native film stores this preference as `"antialias": false` on the text generator. It is an Ironshot extension. Omit it when authoring JSON for Bloodshot itself.
+
 ## Open the original MP4 version
 
 1. Open the [viewer](browser.md) in Chrome with H.264 playback. Choose **Studio → Film JSON · Bloodshot v1 → Open film**. Select `coating.json` and [coated.mp4](../examples/bloodshot/coated.mp4) together. The example directory contains other edits, so select just these two files.

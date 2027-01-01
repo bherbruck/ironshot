@@ -322,8 +322,10 @@ class PlateClock {
       throw Error(
         "plate_clock needs a nonnegative first frame, a signed speed pair and a rate pair.",
       );
-    if (spec.pictures != null && spec.pictures !== false)
-      throw Error("Picture-index clocks require native rendering. Use time-based media.");
+    if (spec.pictures != null && typeof spec.pictures !== "boolean")
+      throw Error("Use a boolean plate_clock.pictures flag.");
+    if (spec.pictures && speed[0] !== speed[1])
+      throw Error("Picture-index clocks require speed 1.");
     this.clock = FrameRate.read({ rate });
     this.first = BigInt(first);
     this.step = BigInt(speed[0]);
@@ -352,25 +354,37 @@ class PlateClock {
     return rate.seconds(PlateClock.frameAt(ns, rate));
   }
 
-  // Generators evaluate a source frame directly. Movie offsets and sampled
-  // plate_keys cannot represent a new origin for a text or path animation.
-  retimeGenerator({ first, last, rate }, length, original) {
+  static #gcd(a, b) {
+    while (b) [a, b] = [b, a % b];
+    return a < 0n ? -a : a;
+  }
+
+  keyRate(rate) {
+    const divisor = this.divisor * 4n;
+    const step = this.step * BigInt(rate * 4);
+    const scale = Number(divisor / PlateClock.#gcd(step, divisor));
+    return new FrameRate(this.clock.n * scale, this.clock.d).checked();
+  }
+
+  // A movie clock can use a finer time base to represent a fractional
+  // origin. A generator evaluates an authored frame number directly.
+  retime({ first, last, rate }, length, original, movie = false) {
     const shift = BigInt(rate < 0 ? last : first) * this.step;
-    if (shift % this.divisor !== 0n)
+    if (!movie && shift % this.divisor !== 0n)
       throw Error("Trim the generator to a whole source frame before exporting.");
     if (this.step !== 0n && Math.abs(rate) * (length - 1) > last - first)
-      throw Error("A generator clock cannot encode a hold at the end of a slow trim.");
+      throw Error("A scalar clock cannot encode a hold at the end of a slow trim.");
+    const scale = this.divisor / PlateClock.#gcd(shift, this.divisor);
+    const source = new FrameRate(this.clock.n * Number(scale), this.clock.d).checked();
     // Editor rates are signed multiples of a quarter frame.
-    const n = this.step * BigInt(rate * 4);
+    const n = this.step * BigInt(rate * 4) * scale;
     const d = this.divisor * 4n;
-    let a = n < 0n ? -n : n,
-      b = d;
-    while (b) [a, b] = [b, a % b];
+    const a = PlateClock.#gcd(n, d);
     const clock = {
       ...original,
-      first: Number(this.first + shift / this.divisor),
+      first: Number(this.first * scale + (shift * scale) / this.divisor),
       speed: [Number(n / a), Number(d / a)],
-      rate: original?.rate ?? [this.clock.n, this.clock.d],
+      rate: [source.n, source.d],
     };
     new PlateClock(clock, length);
     return clock;
@@ -381,6 +395,8 @@ class PlateClip {
   #offsetNs;
   #durationNs;
   #rampFrames;
+  #pictures;
+  #movieOrigin;
 
   // Keep authored layer controls independent of the asset and of the
   // editor's timing fields. The native renderer validates individual effects,
@@ -537,9 +553,28 @@ class PlateClip {
       );
     this.#offsetNs = BigInt(Math.round(offset * 1e9));
     this.#durationNs = this.clock.ticks(length, 1e9, "floor");
-    if (plate_ramp != null) {
+    const movie = asset.video && !asset.frames && !asset.composition;
+    if (plate_clock?.pictures) {
+      if (!movie || offset || plate_ramp != null)
+        throw Error("Picture-index clocks require a movie without offsets or ramps.");
+      this.#pictures = MovieClock.presentation(asset);
+      if (plate_clock.first + length > this.#pictures.length)
+        throw Error("The clip exceeds the available movie pictures.");
+    } else if (plate_ramp != null) {
       this.#rampFrames = this.#ramp(plate_ramp);
       this.settings.plate_ramp = plate_ramp;
+    } else if (
+      movie &&
+      plate_clock &&
+      this.sampler.clock.toString() === this.plateClock.toString()
+    ) {
+      // Unlike ordinal clocks, ordinary time seeks still work in containers
+      // whose timing tables the browser can decode but we cannot inspect.
+      try {
+        this.#movieOrigin = MovieClock.start(asset);
+      } catch {
+        this.#movieOrigin = 0;
+      }
     }
     if (asset.composition && plate_clock) this.validate({ first: 0, last: length - 1 });
   }
@@ -650,6 +685,22 @@ class PlateClip {
   // on its container timeline, which can have a nonzero first video PTS.
   frameTime(frame, container = false) {
     if (!this.asset.video) return 0;
+    const { plate_clock, offset } = this.settings;
+    if (this.#pictures) {
+      const pts = this.#pictures[plate_clock.first + Math.floor(frame)];
+      if (pts === undefined) throw Error("Frame outside movie pictures.");
+      return container ? Math.max(0, pts) : pts - this.#pictures[0];
+    }
+    if (this.#movieOrigin != null) {
+      // Map once into source seconds. A 48 fps movie at half speed on a
+      // 24 fps timeline must advance one picture at every output frame.
+      const {
+        first,
+        speed: [n, d],
+      } = plate_clock;
+      const time = offset + this.sampler.clock.seconds(first + (frame * n) / d);
+      return container ? Math.max(0, time + this.#movieOrigin) : time;
+    }
     const time = this.plateClock.seconds(this.#pictureIndex(frame));
     return container && this.#rampFrames && !this.asset.frames
       ? Math.max(0, time + MovieClock.start(this.asset))
@@ -705,6 +756,10 @@ class PlateClip {
     if (this.settings.plate_rect) spec.plate_rect = this.settings.plate_rect;
     if (this.settings.plate_canvas) spec.plate_canvas = this.settings.plate_canvas;
     if (this.settings.exr_pass) spec.exr_pass = this.settings.exr_pass;
+    if (this.#pictures) {
+      if (rate !== 1) throw Error("Use speed 1 to export a picture-index movie clock.");
+      return { ...spec, plate_clock: { ...plate_clock, first: plate_clock.first + first } };
+    }
     if (plate_ramp) {
       // A trim slides the visible window without rebasing the authored curve.
       // Reversed or rescaled edits use the sampled plate_keys path below.
@@ -717,8 +772,14 @@ class PlateClip {
             : plate_ramp,
         };
     } else if (plate_clock && !offset && !first && rate === 1) return { ...spec, plate_clock };
+    if (this.#movieOrigin != null && !offset && Math.abs(rate) * (length - 1) <= last - first) {
+      spec.plate_clock = this.sampler.retime(shot, length, plate_clock, true);
+      delete spec.plate_fps;
+      spec.plate_rate = spec.plate_clock.rate;
+      return spec;
+    }
     if (spec.generator && this.sampler && (first || rate !== 1)) {
-      spec.plate_clock = this.sampler.retimeGenerator(shot, length, plate_clock);
+      spec.plate_clock = this.sampler.retime(shot, length, plate_clock);
       return spec;
     }
     if (
@@ -741,6 +802,10 @@ class PlateClip {
       !plate_clock &&
       !offset &&
       !this.timeline.keys.length &&
+      (Number.isInteger(rate) ||
+        this.asset.frames ||
+        this.asset.composition ||
+        this.clock.toString() !== this.plateClock.toString()) &&
       Math.abs(rate) * (length - 1) <= last - first
     ) {
       const speed = Number.isInteger(rate) ? [rate, 1] : [Math.sign(rate), 1 / Math.abs(rate)];
@@ -752,12 +817,20 @@ class PlateClip {
     const times = Array.from({ length }, (_, i) =>
       this.frameTime(Math.max(first, Math.min(last, (rate < 0 ? last : first) + rate * i))),
     );
+    let cadence = this.plateClock;
+    if (this.#movieOrigin != null) {
+      // A slow editor trim can hold the endpoint, which a constant speed
+      // cannot encode. Preserve subframe positions on a finer key grid.
+      cadence = this.sampler.keyRate(rate);
+      delete spec.plate_fps;
+      spec.plate_rate = [cadence.n, cadence.d];
+    }
     const start = times.reduce((a, b) => Math.min(a, b));
     const result = [];
     for (let i = 0; i <= length; i++) {
       const t = times[Math.min(i, length - 1)] - start;
       // An interior point protects frame boundaries against duration rounding.
-      const value = t + this.plateClock.seconds(0.25);
+      const value = t + cadence.seconds(0.25);
       if (result.length >= 2) {
         const [x, a] = result.at(-2),
           [y, b] = result.at(-1);

@@ -223,6 +223,58 @@ test("ramp clocks survive native and portable sequence edits without decoding th
   await assert.rejects(load({ end: 8 }), /final key/);
 });
 
+test("mixed-rate movies preserve subframe times and picture ordinals at a nonzero WebM origin", async () => {
+  const frames = Array.from({ length: 6 }, (_, i) => ({
+    timestamp: 7000 + Math.round((i * 1000) / 48) * 1000,
+    data: Uint8Array.of(0),
+    key: true,
+  }));
+  const bytes = new Uint8Array(await webm(16, 16, 48, frames).arrayBuffer());
+  const asset = Object.assign(new PlateAsset("fast.webm", bytes), { duration: 6 / 48 });
+  const clock = { first: 0, speed: [1, 2], rate: [24, 1] };
+  const clip = (patch) =>
+    new PlateClip(asset, { fps: 24, length: 4, plate_clock: { ...clock, ...patch } });
+  for (const [plate, ordinals] of [
+    [clip({}), [0, 1, 2, 3]],
+    [clip({ first: 2, speed: [-1, 2] }), [4, 3, 2, 1]],
+    [clip({ first: 1, speed: [0, 1] }), [2, 2, 2, 2]],
+  ]) {
+    plate.validate({ first: 0, last: 3 });
+    for (const [index, ordinal] of ordinals.entries()) {
+      assert.equal(plate.frameTime(index), ordinal / 48);
+      assert.equal(plate.frameTime(index, true), 0.007 + ordinal / 48);
+    }
+  }
+  const picture = { first: 2, speed: [1, 1], pictures: true };
+  const byPicture = clip(picture);
+  byPicture.validate({ first: 0, last: 3 });
+  for (let i = 0; i < 4; i++)
+    assert.equal(byPicture.frameTime(i, true), frames[i + 2].timestamp / 1e6);
+  const trim = new ShotSequence([{ ...shot, plate: byPicture, first: 1, last: 3 }]);
+  const spec = JSON.parse(new TextDecoder().decode(FilmProject.write(trim).bytes)).tracks[0][0];
+  assert.deepEqual(spec.plate_clock, { ...clock, ...picture, first: 3 });
+  for (const rate of [1, -1]) {
+    const original = new ShotSequence([{ ...shot, plate: clip({}), first: 1, last: 3, rate }]);
+    const doc = JSON.parse(new TextDecoder().decode(FilmProject.write(original).bytes));
+    const trimmed = doc.tracks[0][0];
+    assert.deepEqual(trimmed.plate_rate, [48, 1]);
+    const copy = new PlateClip(asset, { ...trimmed, fps: 24, length: 3 });
+    assert.deepEqual(
+      [0, 1, 2].map((i) => copy.frameTime(i)),
+      sample(original),
+    );
+  }
+  assert.throws(() => clip({ ...picture, first: 3 }), /exceeds/);
+  assert.throws(() => clip({ pictures: true }), /speed 1/);
+  const held = new ShotSequence([{ ...shot, plate: clip({}), first: 1, last: 3, rate: 0.5 }]);
+  const saved = JSON.parse(new TextDecoder().decode(FilmProject.write(held).bytes)).tracks[0][0];
+  const reopened = new PlateClip(asset, { ...saved, fps: 24, length: held.length });
+  assert.deepEqual(
+    Array.from({ length: held.length }, (_, i) => reopened.frameTime(i)),
+    sample(held),
+  );
+});
+
 test("WebM ramp timing accepts millisecond quantization and rejects variable frame rates", async () => {
   const movie = async (drift) => {
     const frames = Array.from({ length: 18 }, (_, i) => ({

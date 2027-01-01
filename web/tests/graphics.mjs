@@ -348,6 +348,11 @@ try {
     await page.waitForSelector("body[data-ready=true]");
     await frame(26);
     assert.equal(await page.inputValue("#titleText"), "Thin film");
+    assert.ok(await page.isChecked("#titleSmooth"));
+    await page.uncheck("#titleSmooth");
+    assert.equal(await page.isChecked("#titleSmooth"), false);
+    await page.click("#undoShot");
+    assert.ok(await page.isChecked("#titleSmooth"));
     await page.fill("#titleText", "New title");
     await page.keyboard.press("Tab");
     assert.equal(await page.inputValue("#titleText"), "New title");

@@ -55,6 +55,8 @@ Ordinary v1 movie clips try to load sound unless muted. An unavailable implicit 
 
 The [11 still pairs](https://bherbruck.github.io/ironshot/compare/#retime/frame48) compare the Windows CLI against Bloodshot 0.1.2 on Vulkan under Linux. Both used the same H.264 source and explicit DejaVu Sans Bold and DejaVu Sans Mono files from the browser bundle. To reproduce, place those files beside the project, replace every bold text source's weight with `"font": "DejaVuSans-Bold.ttf"` and replace `"mono"` with `"DejaVuSansMono.ttf"`. The mean absolute RGB difference ranges from 0.723 to 0.731 on a 0–255 scale. The peak is 233 at the lower text edges. These figures describe the stills, before movie encoding.
 
+Across all 144 stills, mean RGB error averaged 0.7266 and reached 0.7341 at frame 65. These comparisons retain the default smooth glyph edges. For a closer match to Bloodshot's tracked lettering, select each tracked title and disable **Smooth edges**. Static labels use different hinting on each platform.
+
 With FFmpeg, FFprobe, Chromium and Playwright Core installed, run the [browser integration test](../web/tests/ramps.mjs).
 
 ```sh

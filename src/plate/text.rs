@@ -62,6 +62,7 @@ struct Spec {
     #[serde(default)]
     valign: Vertical,
     tracking_em: Option<Curve>,
+    antialias: Option<bool>,
     text_path: Option<Value>,
     path_offset: Option<Curve>,
     path_progress: Option<Curve>,
@@ -77,6 +78,7 @@ pub(crate) struct TextPlate {
     align: Align,
     valign: Vertical,
     tracking: Option<Curve>,
+    antialias: bool,
     guide: Option<rail::Guide>,
     animator: Option<Animator>,
     animated: bool,
@@ -208,6 +210,7 @@ impl TextPlate {
             align: spec.align,
             valign: spec.valign,
             tracking: spec.tracking_em,
+            antialias: spec.antialias.unwrap_or(true),
             guide,
             animator: spec.animator,
             animated,
@@ -275,7 +278,12 @@ impl TextPlate {
         let baseline = top + (row + self.fonts.ascent - self.fonts.descent) * 0.5;
         let gap = self.gap(local_frame);
         let animation = self.animator.as_ref().map(|a| a.sample(local_frame));
-        let mut brush = Paint::default();
+        // Set coverage at rasterization time. Thresholding a finished bitmap
+        // would also discard the animator's fractional glyph opacity.
+        let mut brush = Paint {
+            anti_alias: self.antialias,
+            ..Paint::default()
+        };
         for (i, line) in self.lines.iter().enumerate() {
             let (left, advance) = line.span(gap);
             let (length, offset) = rail
@@ -350,6 +358,23 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn hard_edges_preserve_text_opacity_and_leave_smoothing_on_by_default() {
+        let mut spec = json!({"text":"A","size":48,"tracking_em":0.1,"alpha":0.5});
+        let draw = |spec| {
+            TextPlate::new(spec, Path::new("."))
+                .unwrap()
+                .render([96, 96], 0.)
+                .unwrap()
+                .data
+        };
+        assert!(draw(spec.clone()).iter().any(|p| p.w > 0. && p.w < 0.5));
+        spec["antialias"] = json!(false);
+        let pixels = draw(spec);
+        assert!(pixels.iter().any(|p| p.w == 0.5));
+        assert!(pixels.iter().all(|p| p.w == 0. || p.w == 0.5));
     }
 
     #[test]

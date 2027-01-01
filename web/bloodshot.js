@@ -547,11 +547,11 @@ class Bloodshot {
         if (Math.abs(n) > 64 * d) throw Error("Use a speed between −64 and 64.");
         if (![c.audio, c.video].every((v) => v == null || typeof v === "boolean"))
           throw Error("Use boolean audio and video flags.");
-        const byPicture = c.clock === "pictures" && asset.plate_files && n === d;
-        if (c.clock === "pictures" && asset.composition)
+        const byPicture = c.clock === "pictures";
+        if (byPicture && asset.composition)
           throw Error("Use the parent time clock for a linked composition.");
         if (c.clock != null && c.clock !== "time" && !byPicture)
-          throw Error("Picture-index clocks require native rendering. Use time-based media.");
+          throw Error("Use the time or pictures clock.");
         if (
           c.curve_handles != null &&
           (!Array.isArray(c.curve_handles) ||
@@ -563,6 +563,8 @@ class Bloodshot {
         if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1)
           throw Error("Use opacity from 0 to 1.");
         const plate = asset.plate ? await pool.plate(asset.plate) : null;
+        if (byPicture && (n !== d || !(asset.plate_files || plate?.video)))
+          throw Error("Picture-index clocks require a movie or sequence at speed 1.");
         const video = !asset.input && c.video !== false;
         const input = asset.input ?? (plate?.video ? asset.plate : null);
         const offset = audio_offset_samples !== undefined;
@@ -591,7 +593,10 @@ class Bloodshot {
             throw Error("Picture controls require video.");
         }
         if (n <= 0 && c.audio !== false) throw Error("Reverse or freeze requires audio:false.");
-        if (plate?.video && !ramp) {
+        if (plate?.video && byPicture) {
+          if (first + duration > MovieClock.presentation(plate).length)
+            throw Error("The clip exceeds the available movie pictures.");
+        } else if (plate?.video && !ramp) {
           const last = clock.seconds(first + ((duration - 1) * n) / d);
           if (
             Math.min(from, last) < 0 ||
@@ -607,8 +612,8 @@ class Bloodshot {
         const audio = await this.#soundSource(mix, c, asset, input, to);
         if (audio) {
           if (!sound.has(track) && sound.size >= 8) throw Error("Use up to eight sound tracks.");
-          // The picture clock holds integer ordinals. Sound traverses the
-          // continuous curve, including its exclusive boundary sample.
+          // Picture ordinals select video only. Audio keeps the project
+          // clock and a separate sample offset even for a VFR movie.
           const keys = ramp
             ? Array.from({ length: duration + 1 }, (_, i) => [i, ramp[2 + 2 * i]])
             : [
@@ -649,7 +654,12 @@ class Bloodshot {
         if (asset.plate_files || asset.generator || asset.composition || plate?.video) {
           if (n < 0 && BigInt(first) * BigInt(d) + BigInt(duration - 1) * BigInt(n) < 0n)
             throw Error("The reverse source range reaches before frame zero.");
-          shot.plate_clock = { first, speed: [n, d], rate: byPicture ? asset.plate_rate : rate };
+          shot.plate_clock = {
+            first,
+            speed: [n, d],
+            rate: byPicture && asset.plate_files ? asset.plate_rate : rate,
+            ...(byPicture && plate?.video ? { pictures: true } : {}),
+          };
           if (ramp) shot.plate_ramp = c.ramp;
           if (asset.composition)
             this.#compositionRange(shot, compositions.get(asset.composition), duration);

@@ -21,6 +21,8 @@ mod relight;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod studio;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod timing;
+#[cfg(not(target_arch = "wasm32"))]
 mod video;
 use anyhow::{Result, ensure};
 #[cfg(not(target_arch = "wasm32"))]

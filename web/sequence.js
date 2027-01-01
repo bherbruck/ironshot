@@ -575,13 +575,15 @@ class SequenceEditor {
         const entry = this.sequence.entries[this.selected];
         this.jumpTo(this.frame);
         const chart = RampChart.available(this.sequence, entry);
-        ramp.open(entry, this.frame, this.sound.track, chart, (plate, index, table) => {
+        ramp.open(entry, this.frame, this.sound.track, chart, (shot, index, table) => {
           if (this.sequence.entries[this.selected] !== entry)
             throw Error("The selected shot has changed.");
           const sound =
-            index < 0 ? null : SpeedRamp.withSound(this.sound.track, index, table, entry.length);
+            index < 0
+              ? null
+              : SpeedRamp.withSound(this.sound.track, index, table, entry.length, shot.first);
           const items = [...this.sequence.items];
-          items[this.selected] = { ...entry.shot, plate };
+          items[this.selected] = shot;
           return this.#commit(
             items,
             this.selected,
@@ -589,7 +591,7 @@ class SequenceEditor {
             this.frame,
             true,
             chart && $("rampChartLink").checked
-              ? RampChart.apply(items, this.sequence.meta, plate)
+              ? RampChart.apply(items, this.sequence.meta, shot.plate)
               : this.sequence.meta,
             sound,
           );
@@ -641,6 +643,7 @@ class SequenceEditor {
       "titleText",
       "titleSize",
       "titleColor",
+      "titleSmooth",
       "sourceFirst",
       "sourceSpeed",
     ]) {
@@ -962,10 +965,11 @@ class SequenceEditor {
         settings.fit = asset.solid && !settings.generator ? "stretch" : "contain";
         settings.position = [0.5, 0.5];
         settings.scale = 1;
-      } else if (["titleText", "titleSize", "titleColor"].includes(field)) {
+      } else if (["titleText", "titleSize", "titleColor", "titleSmooth"].includes(field)) {
         const title = { ...settings.generator };
         if (field === "titleText") title.text = $("titleText").value;
         if (field === "titleSize") title.size = $("titleSize").valueAsNumber;
+        if (field === "titleSmooth") title.antialias = $("titleSmooth").checked;
         if (field === "titleColor")
           title.color = $("titleColor").value + (title.color?.slice(7) ?? "");
         settings.generator = title;
@@ -1219,12 +1223,13 @@ class SequenceEditor {
       const solid = plate.asset.solid && !plate.settings.generator;
       const g = plate.settings.generator;
       const title = g?.type === "text";
-      for (const key of ["titleText", "titleSize", "titleColor"])
+      for (const key of ["titleText", "titleSize", "titleColor", "titleSmooth"])
         $(key).parentElement.hidden = !title;
       if (title) {
         $("titleText").value = g.text;
         $("titleSize").value = g.size ?? 64;
         $("titleColor").value = (g.color ?? "#ffffff").slice(0, 7);
+        $("titleSmooth").checked = g.antialias ?? true;
       }
       $("solidColor").parentElement.hidden = $("solidAlpha").parentElement.hidden = !solid;
       if (solid) {

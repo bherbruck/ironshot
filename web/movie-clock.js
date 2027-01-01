@@ -6,15 +6,30 @@ class MovieClock {
 
   static frames(asset, rate) {
     const clock = FrameRate.from(rate).checked();
-    const saved = this.#cache.get(asset.bytes);
-    if (saved?.rate === clock.toString()) return saved.frames;
-    const info = new MovieClock(asset).#read(clock);
-    this.#cache.set(asset.bytes, { ...info, rate: clock.toString() });
-    return info.frames;
+    const times = this.presentation(asset);
+    const info = this.#cache.get(asset.bytes);
+    if (info.rate !== clock.toString()) {
+      for (let i = 0; i < times.length; i++)
+        if (Math.abs(times[i] - times[0] - clock.seconds(i)) >= 0.00051)
+          throw Error("A ramp requires a constant-rate movie at the timeline rate.");
+      info.rate = clock.toString();
+    }
+    return times.length;
+  }
+
+  // A picture clock can address variable-rate movies by ordinal. Preserve
+  // the container origin so browser seeks still reach the selected picture.
+  static presentation(asset) {
+    let info = this.#cache.get(asset.bytes);
+    if (!info?.times) {
+      info = new MovieClock(asset).#read(true);
+      this.#cache.set(asset.bytes, info);
+    }
+    return info.times;
   }
 
   static start(asset) {
-    return this.#cache.get(asset.bytes)?.start ?? 0;
+    return this.presentation(asset)[0];
   }
 
   // A malformed or unfamiliar container is not proof that sound is absent.
@@ -22,7 +37,7 @@ class MovieClock {
     try {
       const prior = this.#cache.get(asset.bytes);
       if (prior) return prior.audio;
-      const info = new MovieClock(asset).#read(null);
+      const info = new MovieClock(asset).#read(false);
       this.#cache.set(asset.bytes, info);
       return info.audio;
     } catch {
@@ -42,20 +57,13 @@ class MovieClock {
     const file = { start: 0, end: this.data.byteLength };
     const { audio, times } = this.webm ? this.#matroska(file, clock) : this.#mp4(file, clock);
     if (!clock) return { audio };
-    if (!times.length) throw Error("No movie pictures found for the speed ramp.");
+    if (!times.length) throw Error("No movie pictures found.");
     // Decode order can differ from presentation order (e.g. H.264 B frames).
     times.sort((a, b) => a - b);
-    for (let i = 0; i < times.length; i++) {
-      if (
-        !Number.isFinite(times[i]) ||
-        (i && times[i] <= times[i - 1]) ||
-        Math.abs(times[i] - times[0] - clock.seconds(i)) >= 0.00051
-      )
-        throw Error("A ramp requires a constant-rate movie at the timeline rate.");
-    }
-    // Native timing starts at picture zero. Keep the presentation origin
-    // separately so a WebM whose audio starts earlier still seeks correctly.
-    return { audio, frames: times.length, start: times[0] };
+    for (let i = 0; i < times.length; i++)
+      if (!Number.isFinite(times[i]) || (i && times[i] <= times[i - 1]))
+        throw Error("Expected unique movie timestamps. Use a constant-rate movie.");
+    return { audio, times: Object.freeze(times) };
   }
 
   #check(ok) {
@@ -278,8 +286,8 @@ class MovieClock {
     let start = 0,
       end = Infinity;
     if (edits) {
-      // The ordinary encoder delay is one unit-rate edit. Arbitrary edit
-      // lists can insert gaps, repeat pictures, or change the media rate.
+      // One unit-rate edit can remove encoder delay and trim either end.
+      // Arbitrary lists can insert gaps, repeat pictures or change rate.
       const edit = this.#find(edits, "elst");
       const p = edit.start;
       this.#check(p + 8 <= edit.end && this.data.getUint32(p + 4) === 1);
@@ -315,10 +323,15 @@ class MovieClock {
       }
       this.#check(i === times.length);
     }
-    for (let i = 0; i < times.length; i++) {
-      times[i] /= scale;
-      this.#check(times[i] < end);
+    // A stream-copy trim can retain reference pictures outside the edit.
+    // Check the full sample tables first, then keep only presentation
+    // timestamps in the edit's half-open window. Decode order may differ.
+    let visible = 0;
+    for (const pts of times) {
+      const seconds = pts / scale;
+      if (!edits || (pts >= 0 && seconds < end)) times[visible++] = seconds;
     }
+    times.length = visible;
     return { audio, times };
   }
 

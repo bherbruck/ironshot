@@ -58,7 +58,7 @@ pub(super) fn composition(id: &str, spec: Value, base: &Path) -> Result<(Value, 
 
 pub(super) struct Asset {
     pub span: Option<span::Span>,
-    pub pictures: Option<Vec<f64>>,
+    pub pictures: Option<Vec<u64>>,
     pub visual: Option<Value>,
     pub audio: Option<String>,
     pub sequence: Option<(FrameRate, usize)>,
@@ -264,78 +264,4 @@ impl Asset {
         }
         Ok(asset)
     }
-}
-
-/// Presentation-order starts followed by one exclusive end timestamp. Keep
-/// variable frame durations when mapping picture-clock edits onto sound.
-pub(super) fn pictures(path: &Path) -> Result<Vec<f64>> {
-    use std::{
-        io::{BufRead, BufReader, Read},
-        process::Stdio,
-    };
-    let mut probe = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-select_streams",
-            "v:0",
-            "-show_frames",
-            "-show_entries",
-            "frame=best_effort_timestamp_time,duration_time,pkt_duration_time",
-            "-of",
-            "compact=p=0:nk=0",
-            "-i",
-        ])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("probing movie pictures")?;
-    let stream = probe.stdout.take().context("no movie index")?;
-    let result = (|| -> Result<_> {
-        let mut times = Vec::new();
-        let mut tail = None;
-        let mut input = BufReader::new(stream.take(128 * 1024 * 1024));
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if input.read_line(&mut line)? == 0 {
-                break;
-            }
-            let line = line.trim_end();
-            let number = |key: &str| {
-                line.split('|')
-                    .find_map(|item| item.strip_prefix(key)?.parse::<f64>().ok())
-                    .filter(|t| t.is_finite())
-            };
-            if let Some(t) = number("best_effort_timestamp_time=") {
-                ensure!(
-                    times.len() < 1_000_000 && times.last().is_none_or(|&prev| t > prev),
-                    "invalid or excessive picture timestamps"
-                );
-                tail = number("duration_time=")
-                    .or_else(|| number("pkt_duration_time="))
-                    .filter(|&d| d > 0.);
-                times.push(t);
-            }
-        }
-        ensure!(input.into_inner().limit() > 0, "oversize movie index");
-        let start = *times.first().context("no movie pictures")?;
-        let duration = tail
-            .or_else(|| times.last_chunk::<2>().map(|[a, b]| b - a))
-            .context("unknown picture duration")?;
-        times.push(times.last().unwrap() + duration);
-        for t in &mut times {
-            *t -= start;
-        }
-        Ok(times)
-    })();
-    if result.is_err() {
-        let _ = probe.kill();
-    }
-    let status = probe.wait()?;
-    let times = result?;
-    ensure!(status.success(), "cannot index movie pictures");
-    Ok(times)
 }

@@ -253,7 +253,9 @@ impl Plate {
                 Media::Movie(video::Decoder::new(
                     path,
                     rate,
-                    settings.clock.is_some_and(|clock| clock.pictures),
+                    settings.clock.is_some_and(|clock| {
+                        clock.pictures || clock.rate == [rate.numerator(), rate.denominator()]
+                    }),
                 ))
             } else {
                 bail!("unsupported plate extension {ext:?}");
@@ -339,7 +341,13 @@ impl Plate {
                     .checked_add(delta)
                     .context("picture index overflow")?
             } else {
-                self.rate.frame_at(clock.time(delta.try_into()?)?)
+                // A scalar movie edit addresses presentation time directly.
+                // Snapping first to the edit rate would repeat fast footage.
+                let time = clock.time(delta.try_into()?)?;
+                match &mut self.media {
+                    Media::Movie(movie) => movie.index_at(time)?,
+                    _ => self.rate.frame_at(time),
+                }
             }
         } else {
             self.rate.frame_at(

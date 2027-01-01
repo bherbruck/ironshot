@@ -17,6 +17,13 @@ const positions = [1.5, 2, 3.25, 5, 7.25, 10];
 const bindings = {
   MovieAudio: { decode: async () => null },
   MovieClock: {
+    presentation(movie) {
+      assert.equal(movie.video, true);
+      return [0.007, 0.029, 0.049, 0.086, 0.11, 0.125];
+    },
+    start(movie) {
+      return this.presentation(movie)[0];
+    },
     frames(movie) {
       assert.equal(movie.video, true);
       return 10;
@@ -659,6 +666,47 @@ const envelope = [
   { at: 3, value: 0, ease: "hold" },
   { at: 20, value: -6 },
 ];
+
+test("picture-clock movies hold presentation ordinals but audio uses project time", async (t) => {
+  t.mock.method(
+    bindings.MovieAudio,
+    "decode",
+    async () => new WaveAsset("test.mp4.wav", oneSecondWav()),
+  );
+  const doc = {
+    ...movieEdit({ clock: "pictures", audio: true, audio_offset_samples: 12 }),
+    rate: 24,
+  };
+  const project = await read(doc, [file("test.mp4", example("coupling.mp4"))]);
+  for (const { sequence, soundtrack } of [project, await pack(project)]) {
+    const plate = sequence.items[0].plate;
+    assert.deepEqual(
+      [0, 1, 2, 3, 4].map((i) => plate.frameTime(i, true)),
+      [0.029, 0.049, 0.086, 0.11, 0.125],
+    );
+    const { bytes } = FilmProject.write(sequence, 1, soundtrack);
+    const native = JSON.parse(new TextDecoder().decode(bytes));
+    assert.deepEqual(native.tracks[0][0].plate_clock, {
+      first: 1,
+      speed: [1, 1],
+      rate: [24, 1],
+      pictures: true,
+    });
+    assert.deepEqual(native.sound[0][0].keys, [
+      [0, 1 / 24],
+      [5, 6 / 24],
+    ]);
+    assert.equal(native.sound[0][0].audio_offset_samples, 12);
+  }
+  await assert.rejects(
+    Bloodshot.read(movieEdit({ clock: "pictures", in: 2 }), moviePool),
+    /exceeds/,
+  );
+  await assert.rejects(
+    Bloodshot.read(movieEdit({ clock: "pictures", speed: "1/2" }), moviePool),
+    /speed 1/,
+  );
+});
 
 test("movie varispeed remaps continuous seconds through the exclusive boundary", async () => {
   const ramp = { offset: 1, keys: rampKeys, sound: "varispeed" };

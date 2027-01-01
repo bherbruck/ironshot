@@ -324,3 +324,88 @@ fn picture_clock_indexes_original_vfr_frames() {
     fs::write(dir.join("cut.json"), doc.to_string()).unwrap();
     run(dir, &["project", "validate", "cut.json"], false);
 }
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn scalar_movie_time_uses_source_pts_but_picture_clock_audio_uses_project_seconds() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let colors = [
+        [240u8, 20, 20, 255],
+        [20, 240, 20, 255],
+        [20, 20, 240, 255],
+        [240, 240, 20, 255],
+        [20, 240, 240, 255],
+        [240, 20, 240, 255],
+    ];
+    for (i, pixel) in colors.into_iter().enumerate() {
+        image::RgbaImage::from_pixel(32, 16, image::Rgba(pixel))
+            .save(dir.join(format!("{i}.png")))
+            .unwrap();
+    }
+    assert!(
+        Command::new("ffmpeg")
+            .current_dir(dir)
+            .args([
+                "-v",
+                "error",
+                "-framerate",
+                "48",
+                "-i",
+                "%d.png",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=1",
+                "-c:v",
+                "ffv1",
+                "-pix_fmt",
+                "bgr0",
+                "-c:a",
+                "pcm_s16le",
+                "movie.mkv"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut doc = json!({"version":1,"size":[32,16],"rate":"24/1","media":{"movie":"movie.mkv"},
+        "clips":[{"id":"cut","src":"movie","track":0,"at":0,"in":0,"duration":4,"speed":"1/2","audio":false}]});
+    for (out, first, speed, expected) in [
+        ("forward", 0, "1/2", [0, 1, 2, 3]),
+        ("reverse", 2, "-1/2", [4, 3, 2, 1]),
+    ] {
+        doc["clips"][0]["in"] = json!(first);
+        doc["clips"][0]["speed"] = json!(speed);
+        fs::write(dir.join("cut.json"), doc.to_string()).unwrap();
+        run(dir, &["project", "render", "cut.json", "-o", out], true);
+        for (frame, source) in expected.into_iter().enumerate() {
+            let c = sample(dir, &format!("{out}/f{frame:06}.png"), 4, 4);
+            assert!(
+                c.into_iter()
+                    .zip(colors[source])
+                    .all(|(x, y)| x.abs_diff(y) <= 2),
+                "{out} {frame} {c:?}"
+            );
+        }
+    }
+
+    doc["clips"][0] = json!({"id":"cut","src":"movie","track":0,"at":0,"in":1,
+        "duration":3,"clock":"pictures","audio":true,"video":false,"audio_offset_samples":123});
+    fs::write(dir.join("cut.json"), doc.to_string()).unwrap();
+    run(
+        dir,
+        &["project", "convert", "cut.json", "-o", "sound.json"],
+        true,
+    );
+    let film: Value = serde_json::from_slice(&fs::read(dir.join("sound.json")).unwrap()).unwrap();
+    let sound = &film["sound"][0][0];
+    assert_eq!(sound["audio_offset_samples"], 123);
+    let keys = sound["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    for (key, frame) in keys.iter().zip([0, 3]) {
+        assert_eq!(key[0], frame);
+        assert!((key[1].as_f64().unwrap() - f64::from(1 + frame) / 24.).abs() < 1e-12);
+    }
+}

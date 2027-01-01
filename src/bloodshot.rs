@@ -231,7 +231,8 @@ impl Document {
                     .as_ref()
                     .and_then(|v| v["plate"].as_str())
                     .context("missing movie")?;
-                asset.pictures = Some(media::pictures(&base.join(file))?);
+                asset.pictures =
+                    Some(crate::plate::timing::PictureTimes::probe(&base.join(file))?.starts);
             }
             sources.insert(name, asset);
         }
@@ -404,7 +405,7 @@ impl Clip {
                 );
                 if let Some(times) = &asset.pictures {
                     ensure!(
-                        u64::from(self.first) + u64::from(self.duration) < times.len() as u64,
+                        u64::from(self.first) + u64::from(self.duration) <= times.len() as u64,
                         "clip exceeds movie pictures"
                     );
                     fps
@@ -457,14 +458,12 @@ impl Clip {
                     .as_ref()
                     .context("ramps require movie pictures")?;
                 ensure!(
-                    times
-                        .iter()
-                        .take(times.len() - 1)
-                        .enumerate()
-                        .all(|(i, t)| (*t - i as f64 / fps.as_f64()).abs() < 0.00051),
+                    times.iter().enumerate().all(|(i, t)| u128::from(*t)
+                        .abs_diff(fps.time(i as u64).as_nanos())
+                        < 510_000),
                     "ramp requires constant-rate movie pictures at project rate"
                 );
-                times.len() - 1
+                times.len()
             };
             let ramp = crate::plate::ramp::Ramp::new(spec.clone(), fps, self.first, self.duration)?;
             ramp.check_source(frames as u64)?;
@@ -563,13 +562,9 @@ impl Clip {
             }
             s["keys"] = if let Some(points) = remap {
                 json!(points)
-            } else if let Some(times) = asset.pictures.as_ref().filter(|_| mapping.pictures) {
-                json!(
-                    (0..=self.duration)
-                        .map(|i| (i, times[self.first as usize + i as usize]))
-                        .collect::<Vec<_>>()
-                )
             } else {
+                // A picture clock only addresses video ordinals. Sound runs
+                // in real time from 'in' on the project clock, even for VFR.
                 json!([[0, source(0)], [self.duration, source(self.duration)]])
             };
             s

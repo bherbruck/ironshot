@@ -6,6 +6,13 @@ class SpeedRamp {
     return n / d;
   }
 
+  static reduce(n, d) {
+    let a = n,
+      b = d;
+    while (b) [a, b] = [b, a % b];
+    return [n / a, d / a];
+  }
+
   // Convert decimal entry to the exact rational string expected by Bloodshot.
   static rational(input) {
     const text = input.trim();
@@ -14,27 +21,76 @@ class SpeedRamp {
       throw Error("Use a speed from 1/16 to 16, such as 0.75 or 3/2.");
     const d = 10 ** text.split(".")[1].length;
     const n = Math.round(Number(text) * d);
-    let a = n,
-      b = d;
-    while (b) [a, b] = [b, a % b];
-    return a === d ? String(n / d) : n / a + "/" + d / a;
+    const [num, den] = SpeedRamp.reduce(n, d);
+    return den === 1 ? String(num) : num + "/" + den;
   }
 
-  static clock(plate, spec, first) {
+  // Inserting a point on an existing line must not shift its integrated
+  // picture clock. Even a tiny rounding error at 1/3 can lose a whole frame.
+  static interpolate(a, b, at) {
+    if (a.hold || a.speed === b.speed) return a.speed;
+    const [an, ad = 1n] = a.speed.split("/").map(BigInt);
+    const [bn, bd = 1n] = b.speed.split("/").map(BigInt);
+    const n = an * bd * BigInt(b.at - at) + bn * ad * BigInt(at - a.at);
+    const d = ad * bd * BigInt(b.at - a.at);
+    const [num, den] = SpeedRamp.reduce(n, d);
+    if (den > 1000000n) return null;
+    return den === 1n ? String(num) : num + "/" + den;
+  }
+
+  // A new curve spans the visible cut, before any separate editor rate.
+  // Keep an authored curve's original domain and crop when editing it.
+  static draft({ plate, first, last }) {
+    const { length, plate_clock: clock, plate_ramp: ramp } = plate.settings;
+    const source = clock?.first ?? 0;
+    if (ramp)
+      return {
+        first,
+        last,
+        length,
+        source,
+        offset: ramp.offset ?? 0,
+        keys: ramp.keys.map((key) => ({ ...key })),
+      };
+    const [n, d] = clock?.speed ?? [1, 1];
+    const span = last - first + 1;
+    // Advance Source in by whole pictures. Keep any fractional phase as a
+    // curve offset, so trimming one frame at 1/2 still starts at 1/2.
+    const [num, den] = SpeedRamp.reduce(Math.abs(n), d);
+    const forward = n / d >= 1 / 16 && n / d <= 16;
+    const offset = forward ? first % den : 0;
+    const advance = forward ? Math.floor(first / den) * num : Math.floor((first * n) / d);
+    const speed = forward ? (den === 1 ? String(num) : num + "/" + den) : "1";
+    return {
+      first: 0,
+      last: span - 1,
+      length: span,
+      source: source + advance,
+      offset,
+      keys: [
+        { at: 0, speed },
+        { at: span + offset, speed },
+      ],
+    };
+  }
+
+  static clock(plate, spec, first, length = plate.settings.length) {
     const { n, d } = plate.clock;
     if (!Number.isInteger(first) || first < 0 || first > 0xffffffff)
       throw Error("Use a nonnegative whole source frame.");
-    return wasm_bindgen.ramp_clock(JSON.stringify(spec), n, d, first, plate.settings.length);
+    return wasm_bindgen.ramp_clock(JSON.stringify(spec), n, d, first, length);
   }
 
   static matchingSound(entry, soundtrack) {
     const { shot, start, length } = entry;
     const { plate } = shot;
-    if (!soundtrack.clips.length || shot.first || shot.rate !== 1) return -1;
+    if (!soundtrack.clips.length || shot.rate !== 1) return -1;
     const { plate_ramp, plate_clock, offset } = plate.settings;
     const first = plate_clock?.first ?? 0;
     const [n, d] = plate_clock?.speed ?? [1, 1];
     const table = plate_ramp && SpeedRamp.clock(plate, plate_ramp, first);
+    const seconds = (frame) =>
+      table ? table[2 + frame * 2] : offset + plate.clock.seconds(first + (frame * n) / d);
     const matches = [];
     for (const [i, clip] of soundtrack.clips.entries()) {
       if (
@@ -47,22 +103,14 @@ class SpeedRamp {
       )
         continue;
       if (clip.keys.length !== (table ? length + 1 : 2)) continue;
-      if (
-        clip.keys.every(
-          ([at, time]) =>
-            Math.abs(
-              time -
-                (table ? table[2 + at * 2] : offset + plate.clock.seconds(first + (at * n) / d)),
-            ) < 1e-9,
-        )
-      )
+      if (clip.keys.every(([at, time]) => Math.abs(time - seconds(shot.first + at)) < 1e-9))
         matches.push(i);
     }
     return matches.length === 1 ? matches[0] : -1;
   }
 
-  static withSound(soundtrack, index, table, length) {
-    const keys = Array.from({ length: length + 1 }, (_, i) => [i, table[2 + i * 2]]);
+  static withSound(soundtrack, index, table, length, first = 0) {
+    const keys = Array.from({ length: length + 1 }, (_, i) => [i, table[2 + (first + i) * 2]]);
     return new Soundtrack(
       soundtrack.clips.map((clip, i) => (i === index ? { ...clip, keys } : clip)),
     );
@@ -156,7 +204,7 @@ class RampEditor {
     const dialog = (this.dialog = $("rampDialog"));
     $("rampCancel").onclick = () => dialog.close();
     dialog.onclose = () => {
-      this.entry = this.apply = this.drag = null;
+      this.shot = this.apply = this.drag = null;
     };
     $("rampKey").onchange = () => this.select(Number($("rampKey").value));
     $("rampAdd").onclick = () => this.insert();
@@ -170,7 +218,6 @@ class RampEditor {
         { at: this.length, speed: "1" },
       ];
       $("rampOffset").value = 0;
-      $("rampFirst").value = 0;
       this.select(0);
     };
     for (const id of ["rampSpeed", "rampAt", "rampEase", "rampFirst", "rampOffset"])
@@ -182,44 +229,38 @@ class RampEditor {
     this.canvas = $("rampChart");
     this.bindChart();
     new ResizeObserver(() => {
-      if (dialog.open && this.entry) this.draw();
+      if (dialog.open && this.shot) this.draw();
     }).observe(this.canvas);
   }
 
   open(entry, frame, sound, chart, apply) {
     const $ = this.$;
-    const { plate, first, rate } = entry.shot;
-    const { length, plate_clock: clock, plate_ramp: spec, offset } = plate.settings;
+    const { plate, rate } = entry.shot;
     if (plate.timeline.keys.length) throw Error("Use a plate without existing time remap keys.");
-    if (offset)
+    if (plate.settings.offset)
       throw Error(
         "Clear the plate offset before creating a ramp. Use Source in to set a starting frame.",
       );
+    const { length, first, last, source, offset, keys } = SpeedRamp.draft(entry.shot);
+    this.shot = { ...entry.shot, first, last };
     this.length = length;
-    this.entry = entry;
+    this.keys = keys;
     this.apply = apply;
     this.cursor = Math.min(
-      length - 1,
-      Math.max(0, rate < 0 ? entry.shot.last : first) + Math.max(0, frame - entry.start) * rate,
+      last,
+      Math.max(first, (rate < 0 ? last : first) + Math.max(0, frame - entry.start) * rate),
     );
-    const [n, d] = clock?.speed ?? [1, 1];
-    const speed =
-      n > 0 && n / d >= 1 / 16 && n / d <= 16 ? (d === 1 ? String(n) : n + "/" + d) : "1";
-    this.keys = spec?.keys.map((k) => ({ ...k })) ?? [
-      { at: 0, speed },
-      { at: length, speed },
-    ];
     $("rampSource").textContent = entry.shot.name;
     $("rampDuration").textContent = length + " frames · " + plate.clock + " fps";
-    $("rampFirst").value = clock?.first ?? 0;
-    $("rampOffset").value = spec?.offset ?? 0;
+    $("rampFirst").value = source;
+    $("rampOffset").value = offset;
     this.soundIndex = SpeedRamp.matchingSound(entry, sound);
     $("rampLink").hidden = this.soundIndex < 0;
     $("rampSound").checked = this.soundIndex >= 0;
     $("rampArtwork").hidden = !chart;
     $("rampChartLink").checked = chart;
     this.dialog.showModal();
-    this.select(this.keys.findLastIndex((k) => k.at <= this.cursor + (spec?.offset ?? 0)));
+    this.select(this.keys.findLastIndex((k) => k.at <= this.cursor + offset));
   }
 
   select(i) {
@@ -236,7 +277,6 @@ class RampEditor {
     $("rampEase").value = key.hold ? "hold" : "linear";
     $("rampEase").disabled = this.index === this.keys.length - 1;
     $("rampDelete").disabled = this.index === 0 || this.index === this.keys.length - 1;
-    $("rampAdd").disabled = this.keys.length >= 256 || this.keys.at(-1).at < this.keys.length;
     this.update();
   }
 
@@ -253,13 +293,18 @@ class RampEditor {
     if (i < 1 || frame <= this.keys[i - 1].at) return;
     const prev = this.keys[i - 1],
       next = this.keys[i];
-    const from = SpeedRamp.speed(prev.speed),
-      to = SpeedRamp.speed(next.speed);
     const speed =
-      value ?? (prev.hold ? from : from + ((to - from) * (frame - prev.at)) / (next.at - prev.at));
+      value === undefined
+        ? SpeedRamp.interpolate(prev, next, frame)
+        : SpeedRamp.rational(String(value));
+    if (speed === null) {
+      this.$("rampStatus").textContent =
+        "The exact speed here exceeds the fraction limit. Double-click to choose a speed.";
+      return;
+    }
     this.keys.splice(i, 0, {
       at: frame,
-      speed: SpeedRamp.rational(String(Number(speed.toFixed(6)))),
+      speed,
       ...(prev.hold ? { hold: true } : {}),
     });
     this.select(i);
@@ -268,7 +313,7 @@ class RampEditor {
   update(apply = false) {
     const $ = this.$;
     const key = this.keys[this.index],
-      { plate } = this.entry.shot;
+      { plate } = this.shot;
     const first = $("rampFirst").valueAsNumber,
       offset = $("rampOffset").valueAsNumber;
     let error = false;
@@ -293,7 +338,7 @@ class RampEditor {
       const spec = { keys: this.keys.map((k) => ({ ...k })), offset };
       if (linked || (this.soundIndex < 0 && plate.settings.plate_ramp?.sound))
         spec.sound = "varispeed";
-      const table = SpeedRamp.clock(plate, spec, first);
+      const table = SpeedRamp.clock(plate, spec, first, this.length);
       const count = plate.asset.frames?.length ?? MovieClock.frames(plate.asset, plate.clock);
       const current = Math.min(this.length - 1, Math.max(0, Math.floor(this.cursor)));
       $("rampReadout").textContent = "Frame " + current + " → Picture " + table[1 + current * 2];
@@ -319,10 +364,12 @@ class RampEditor {
         const clock = { first, speed: [1, 1], rate: [plate.clock.n, plate.clock.d] };
         const next = new PlateClip(plate.asset, {
           ...plate.settings,
+          length: this.length,
           plate_clock: clock,
           plate_ramp: spec,
         });
-        if (this.apply(next, linked ? this.soundIndex : -1, table)) this.dialog.close();
+        if (this.apply({ ...this.shot, plate: next }, linked ? this.soundIndex : -1, table))
+          this.dialog.close();
         else throw Error("Could not apply this ramp. Check the clip bounds.");
       }
     } catch (e) {
@@ -330,6 +377,7 @@ class RampEditor {
       $("rampStatus").textContent = e.message ?? String(e);
     }
     $("rampStatus").toggleAttribute("data-error", error);
+    $("rampAdd").disabled = this.keys.length >= 256 || this.keys.at(-1).at < this.keys.length;
     $("rampApply").disabled = error;
     if (this.dialog.open) this.draw();
   }

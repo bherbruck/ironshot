@@ -12,13 +12,14 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ironshot::{animation::FrameRate, shading::srgb};
 
-use super::{Pixels, check_size};
+use super::{Pixels, check_size, timing::PictureTimes};
 use color::Color;
 
 const FORMATS: &str = "mov,matroska,avi,gif";
 
 pub(super) struct Decoder {
     pictures: bool,
+    times: Option<PictureTimes>,
     path: PathBuf,
     fps: FrameRate,
     color: Option<Arc<Color>>,
@@ -29,6 +30,7 @@ impl Decoder {
     pub fn new(path: PathBuf, fps: FrameRate, pictures: bool) -> Self {
         Self {
             pictures,
+            times: None,
             path,
             fps,
             color: None,
@@ -38,6 +40,18 @@ impl Decoder {
 
     pub fn release(&mut self) {
         self.stream = None;
+    }
+
+    pub(super) fn index_at(&mut self, time: std::time::Duration) -> Result<u64> {
+        // Preserve native explicit resampling at a separate plate frame rate.
+        if !self.pictures {
+            return Ok(self.fps.frame_at(time));
+        }
+        let times = match &self.times {
+            Some(times) => times,
+            None => self.times.insert(PictureTimes::probe(&self.path)?),
+        };
+        Ok(times.ordinal(time))
     }
 
     pub(super) fn read(&mut self, index: u64) -> Result<Pixels> {
