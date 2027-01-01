@@ -109,6 +109,7 @@ pub(crate) struct World {
     pub(super) distribution: Distribution,
     pub(super) emitters: emitters::Table,
     pub dispersive: bool,
+    pub adaptive_cards: bool,
     pub iridescent: bool,
     pub scattering: bool,
     pub(super) bindings: Bindings,
@@ -157,6 +158,42 @@ fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         _ => false,
     }
+}
+
+/// A cone footprint is smaller than the card only within a slab of
+/// half-width sqrt(area / pi) * cot(half spread). Project each instance
+/// box onto the panel normal, with a margin for ray offsets. Grid and glass
+/// scattering may sample elsewhere. If in doubt use the general shader.
+///
+/// This selects a proposal, never culls a light. Both MIS directions
+/// consult the same specialization, so even a large numerical offset
+/// cannot drop an emitter or change the expected radiance.
+fn needs_card_footprints(scene: &Scene, volume_events: bool) -> bool {
+    scene.lighting.areas.iter().any(|card| {
+        let (cot, _) = card.spread_coefficients();
+        if cot == 0. {
+            return false;
+        }
+        if volume_events {
+            return true;
+        }
+        let normal = card.normal();
+        let width = (card.area() / std::f32::consts::PI).sqrt() * cot;
+        scene.instances.iter().filter(|i| i.visible).any(|i| {
+            let (lo, hi) = i.mesh.bounds();
+            let center = i.transform.transform_point3(lo * 0.5 + hi * 0.5);
+            let distance = (center - card.center).dot(normal).abs();
+            let axis = Mat3::from_mat4(i.transform).transpose() * normal;
+            let radius = axis.abs().dot(hi * 0.5 - lo * 0.5);
+            let scale = center
+                .abs()
+                .max(card.center.abs())
+                .max_element()
+                .max(radius);
+            let nearest = distance - radius - 1e-4 * scale;
+            !nearest.is_finite() || nearest <= width
+        })
+    })
 }
 
 impl World {
@@ -425,6 +462,7 @@ impl World {
             guide_cells: 0,
             bindings: bindings.clone(),
             volumes: volumes.to_vec(),
+            adaptive_cards: needs_card_footprints(scene, scattering || !volumes.is_empty()),
             dispersive,
             iridescent,
             scattering,
@@ -439,5 +477,31 @@ impl World {
             objects: upload(device, "trace objects", &objects)?,
             lights: upload(device, "trace lights", &lights)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{demo, product::Rig, shading::AreaLight};
+
+    #[test]
+    fn footprint_selection_uses_visible_bounds_and_volume_support() {
+        let mut scene = demo::scene().unwrap();
+        Rig::Strip.apply(&mut scene);
+        assert!(!needs_card_footprints(&scene, true));
+        Rig::Focus.apply(&mut scene);
+        assert!(needs_card_footprints(&scene, true));
+        for i in 0..96 {
+            demo::animate(&mut scene, i as f32 / 96.);
+            assert!(!needs_card_footprints(&scene, false), "focus pose {i}");
+        }
+        let disk = AreaLight::ellipse(Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ONE).with_spread(0.1);
+        scene.lighting.areas = vec![disk];
+        assert!(needs_card_footprints(&scene, false));
+        scene.lighting.areas[0].center = Vec3::Z * 1000.;
+        assert!(!needs_card_footprints(&scene, false));
+        scene.lighting.areas[0].spread = 1e-5;
+        assert!(needs_card_footprints(&scene, false));
     }
 }

@@ -98,8 +98,9 @@ const FIBERS: usize = 8;
 const OPENPBR: usize = 16;
 const IRIDESCENCE: usize = 32;
 const GUIDING: usize = 64;
+const ADAPTIVE_CARDS: usize = 128;
 // The high digits select no grids, two slots, or eight slots.
-const GRIDS: usize = 128;
+const GRIDS: usize = 256;
 const VARIANTS: usize = 3 * GRIDS;
 
 // Keep the two lazy caches off the stack, including during browser clones.
@@ -117,6 +118,7 @@ fn variant(world: &World) -> usize {
         + usize::from(!world.bindings.openpbr.is_empty()) * OPENPBR
         + usize::from(world.iridescent) * IRIDESCENCE
         + usize::from(world.guide.is_some()) * GUIDING
+        + usize::from(world.adaptive_cards) * ADAPTIVE_CARDS
         + match world.volumes.len() {
             0 => 0,
             1 | 2 => GRIDS,
@@ -155,6 +157,7 @@ impl Pipelines {
                     ("DISPERSION", f64::from(index & SPECTRAL != 0)),
                     ("ALPHA", f64::from(index & CUTOUTS != 0)),
                     ("SCATTERING", f64::from(index & SCATTERING != 0)),
+                    ("ADAPTIVE_CARDS", f64::from(index & ADAPTIVE_CARDS != 0)),
                 ],
                 ..Default::default()
             },

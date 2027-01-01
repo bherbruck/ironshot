@@ -236,11 +236,15 @@ fn card_contains(light: Light, area: vec3f, offset: vec3f) -> bool {
     return all(abs(coords) <= vec2f(limit));
 }
 
+// Preview always uses per-receiver selection. The tracer can omit the
+// disk proposal when no visible surface can have a small footprint.
+override ADAPTIVE_CARDS: bool = true;
+
 // A narrow beam illuminates the receiver from a disk on the emitter's
 // plane. Return its normal and signed height when the disk is smaller
 // than the card. Otherwise draw from the full aperture.
 fn card_footprint(light: Light, area: vec3f, offset: vec3f) -> vec4f {
-    if light.u.w <= 0. { return vec4f(0.); }
+    if !ADAPTIVE_CARDS || light.u.w <= 0. { return vec4f(0.); }
     let size = length(area);
     let n = area / size;
     let h = dot(offset, n);
