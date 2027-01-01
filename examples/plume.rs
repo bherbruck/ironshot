@@ -1,4 +1,4 @@
-//! A turned brass burner with a turbulent jet. The optional second argument
+//! A fuel jet flows around a metal probe. The optional second argument
 //! selects the shot time in seconds. The default feature set writes a PNG.
 //!
 //! cargo run --release --example plume -- plume.png 1.65
@@ -7,7 +7,10 @@ use std::{error::Error, time::Duration};
 
 use ironshot::{
     Camera, Exposure, Frame, Instance, Material, Rasterizer, Scene, Studio,
-    geometry::lathe_profile,
+    geometry::{
+        lathe_profile,
+        sdf::{Grid, Sdf},
+    },
     glam::{Vec3, vec2, vec3},
     post::PostProcess,
     smoke::{Plume, Source, Volume},
@@ -102,18 +105,43 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
     }
 
+    // One shape defines both the visible probe and the impermeable air cells.
+    // The spherical head splits the rising plume before it rejoins above.
+    let head = vec3(0.07, 0.70, 0.0);
+    let stem = Sdf::cylinder(head, head + Vec3::X * 1.35, 0.036)?;
+    let probe = Sdf::sphere(head, 0.165)?.smooth_union(stem, 0.048)?;
+    let grid = Grid::new(
+        head - Vec3::splat(0.2),
+        head + vec3(1.4, 0.2, 0.2),
+        [144, 36, 36],
+    );
+    scene.push(Instance::new(
+        probe.mesh(grid)?,
+        Material {
+            albedo: vec3(0.36, 0.41, 0.48),
+            roughness: 0.24,
+            metallic: 0.93,
+            ..Material::default()
+        },
+    ));
+
     let plume = Plume {
         min: vec3(-0.8, 0.0, -0.8),
         cells: [60, 94, 60],
         cell_size: 1.6 / 60.0,
         vorticity: 14.0,
+        obstacles: vec![probe],
         sources: vec![Source {
             center: Vec3::Y * 0.145,
+            fuel: 1.0,
+            premix: 0.5,
+            density: 0.18,
+            heat: 0.56,
             turbulence: 1.45,
             velocity: Vec3::Y * 2.0,
             ..Source::default()
         }],
-        wind: Vec3::X * 0.23,
+        wind: Vec3::X * 0.16,
         ..Plume::default()
     };
     let mut solver = plume.solver()?;

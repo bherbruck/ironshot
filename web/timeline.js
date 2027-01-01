@@ -31,6 +31,9 @@ class Timeline {
   get speed() {
     return this.#speed;
   }
+  get fps() {
+    return this.#fps;
+  }
 
   play(nowMs) {
     if (this.playing) return;
@@ -124,12 +127,12 @@ function outputSize(width, height, edge) {
 }
 
 // Offline output samples fixed timeline indices, independent of RAF cadence.
-// A step of two halves the GIF frame rate while preserving the loop period.
-function gifPlan(timeline, step) {
-  const fps = (24 * timeline.speed) / step;
+// A step of two halves the output frame rate while preserving the loop period.
+function animationPlan(timeline, step) {
+  const fps = (timeline.fps * timeline.speed) / step;
   const frames = timeline.length / step;
   if (!Number.isInteger(frames) || frames < 1 || !Number.isInteger(fps) || fps < 1 || fps > 50) {
-    throw new RangeError("Unsupported GIF frame step or speed");
+    throw new RangeError("Unsupported animation frame step or speed");
   }
   return { fps, frames, step };
 }

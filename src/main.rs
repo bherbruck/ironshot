@@ -67,6 +67,9 @@ struct Args {
     /// Render an edit with layered shots and frame-accurate transitions from JSON.
     #[arg(long,conflicts_with_all=["input","bake_motion","frames","temporal","shadow_catcher"])]
     project: Option<PathBuf>,
+    /// Render up to this many frames of a project starting at --at.
+    #[arg(long,requires="project",value_parser=clap::value_parser!(u32).range(1..=1_000_000))]
+    limit: Option<u32>,
     /// Composite a lower-third title with --font.
     #[arg(long, requires = "font")]
     title: Option<String>,
@@ -130,6 +133,9 @@ struct Args {
     /// Stop converged pixels early (CPU path tracing or Cycles).
     #[arg(long)]
     adaptive: bool,
+    /// Broaden glossy paths after diffuse scattering (GPU tracer, 0 disables).
+    #[arg(long, requires = "gpu", conflicts_with = "cycles")]
+    glossy_filter: Option<f32>,
     /// Launch this many photons for CPU refractive caustics.
     #[arg(long, conflicts_with_all=["gpu","cycles"],value_parser=clap::value_parser!(u32).range(1..=10_000_000))]
     caustics: Option<u32>,
@@ -250,7 +256,10 @@ impl Backend {
                     "GPU tracing allows up to 4096 paths per pixel"
                 );
                 if args.trace > 0 {
-                    let gpu = GpuPathTracer::headless(args.trace, args.bounces.unwrap_or(2))?;
+                    let mut gpu = GpuPathTracer::headless(args.trace, args.bounces.unwrap_or(2))?;
+                    if let Some(strength) = args.glossy_filter {
+                        gpu.glossy_filter = strength;
+                    }
                     eprintln!("GPU tracer: {}", gpu.adapter_name().unwrap_or("unknown"));
                     return Ok(Self::Compute(Box::new(gpu)));
                 }
@@ -301,7 +310,7 @@ impl Backend {
                 // Bound the work of each submission on desktop GPUs.
                 let requested = renderer.samples;
                 renderer.reset();
-                let batch = (16_777_216 / (target.width() * target.height())).clamp(1, 64);
+                let batch = 128;
                 while renderer.accumulated_samples() < requested {
                     renderer.samples = (requested - renderer.accumulated_samples()).min(batch);
                     renderer.render_progressive(scene, cam, target)?;
@@ -342,10 +351,11 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
         args.trace > 0
             || !(args.adaptive
                 || args.caustics.is_some()
+                || args.glossy_filter.is_some()
                 || args.aperture.is_some()
                 || args.shadow_catcher
                 || args.bevel.is_some()),
-        "caustics, adaptive, aperture, shadow catcher and bevel need --trace N with N > 0"
+        "glossy filtering, caustics, adaptive, aperture, shadow catcher and bevel need --trace N with N > 0"
     );
     ensure!(
         !(args.gpu && args.trace == 0 && (args.studio.is_some() || args.hdri.is_some())),
@@ -510,7 +520,7 @@ fn main() -> Result<()> {
         .map(|path| project::Edit::load(path, &args, frame.aspect()))
         .transpose()?;
     if let Some(edit) = &project {
-        args.frames = edit.end - args.at;
+        args.frames = (edit.end - args.at).min(args.limit.unwrap_or(u32::MAX));
     }
     let title = match (&args.title, &args.font) {
         (Some(text), Some(path)) => Some(ironshot::compositor::Title::new(
@@ -712,7 +722,11 @@ fn main() -> Result<()> {
             post.apply(
                 &mut frame,
                 &lighting,
-                (index % u64::from(args.frames)) as u32,
+                if project.is_some() {
+                    index as u32
+                } else {
+                    (index % u64::from(args.frames)) as u32
+                },
             )?;
         }
         if let Some(id) = args.outline {

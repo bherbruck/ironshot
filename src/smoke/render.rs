@@ -100,6 +100,9 @@ impl Solver<'_> {
                     // Extend boundary samples to their outer faces. The zero
                     // ghost cells are a flow boundary, not missing optical depth.
                     let point = (first + increment * k as f32).clamp(Vec3::ONE, last);
+                    if self.walls.contains(grid, point) {
+                        continue;
+                    }
                     let cell = grid.sample(&shaded, point);
                     if cell.w <= 0.0 {
                         continue;
@@ -129,14 +132,22 @@ impl Solver<'_> {
         let grid = self.grid;
         let mut field = vec![Vec4::ZERO; grid.len];
         let ambient = lighting.ambient + lighting.hdri.as_ref().map_or(Vec3::ZERO, |h| h.mean());
+        let reach = grid.limit.length();
         grid.each(|i, p| {
             let density = self.medium[i].x;
-            let sigma = volume.extinction * density;
+            let smoke = volume.extinction * density;
+            // A hot reaction zone can glow even when the soot yield is zero.
+            let flame = self.reaction[i] * 0.45;
+            let sigma = smoke + flame;
             if sigma <= 1e-6 {
                 return;
             }
             let mut incident = ambient;
             for light in &lighting.lights {
+                let end = p + light.direction * reach;
+                if self.walls.clip(grid, p, end) != end {
+                    continue;
+                }
                 let mut optical_depth = 0.0;
                 let mut q = p + light.direction * 0.75;
                 while q.cmpge(Vec3::splat(0.5)).all() && q.cmple(grid.local(grid.max)).all() {
@@ -148,14 +159,22 @@ impl Solver<'_> {
             }
             let world = grid.min + (p - Vec3::splat(0.5)) * grid.cell;
             for area in &lighting.areas {
-                if let Some((_, _, radiance, pdf)) = area.sample(world, Vec2::splat(0.5)) {
+                if let Some((direction, distance, radiance, pdf)) =
+                    area.sample(world, Vec2::splat(0.5))
+                {
+                    let end = p + direction * (distance / grid.cell).min(reach);
+                    if self.walls.clip(grid, p, end) != end {
+                        continue;
+                    }
                     incident += radiance * (1.0 / (pdf * 2.0 * TAU)).min(0.5);
                 }
             }
             let heat = self.medium[i].y;
             let tint = Vec3::new(1.0, heat * 0.57, heat * heat * 0.22);
             let source = incident * volume.albedo + tint * (heat * heat * volume.emission);
-            field[i] = (source * sigma).extend(sigma);
+            let blue = Vec3::new(0.10, 0.38, 1.0);
+            let core = blue.lerp(tint, density.clamp(0.0, 1.0)) * (volume.emission * heat);
+            field[i] = (source * smoke + core * flame).extend(sigma);
         });
         field
     }

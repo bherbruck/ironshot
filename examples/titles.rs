@@ -1,8 +1,10 @@
 //! Seek to a frame of a three-second title sequence and write a PNG.
 //!
 //!     cargo run --example titles -- path/to/bold.ttf bearing.png 35
+//!     cargo run --example titles -- latin.ttf sample.png 35 "Axial load  /  الحمل المحوري" arabic.ttf
 //!
-//! The frame index is optional (0 through 71 at 24 fps). For a sequence,
+//! Optional arguments are the frame (0 through 71 at 24 fps), caption and
+//! fallback font. Supply the caption in logical Unicode order. For a sequence,
 //! build the layers once and repeat the render and composite calls.
 
 use std::{env, error::Error, fs, io::BufWriter};
@@ -10,34 +12,47 @@ use std::{env, error::Error, fs, io::BufWriter};
 use ironshot::{
     Exposure, Frame, Rasterizer,
     animation::{Channel, Ease, FrameRate, Keyframe},
-    compositor::{Font, Layer, LineCap, Matte, PathBuilder, Rect, Stroke, Text, composite},
+    compositor::{
+        Font, Layer, LineCap, Matte, PathBuilder, Rect, Stroke, Text, TextSettings, composite,
+    },
     demo,
     glam::{Affine2, Vec3, vec2, vec3},
 };
 
-fn lettering(font: &Font, fps: FrameRate) -> Result<Vec<Layer>, Box<dyn Error>> {
+fn lettering(
+    font: &Font,
+    fps: FrameRate,
+    caption: &str,
+    fallbacks: &[&Font],
+) -> Result<Vec<Layer>, Box<dyn Error>> {
     let orange = vec3(3.6, 0.29, 0.012);
     let paper = vec3(4., 4., 3.9);
     let mut layers = Vec::new();
 
     // A moving matte reveals each line independently in its own coordinate space.
-    for (label, size, y, color, delay) in [
-        ("01   /   ASSEMBLY", 18., 183., orange, 0),
-        ("Thrust", 92., 238., paper, 3),
-        ("bearing", 92., 332., paper, 6),
-        ("Axial load distribution", 22., 494., Vec3::splat(0.75), 11),
+    for (label, size, y, color, delay, tracking) in [
+        ("01   /   ASSEMBLY", 18., 183., orange, 0, 1.5),
+        ("Thrust", 92., 238., paper, 3, 0.),
+        ("bearing", 92., 332., paper, 6, 0.),
+        (caption, 25., 494., Vec3::splat(0.75), 11, 0.),
     ] {
-        let text = Text::new(font, label, size)?;
+        let settings = TextSettings {
+            fallbacks,
+            tracking,
+            ..Default::default()
+        };
+        let text = Text::layout(font, label, size, &settings)?;
         let bounds = text.size();
+        let start = if text.is_rtl() { bounds.x } else { -bounds.x };
         let mut layer = Layer::new(text, color);
-        let scale = (405. / bounds.x).min(1.);
+        let scale = (405. / bounds.x).min(120. / bounds.y).min(1.);
         layer.placement.base =
             Affine2::from_translation(vec2(84., y)) * Affine2::from_scale(vec2(scale, scale));
         let mut reveal = Matte::new(PathBuilder::from_rect(
             Rect::from_xywh(0., 0., bounds.x, bounds.y).unwrap(),
         ));
         reveal.placement.translation = Some(Channel::new([
-            Keyframe::new(fps.time(delay), vec2(-bounds.x, 0.)).with_ease(Ease::Smooth),
+            Keyframe::new(fps.time(delay), vec2(start, 0.)).with_ease(Ease::Smooth),
             Keyframe::new(fps.time(delay + 15), vec2(0., 0.)).with_ease(Ease::Smooth),
         ])?);
         layer.matte = Some(reveal);
@@ -85,7 +100,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let fps = FrameRate::new(24, 1)?;
     let font = Font::from_bytes(bytes, Default::default())?;
-    let layers = lettering(&font, fps)?;
+    let caption = args
+        .next()
+        .unwrap_or_else(|| "Axial load distribution".into());
+    let fallback = args
+        .next()
+        .map(fs::read)
+        .transpose()?
+        .map(|data| Font::from_bytes(data, Default::default()))
+        .transpose()?;
+    let fallbacks = fallback.iter().collect::<Vec<_>>();
+    let layers = lettering(&font, fps, &caption.to_string_lossy(), &fallbacks)?;
     let mut frame = Frame::new(1280, 720)?;
     frame.enable_linear();
     let mut scene = demo::scene()?;

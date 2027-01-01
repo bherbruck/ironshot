@@ -60,7 +60,7 @@ impl Globals {
                 light.studio.map_or(0., |s| s.intensity),
                 light.studio.map_or(0., |s| s.rotation),
                 profile,
-                0.,
+                settings.glossy_filter,
             ],
             background: light.background.extend(1.).into(),
             counts: [
@@ -194,56 +194,69 @@ impl Pipelines {
             world,
             image,
             target,
+            submit,
             first,
             count,
         } = pass;
         let mut globals = Globals::new(scene, settings, world, image);
         let [width, height, _, _] = globals.image;
         let end = first + count;
-        // Bound invocation time and preserve the sum between dispatches.
-        // Every dispatch has its own uniform snapshot, including when the
-        // caller records several frames before a single queue submission.
-        for start in (first..end).step_by(4) {
+        // Keep a pixel's sample sequence in one invocation for typical final
+        // frames. Limit dispatch work by row bands instead of repeatedly
+        // resolving the same pixels. Start on whole 8-row workgroups.
+        const CHUNK: u32 = 128;
+        for start in (first..end).step_by(CHUNK as usize) {
             globals.image[2] = start;
-            globals.image[3] = (end - start).min(4);
-            let uniform = device.create_buffer_init(&BufferInitDescriptor {
-                label: Some("Path settings"),
-                contents: bytemuck::bytes_of(&globals),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Trace inputs"),
-                layout: &self.integrate.get_bind_group_layout(0),
-                entries: &[
-                    entry(0, &uniform),
-                    entry(1, &world.objects),
-                    entry(2, &world.lights),
-                    entry(3, &world.nodes),
-                    entry(4, &world.triangles),
-                    entry(5, &image.sum),
-                    entry(6, &image.picks),
-                    entry(9, &world.atlas),
-                    entry(10, &world.dome),
-                    wgpu::BindGroupEntry {
-                        binding: 11,
-                        resource: wgpu::BindingResource::TextureView(&world.distribution.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 12,
-                        resource: wgpu::BindingResource::TextureView(&self.sobol),
-                    },
-                ],
-            });
-            let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Integrate"),
-                ..Default::default()
-            });
-            compute.set_pipeline(&self.integrate);
-            compute.set_bind_group(0, &bindings, &[]);
-            compute.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
-            drop(compute);
-            if end - start <= 4 {
-                self.display(encoder, device, &uniform, image, target);
+            globals.image[3] = (end - start).min(CHUNK);
+            let rows = (8_388_608 / globals.image[3] / width / 8).max(1) * 8;
+            for y in (0..height).step_by(rows as usize) {
+                globals.sampling[1] = y;
+                let band = rows.min(height - y);
+                let uniform = device.create_buffer_init(&BufferInitDescriptor {
+                    label: Some("Path settings"),
+                    contents: bytemuck::bytes_of(&globals),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Trace inputs"),
+                    layout: &self.integrate.get_bind_group_layout(0),
+                    entries: &[
+                        entry(0, &uniform),
+                        entry(1, &world.objects),
+                        entry(2, &world.lights),
+                        entry(3, &world.nodes),
+                        entry(4, &world.triangles),
+                        entry(5, &image.sum),
+                        entry(6, &image.picks),
+                        entry(9, &world.atlas),
+                        entry(10, &world.dome),
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::TextureView(&world.distribution.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: wgpu::BindingResource::TextureView(&self.sobol),
+                        },
+                    ],
+                });
+                let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Integrate"),
+                    ..Default::default()
+                });
+                compute.set_pipeline(&self.integrate);
+                compute.set_bind_group(0, &bindings, &[]);
+                compute.dispatch_workgroups(width.div_ceil(8), band.div_ceil(8), 1);
+                drop(compute);
+                if end - start <= CHUNK && y + band == height {
+                    self.display(encoder, device, &uniform, image, target);
+                } else if let Some(queue) = submit {
+                    // Native export owns its encoder. Submit bounded units so
+                    // the OS can schedule other work during expensive shots.
+                    // The final readback waits for the ordered queue once.
+                    let next = device.create_command_encoder(&Default::default());
+                    queue.submit([std::mem::replace(encoder, next).finish()]);
+                }
             }
         }
     }
@@ -312,6 +325,7 @@ pub(super) struct Pass<'a> {
     pub world: &'a World,
     pub image: &'a Image,
     pub target: &'a Texture,
+    pub submit: Option<&'a wgpu::Queue>,
     pub first: u32,
     pub count: u32,
 }

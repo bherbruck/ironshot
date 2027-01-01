@@ -22,6 +22,7 @@ pub(super) struct Bounds {
 impl Bounds {
     pub fn new(index: usize, body: Body) -> Self {
         let extent = match body.shape {
+            Shape::Convex(_) => unreachable!("convex bounds use transformed vertices"),
             Shape::Sphere { radius } => Vec3::splat(radius),
             Shape::Box { half } => Mat3::from_quat(body.rotation).abs() * half,
         };
@@ -101,6 +102,7 @@ pub(super) fn floor(a: usize, b: usize, body: Body, y: f32, out: &mut Vec<Contac
         }
     };
     match body.shape {
+        Shape::Convex(_) => unreachable!("convex floor uses transformed vertices"),
         Shape::Sphere { radius } => add(body.position - Vec3::Y * radius),
         Shape::Box { half } => {
             let box_pose = BoxPose::new(body, half);
@@ -123,6 +125,9 @@ pub(super) fn pair(a: usize, b: usize, states: &[Body], out: &mut Vec<Contact>) 
         });
     };
     match (first.shape, second.shape) {
+        (Shape::Convex(_), _) | (_, Shape::Convex(_)) => {
+            unreachable!("mesh pairs use convex::pair")
+        }
         (Shape::Sphere { radius: r }, Shape::Sphere { radius: s }) => {
             let delta = first.position - second.position;
             let distance = delta.length();

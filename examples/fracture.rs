@@ -6,7 +6,7 @@ use ironshot::{
     fracture::{Options, Seeds, generate},
     geometry,
     glam::{Vec3, vec3},
-    rigid::World,
+    rigid::{Floor, World},
 };
 use std::{
     error::Error,
@@ -49,13 +49,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Material::srgb([246, 164, 85])
     };
     let mut world = World::default();
-    world.floor = None;
-    world.gravity = Vec3::NEG_Y * 1.5;
+    world.floor = Some(Floor {
+        height: -1.28,
+        restitution: 0.32,
+        ..Floor::default()
+    });
+    world.gravity = Vec3::NEG_Y * 5.0;
     let release = Duration::from_millis(150);
     for shard in &split.shards {
-        // The sphere proxy fits inside its cell. Both materials share the
+        // Use the actual clipped hull for collisions. Both materials share the
         // same rigid transform and the pivot is the fragment's mass center.
-        let mut body = shard.body();
+        let mut body = shard.body(&mut world)?;
         body.release = release;
         let index = world.add_body(body)?;
         for visual in shard.instances(glaze, core)? {

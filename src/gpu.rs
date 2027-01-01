@@ -97,7 +97,8 @@ impl GpuRenderer {
     /// Create a native high-performance adapter without opening a window.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn headless() -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::default();
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
@@ -123,9 +124,11 @@ impl GpuRenderer {
     /// preserve the original GPU context. Pipeline validation is awaited so
     /// a browser can resolve its WebGPU error scope on the event loop.
     pub async fn from_device_async(device: Device, queue: Queue) -> Result<Self, GpuError> {
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = pipeline::create(&device);
-        if let Some(e) = scope.pop().await {
+        let validation = scope.pop().await;
+        if let Some(e) = validation.or(internal.pop().await) {
             return Err(GpuError::Validation(e.to_string()));
         }
         Ok(Self {

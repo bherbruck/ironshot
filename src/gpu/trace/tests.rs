@@ -221,6 +221,70 @@ fn mirror_reflects_a_skew_card_without_double_counting_it() {
 
 #[test]
 #[ignore = "requires a GPU"]
+fn glossy_filter_only_regularizes_indirect_paths_and_resets_history() {
+    let (mut scene, mut camera) = panel_scene();
+    camera.projection = crate::Projection::Orthographic { height: 0.1 };
+    scene.lighting.areas.push(crate::shading::AreaLight::new(
+        Vec3::new(0.8, 0., 2.),
+        Vec3::X * 0.8,
+        -Vec3::Y * 0.8,
+        Vec3::splat(12.),
+    ));
+    let mut tracer = GpuPathTracer::headless(64, 6).unwrap();
+    let mut frame = Frame::new(24, 24).unwrap();
+    frame.enable_linear();
+    // One diffuse bounce followed by an unobstructed light.
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    let direct = frame.linear().unwrap().to_vec();
+    tracer.glossy_filter = 0.;
+    tracer
+        .render_progressive(&scene, &camera, &mut frame)
+        .unwrap();
+    assert_eq!(tracer.accumulated_samples(), 64);
+    assert_eq!(direct, frame.linear().unwrap());
+
+    // A dielectric slab between the receiver and the light gives the
+    // diffuse bounce two additional interfaces to pass through.
+    scene.push(
+        Instance::new(
+            geometry::cuboid(Vec3::new(4., 4., 0.5)).unwrap(),
+            Material {
+                roughness: 0.,
+                ..Material::glass()
+            },
+        )
+        .with_transform(Mat4::from_translation(Vec3::Z * 0.4)),
+    );
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    let clear = frame.clone();
+    tracer.glossy_filter = 1.;
+    tracer
+        .render_progressive(&scene, &camera, &mut frame)
+        .unwrap();
+    assert_eq!(tracer.accumulated_samples(), 64);
+    assert_eq!(frame.ids(), clear.ids());
+    assert_eq!(frame.depth(), clear.depth());
+    let stats = |f: &Frame| {
+        let pixels = f.linear().unwrap();
+        let mean = pixels.iter().map(|c| c.x).sum::<f32>() / pixels.len() as f32;
+        let variance =
+            pixels.iter().map(|c| (c.x - mean).powi(2)).sum::<f32>() / pixels.len() as f32;
+        (mean, variance)
+    };
+    let (mean, variance) = stats(&clear);
+    let (filtered, filtered_variance) = stats(&frame);
+    eprintln!(
+        "Glass receiver at 64 spp: mean {mean} -> {filtered}, variance {variance} -> {filtered_variance}"
+    );
+    assert!(filtered > 0. && filtered < mean && filtered_variance < variance);
+    for invalid in [-1., f32::NAN, f32::INFINITY] {
+        tracer.glossy_filter = invalid;
+        assert!(tracer.render_frame(&scene, &camera, &mut frame).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU"]
 fn internal_reflection_cannot_see_the_sky_at_the_bounce_limit() {
     let mut scene = Scene::default();
     scene.lighting.ambient = Vec3::ONE;
@@ -385,5 +449,30 @@ fn glass_mis_weights_only_the_competing_reflection() {
             avg.abs_diff_eq(expected, 0.005),
             "roughness={roughness}, average={avg}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn repeated_banded_frames_are_identical() {
+    let mut tracer = GpuPathTracer::headless(96, 6).unwrap();
+    let mut scene = crate::demo::scene().unwrap();
+    assert!(crate::product::Rig::Strip.apply(&mut scene));
+    crate::demo::animate(&mut scene, 0.22);
+    // Non-aligned final band exercises the lower image boundary.
+    let mut frame = Frame::new(521, 349).unwrap();
+    let camera = crate::demo::camera(frame.aspect()).orbit(-20_f32.to_radians(), 0.);
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    let expected = frame.rgba().to_vec();
+    assert!(frame.ids.iter().any(|&id| id != 0));
+    for i in 1..16 {
+        tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+        let changed = frame
+            .rgba()
+            .iter()
+            .zip(&expected)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(changed, 0, "frame {i}");
     }
 }

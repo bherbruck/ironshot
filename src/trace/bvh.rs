@@ -290,6 +290,21 @@ impl Bvh {
         if n.dot(view) > 0. { n } else { hit.normal }
     }
 
+    /// Interior transport must find a boundary of the original solid, even
+    /// if other parts intersect or lie entirely within its volume.
+    pub(super) fn boundary(&self, instance: usize, ray: &Ray, max: f32) -> Option<Hit> {
+        let part = &self.placements[instance];
+        let local = part.local_ray(ray);
+        let mut hit =
+            part.geometry
+                .as_ref()?
+                .intersect(&local, 0.0, max, false, |tri, limit| {
+                    tri.intersect(instance, &local, 0.0, limit)
+                })?;
+        hit.normal = (part.inverse.transpose() * hit.normal).try_normalize()?;
+        Some(hit)
+    }
+
     pub(super) fn intersect(&self, ray: &Ray, min: f32, max: f32, shadow: bool) -> Option<Hit> {
         let mut hit = self.top.intersect(ray, min, max, shadow, |&index, far| {
             let part = &self.placements[index];

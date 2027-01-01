@@ -32,6 +32,12 @@ figcaption{position:absolute;inset:12px 12px auto;display:flex;justify-content:s
 figcaption span{padding:5px 11px;background:#080c11d9;border-radius:6px;font-weight:600;font-size:13px}
 footer{margin-top:20px;padding-top:16px;border-top:1px solid #232a32}
 #note{max-width:86ch}
+#versions{display:flex;align-items:center;gap:10px 18px;margin-top:18px;flex-wrap:wrap}
+#versions label{display:flex;align-items:center;gap:10px;color:#c6ced9;font-size:14px}
+select{font:inherit;border:1px solid #394454;background:#141a21;color:white;border-radius:6px;padding:7px}
+output{font-variant-numeric:tabular-nums;font-size:14px;color:#c6ced9}
+output b{color:#ffb27b}
+figure{margin-top:14px}
 @media(max-width:640px){nav{margin-bottom:18px}button{padding:7px 10px}#handle:after{width:30px;line-height:30px}figcaption{inset:6px 6px auto}figcaption span{font-size:11px}}
 </style>
 <main>
@@ -41,11 +47,15 @@ footer{margin-top:20px;padding-top:16px;border-top:1px solid #232a32}
 <button data-id="dial" aria-pressed="false">Machined dial</button>
 <button data-id="glass" aria-pressed="false">Glass</button>
 </div></header>
+<div id="versions">
+<label>Left image <select id="version"><option value="native">Current build</option><option value="previous">Film preview</option></select></label>
+<output id="metric" for="version"></output>
+</div>
 <figure>
 <img id="cycles" src="bearing-cycles.png" alt="Cycles rendering">
 <img id="native" src="bearing-native.png" alt="Ironshot rendering">
 <div id="handle"></div>
-<figcaption><span>Ironshot · GPU</span><span>Cycles · OptiX</span></figcaption>
+<figcaption><span id="label">Ironshot · GPU</span><span>Cycles · OptiX</span></figcaption>
 <input type="range" aria-label="Ironshot image coverage" min="0" max="100" step=".1" value="50">
 </figure>
 <small>Drag the divider or focus it and use the arrow keys. Both images are 1280 × 720 with 128 samples per pixel and eight bounces.</small>
@@ -61,16 +71,25 @@ const notes = {
 };
 const slider=document.querySelector("input");
 slider.oninput=()=>slider.parentElement.style.setProperty("--pos",slider.value+"%");
+const version=document.getElementById("version");
+const errors={bearing:[0.775,0.919],dial:[2.126,2.130],glass:[1.538,4.310]};
+let selected="bearing";
+version.onchange=()=>select(selected);
 function select(id){
+ selected=id;
+ const previous=version.value==="previous";
+ document.getElementById("label").textContent=previous?"Ironshot · Film preview":"Ironshot · GPU";
+ const error=errors[id][previous?1:0].toFixed(3);
+ document.getElementById("metric").innerHTML="Mean RGB error vs Cycles &nbsp;<b>"+error+"</b> / 255";
  for(const button of document.querySelectorAll("button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));
  for (const [target,link] of [["native","a"],["cycles","b"]]){
-  const file=id+"-"+target+".png";
+  const file=id+"-"+(target==="native"?version.value:target)+".png";
   document.getElementById(target).src=file;
   document.getElementById(link).href=file;
  }
  document.getElementById("note").textContent=notes[id];
 }
 for(const button of document.querySelectorAll("button")) button.onclick=()=>select(button.dataset.id);
-select("bearing");
+select(Object.hasOwn(notes,location.hash.slice(1))?location.hash.slice(1):"bearing");
 </script>
 </html>

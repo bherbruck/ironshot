@@ -17,12 +17,19 @@
 //! The medium stack assumes nested solids. It does not resolve overlapping
 //! boundaries. Use [PreparedScene::with_caustics] to focus directional and
 //! rectangular lights through glass onto opaque surfaces.
+//!
+//! For opaque wax or resin set [Material::subsurface](crate::Material::subsurface)
+//! and [Material::scattering](crate::Material::scattering) above zero on a
+//! closed, outward-wound mesh. The CPU tracer then transports diffuse light
+//! between distinct surface points. Each interior walk is one outer shading
+//! event, independent of the configured number of indirect bounces.
 
 mod bvh;
 mod caustics;
 mod dielectric;
 mod emitters;
 mod sampling;
+mod subsurface;
 mod transport;
 
 use crate::{Camera, Frame, Scene};

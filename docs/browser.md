@@ -24,7 +24,7 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Pick focus on model | Click or tap a visible model surface to set the focal plane |
 | PNG size | Use the current view or request a long edge of 1920, 2560 or 3840 pixels |
 | Export PNG | Save an image without the controls |
-| Looping GIF | Render one complete animation from frame zero |
+| Looping GIF or WebM movie | Render one complete animation from frame zero |
 | Escape | Cancel a pick, cancel an export or close Studio |
 
 The WebGPU path submits the same Rust preview pipeline and WGSL shaders as the desktop renderer. A fullscreen triangle transfers the color attachment to the browser surface. A separate Canvas2D surface uses the Rust CPU rasterizer compiled to Wasm when WebGPU is unavailable, initialization times out, or the device is lost. CPU playback uses a smaller image budget to keep interaction responsive. Browser playback samples absolute time and can skip frames on slower devices.
@@ -53,11 +53,16 @@ The larger sizes pause playback. With WebGPU path tracing enabled, the renderer 
 
 ## Save an animation
 
-In **Studio**, set **Export** to **Looping GIF** and choose a long edge of 320, 640 or 960 pixels. **Fast preview** uses rasterization on either backend. With WebGPU path tracing enabled you can also choose 4, 16 or 32 samples per pixel for each frame. Use tracing for glass, depth of field and indirect lighting. The sample count for the interactive viewport is independent.
+Open **Studio** and choose an animation format under **Export**.
 
-Press **Export GIF** to render from frame zero. The exporter evaluates every requested frame in order, even on slower devices. At normal playback speed it writes 24 frames per second. **Every other frame** halves the frame rate and preserves the loop duration. The playback speed menu scales the output rate. GIF stores time in hundredths of a second, so the encoder rounds each frame boundary to keep the loop in sync.
+- **WebM movie** saves a silent, seekable VP8 video. Choose a long edge of 320, 640, 1280 or 1920 pixels. The short edge rounds up to an even number. This option requires the browser's WebCodecs VP8 encoder. If it shows **WebM unavailable**, use a compatible browser or choose GIF. Both formats work offline.
+- **Looping GIF** saves a repeating animation with a long edge of 320, 640 or 960 pixels.
 
-Keep the tab visible while rendering. Progress appears over the preview. Press Escape or **Cancel render** to discard the partial file. The viewer returns to the previous pose and stays paused. The Rust encoder compresses each frame immediately and holds the output in memory up to 128 MiB. Reduce the size or use every other frame if a long animation exceeds this limit. For EXR, movie or frame sequence export use the [native CLI](studio.md).
+Choose **Fast preview** for rasterization on either backend. With WebGPU path tracing enabled you can also choose 4, 16 or 32 samples per pixel for each frame. Use tracing for glass, depth of field and indirect lighting. The sample count for the interactive viewport is independent.
+
+Press **Export WebM** or **Export GIF** to render from frame zero. The exporter evaluates every requested frame in order, even on slower devices. At normal playback speed it writes 24 frames per second. **Every other frame** halves the frame rate and preserves the loop duration. The playback speed menu scales the output rate. WebM timestamps use microseconds. GIF stores time in hundredths of a second, so the encoder rounds each frame boundary to keep the loop in sync.
+
+Keep the tab visible while rendering. Progress appears over the preview. Press Escape or **Cancel render** to discard the partial file. The viewer returns to the previous pose and stays paused. Each encoder holds up to 128 MiB of compressed frames in memory. Reduce the size or use every other frame if a long animation exceeds this limit. For EXR or frame sequence export use the [native CLI](studio.md).
 
 ## Local models
 
@@ -101,14 +106,16 @@ For a CPU-only canvas, pass `player.pixels(width, height)` to `context.putImageD
 
 Use `player.part_at(aspect, x, y)` with the same normalized coordinates as `focus_at`. On a hit, pass the returned instance ID to `player.part_finish(id, "copper")`. Use `"original"` for the authored finish or `"inherit"` to remove that override. Call `player.clear_part_finishes()` to reset every part.
 
-For animation export create `new wasm_bindgen.GifEncoder(width, height, fps)` with dimensions from 1 to 1280 and a frame rate from 1 to 50. Call `encoder.push(image.data)` once per full RGBA frame. Yield to the browser between frames for cancellation and progress. Call `encoder.finish()` to consume the encoder and return a `Uint8Array` or `encoder.free()` to cancel.
+For GIF export create `new wasm_bindgen.GifEncoder(width, height, fps)` with dimensions from 1 to 1280 and a frame rate from 1 to 50. Call `encoder.push(image.data)` once per full RGBA frame. Yield to the browser between frames for cancellation and progress. Call `encoder.finish()` to consume the encoder and return a `Uint8Array` or `encoder.free()` to cancel.
+
+For video export load [movie.js](../web/movie.js) as a classic script and check `await WebMovie.supported()`. Create `new WebMovie(width, height, fps)` with even dimensions. When `movie.busy` is true, wait for another animation frame. Otherwise call `movie.push(canvas, index)` with a zero-based sequential index for each rendered frame. Use `await movie.finish(frameCount)` to get a WebM blob. Call `movie.free()` on completion or cancellation.
 
 ## Verify
 
 ```sh
-node --test web/tests/timeline.test.mjs
+node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs
 npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 ```
 
-To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Set `REQUIRE_GPU=1` to require WebGPU in the second run. The first run always hides WebGPU and exercises the CPU fallback. Both runs validate local imports, failure recovery, timeline controls, part selection, resizing, PNG contents, GIF cancellation and decoded animation frames, and the absence of additional HTTP requests from the page. Tests ran on Chromium under Windows, including a simulated portrait viewport.
+To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run. The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, failure recovery, timeline controls, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page. Tests ran on Chromium under Windows, including a simulated portrait viewport.

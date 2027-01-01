@@ -30,11 +30,24 @@ Save the following as `edit.json` next to your models. The second shot starts ei
 }
 ```
 
-- Frames run from `start` inclusive to `end` exclusive. The last end determines the runtime. Use `--fps` for the frame rate and `--at` to start partway through. Omit `--frames`. Within a track, use adjacent clips for cuts or overlap two clips for a linear dissolve. Nested and triple overlaps require another track.
+- Frames run from `start` inclusive to `end` exclusive. The last end determines the runtime. Use `--fps` for the frame rate and `--at` to start partway through. Use `--limit 12` to render only the next 12 frames with original numbering, motion timing, grain and audio alignment. Omit `--frames`. Within a track, use adjacent clips for cuts or overlap two clips for a linear dissolve. Nested and triple overlaps require another track.
 - Paths resolve relative to the JSON. Omit `input` to use the bearing. `clip` selects a zero-based glTF animation on a Y-up source. Other imported geometry stays fixed while the camera moves.
 - `orbit` and `pitch` are pairs of angles in degrees. `zoom` is a pair of positive multipliers. Each interpolates from the first value toward the second over the shot. Optional `keys` remap both the camera and the source animation. Give pairs of local frame and normalized phase from 0 to 1. Cover the full clip length in increasing frame order. Repeat a phase to freeze or decrease it to reverse.
 - Studio options are `strip`, `softbox` and `catalog`. GPU studio lighting requires tracing. Finishes are `steel`, `aluminum`, `copper`, `anodized`, `glass`, `rubber` and `plastic`. Overrides replace imported maps.
 - Tracks composite from back to front in linear light. Set `transparent` to remove a layer's background. The first shot supplies the final display transform. Spatial denoising runs per source. Temporal accumulation and shadow catching are single-shot options. All sources load at startup.
+
+## Track a subject
+
+Add a `pins` field to a clip. The following single pin pans the camera to move the model origin from left to right while the shot plays.
+
+```json
+{"tracks":[[{"start":0,"end":48,"zoom":[0.7,0.7],
+  "pins":[{"point":[0,0,0],"uv":[[0.35,0.5],[0.65,0.5]]}]}]]}
+```
+
+For a perspective pose solve, supply at least four well-spaced, non-collinear landmarks in world coordinates. Each pair of UVs gives the start and end film positions, measured from the top left. The clip's time remapping applies to the observations. The solver starts at the animated camera pose, keeps the lens fixed and needs at least four points to agree within three pixels. Interpolating widely separated measurements can be inconsistent. Prefer short shots and nearby starting poses.
+
+In Rust, `tracking::track` follows a small textured patch between two frames using normalized correlation and a reverse check. Pass successful matches with known world positions to `tracking::solve` and inspect the inlier count and RMS residual. Marker tracking assumes mostly translational motion within the search window. The JSON renderer expects measured coordinates.
 
 ## Add a title and supplied audio
 
@@ -42,7 +55,7 @@ Save the following as `edit.json` next to your models. The second shot starts ei
 ironshot --project edit.json --title "Drive assembly" --font ./regular.ttf --audio ./voice.wav --audio ./room.wav --lufs -16 -o film.mov
 ```
 
-The title spans the edit. The [titles example](../examples/titles.rs) demonstrates timed vector layers, masks and type with your own local font. Text layout supports kerning and line breaks. Complex scripts need pre-shaped outlines.
+The title spans the edit. The [titles example](../examples/titles.rs) demonstrates timed vector layers, masks and type with your own local font. The graphics feature uses OpenType shaping with script detection, bidirectional runs, ligatures and kerning. Use `Text::layout` for explicit language, fallback fonts, tracking and alignment. Supply fonts that cover the scripts in the caption. Layout is horizontal with explicit line breaks.
 
 Each local audio file starts at frame zero. FFmpeg mixes the first audio streams with normalized weights, resamples to 48 kHz stereo and pads or trims to the picture. Seeking also skips the corresponding audio. This uses a temporary PCM file. With `--lufs`, the [mastering module](../src/master.rs) reads the mix into memory, measures gated loudness and limits peaks to −1 dBTP before encoding. Very short or fully gated material gets only peak protection. MP4 uses AAC, which can introduce new peaks. MOV uses 24-bit PCM. Omit audio options for silent output.
 
@@ -57,9 +70,11 @@ The CPU tracer launches photons from directional lights and rectangular cards an
 ## Simulation and graphics examples
 
 ```sh
+cargo run --release --example hair -- brush.gif
+cargo run --release --example subsurface -- resin.ppm 64
 cargo run --release --example plume -- plume.png 1.65
 cargo run --release --example fracture -- fracture.ppm
 cargo run --release --example titles -- ./bold.ttf title.png 35
 ```
 
-The [smoke solver](../src/smoke.rs) advects smoke and heat on a pressure-projected grid and composites against scene depth. It omits chemical reactions and obstacle collisions. [Voronoi fracture](../src/fracture.rs) cuts convex solids, caps the new faces and retains exterior face labels. It produces flat shading without UVs. The example uses sphere proxies for rigid contacts, so corners can intersect. These Rust APIs are separate from the JSON shot format.
+The [smoke solver](../src/smoke.rs) advects smoke and heat on a pressure-projected grid and composites against scene depth. Static signed distance fields block flow and cast shadows. The example puts a metal probe in a rising flame. The one-step fuel and oxidizer model is for visual effects. Thin obstacles may fall between cells. Mesh collisions and moving obstacles are unsupported. [Voronoi fracture](../src/fracture.rs) cuts convex solids, caps the new faces and retains exterior face labels. It produces flat shading without UVs. The example registers each shard’s actual convex hull and inertia tensor. Contacts are discrete. Increase the tick rate to prevent fast pieces tunneling through thin surfaces. The [brush example](../examples/hair.rs) simulates flexible fibres with moving roots and friction. It omits twist and contact between fibres. The [resin example](../examples/subsurface.rs) compares multi-scatter CPU subsurface renders. These Rust APIs are separate from the JSON shot format.

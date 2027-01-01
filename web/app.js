@@ -91,8 +91,8 @@
   }
   function syncTracingControls() {
     const enabled = !quality.disabled && Number(quality.value) > 0;
-    $("gifSamples").disabled = !enabled;
-    if (!enabled) $("gifSamples").value = "0";
+    $("animationSamples").disabled = !enabled;
+    if (!enabled) $("animationSamples").value = "0";
     $("bounces").disabled = !enabled;
     const lensEnabled = enabled && $("projection").selectedIndex === 0;
     for (const id of ["aperture", "focus", "pickFocus"]) $(id).disabled = !lensEnabled;
@@ -368,21 +368,27 @@
     $("imageSize").textContent = size.join(" × ") + " px";
     return size;
   }
-  function gifSize() {
-    return outputSize(
+  function animationSize(movie) {
+    const dimensions = outputSize(
       Math.max(1, viewport.clientWidth),
       Math.max(1, viewport.clientHeight),
-      Number($("gifSize").value),
+      Number($(movie ? "movieSize" : "gifSize").value),
     );
+    // The chroma planes in the VP8 stream are subsampled in both axes.
+    return movie ? dimensions.map((x) => x + (x % 2)) : dimensions;
   }
   function exportOptions() {
-    const gif = $("format").value === "gif";
-    $("pngOptions").hidden = gif;
-    $("gifOptions").hidden = !gif;
-    if (gif) {
-      const { frames, fps } = gifPlan(timeline, Number($("gifStep").value));
+    const format = $("format").value;
+    const movie = format === "webm";
+    $("pngOptions").hidden = format !== "png";
+    $("animationOptions").hidden = format === "png";
+    $("gifSize").parentElement.hidden = movie;
+    $("movieSize").parentElement.hidden = !movie;
+    if (format !== "png") {
+      const { frames, fps } = animationPlan(timeline, Number($("frameStep").value));
       $("imageSize").hidden = false;
-      $("imageSize").textContent = `${gifSize().join(" × ")} px · ${frames} frames · ${fps} fps`;
+      $("imageSize").textContent =
+        `${animationSize(movie).join(" × ")} px · ${frames} frames · ${fps} fps`;
     } else stillSize();
     if (!busy) exportState(false);
   }
@@ -391,7 +397,10 @@
     document.body.toggleAttribute("data-exporting", busy);
     const button = $("export");
     button.classList.toggle("busy", busy);
-    const label = busy ? "Cancel render" : "Export " + $("format").value.toUpperCase();
+    const format = $("format").value;
+    const label = busy
+      ? "Cancel render"
+      : "Export " + (format === "webm" ? "WebM" : format.toUpperCase());
     button.title = label;
     button.setAttribute("aria-label", label);
     button.querySelector("span").textContent = label;
@@ -399,14 +408,16 @@
   function basename() {
     return current === "local" ? localModel.name.split(".").slice(0, -1).join(".") : current;
   }
-  function renderGif() {
+  function renderAnimation() {
     $("notice").hidden = true;
     toggle(false);
     cancelAnimationFrame(raf);
     raf = 0;
-    const [width, height] = gifSize();
-    const { fps, frames, step } = gifPlan(timeline, Number($("gifStep").value));
-    const limit = Number($("gifSamples").value);
+    const movie = $("format").value === "webm";
+    const format = movie ? "WebM" : "GIF";
+    const [width, height] = animationSize(movie);
+    const { fps, frames, step } = animationPlan(timeline, Number($("frameStep").value));
+    const limit = Number($("animationSamples").value);
     // Copy the GPU canvas while its current texture is still presented.
     // CPU frames already have directly accessible RGBA bytes.
     let reader;
@@ -414,10 +425,13 @@
       const canvas = document.createElement("canvas");
       canvas.width = width;
       canvas.height = height;
-      reader = canvas.getContext("2d", { willReadFrequently: true });
+      reader = canvas.getContext("2d", { willReadFrequently: !movie });
       if (!reader) throw Error("Could not read rendered frames.");
     }
-    const job = { encoder: new wasm_bindgen.GifEncoder(width, height, fps), raf: 0 };
+    const encoder = movie
+      ? new WebMovie(width, height, fps)
+      : new wasm_bindgen.GifEncoder(width, height, fps);
+    const job = { encoder, raf: 0 };
     animation = job;
     exportState(true);
     let index = 0;
@@ -426,12 +440,16 @@
       const fraction = (index + (limit ? samples / limit : 0)) / frames;
       progress.hidden = false;
       progress.value =
-        `GIF · ${Math.min(index + 1, frames)} / ${frames} frames` +
+        `${format} · ${Math.min(index + 1, frames)} / ${frames} frames` +
         (limit ? ` · ${samples} / ${limit} spp` : "");
       progress.style.setProperty("--ratio", fraction);
     }
-    function tick() {
+    async function tick() {
       try {
+        if (movie && encoder.busy) {
+          job.raf = requestAnimationFrame(tick);
+          return;
+        }
         if (!posed) {
           pose(width / height, index * step);
           showFrame(index * step);
@@ -448,15 +466,22 @@
             }
           } else device.capture(engine, width, height);
           reader.drawImage(gpu, 0, 0);
-          pixels = reader.getImageData(0, 0, width, height).data;
+          if (!movie) pixels = reader.getImageData(0, 0, width, height).data;
         } else pixels = paintCpu(width, height);
-        job.encoder.push(pixels);
+        if (movie) encoder.push(reader?.canvas ?? cpu, index);
+        else encoder.push(pixels);
         index++;
         if (index === frames) {
-          const encoder = job.encoder;
-          job.encoder = null;
-          const bytes = encoder.finish();
-          downloadBlob(new Blob([bytes], { type: "image/gif" }), basename() + ".gif");
+          if (movie) {
+            progress.value = "Finishing WebM…";
+            const blob = await encoder.finish(frames);
+            if (animation !== job) return;
+            downloadBlob(blob, basename() + ".webm");
+          } else {
+            job.encoder = null;
+            const bytes = encoder.finish();
+            downloadBlob(new Blob([bytes], { type: "image/gif" }), basename() + ".gif");
+          }
           queueDraw();
           return;
         }
@@ -464,7 +489,8 @@
         report(0);
         job.raf = requestAnimationFrame(tick);
       } catch (error) {
-        notify("Could not export the GIF. " + error);
+        if (animation !== job) return;
+        notify(`Could not export ${format}. ${error}`);
         queueDraw();
       }
     }
@@ -513,7 +539,7 @@
   function save() {
     try {
       if (busy) return queueDraw();
-      if ($("format").value === "gif") return renderGif();
+      if ($("format").value !== "png") return renderAnimation();
       if (Number($("resolution").value)) return renderStill();
       if (active === "gpu" && trace.samples > 0) {
         // Present the existing accumulation again in the same task as toBlob.
@@ -569,7 +595,21 @@
       syncTracingControls();
       queueDraw();
     };
-    for (const id of ["resolution", "format", "gifStep", "gifSamples", "gifSize"]) {
+    WebMovie.supported().then((available) => {
+      $("webm").disabled = !available;
+      if (!available) {
+        $("webm").textContent = "WebM unavailable";
+        $("webm").title = "WebM export requires the WebCodecs VP8 encoder.";
+      }
+    });
+    for (const id of [
+      "resolution",
+      "format",
+      "frameStep",
+      "animationSamples",
+      "gifSize",
+      "movieSize",
+    ]) {
       $(id).onchange = () => {
         if (busy) queueDraw();
         exportOptions();

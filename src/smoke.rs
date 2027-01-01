@@ -3,24 +3,33 @@
 //! A port of the bounded plume workflow in Bloodshot's `plume3d` and
 //! `dust_solver`. Gas leaving the grid escapes. A hot source drives buoyancy,
 //! and its cooling temperature controls emission. Use zero emission to model
-//! smoke or steam. No combustion chemistry or geometry collisions are assumed.
+//! smoke or steam. Fuel and oxidizer react after mixing. Static signed distance
+//! fields supply impermeable walls for transport and pressure projection.
 //!
 //! Call [Frame::enable_linear](crate::Frame::enable_linear) before rendering
 //! opaque geometry, then [Solver::composite] before display post-processing.
-//! See `examples/plume.rs` for a complete shot.
+//! Set [Source::fuel] above zero and [Source::heat] above [Combustion::ignition]
+//! to ignite the jet. [Source::premix] controls how much oxidizer travels with
+//! the injected fuel. The example `examples/plume.rs` shares one metal probe
+//! between the flow domain and the visible scene.
 
+mod combustion;
 mod grid;
 mod render;
 #[cfg(test)]
 mod tests;
+mod walls;
 
 use std::time::Duration;
 
-use glam::{Vec2, Vec3};
+use glam::{Vec3, Vec4};
 use thiserror::Error;
 
+use crate::geometry::sdf::Sdf;
+pub use combustion::Combustion;
 use grid::Grid;
 pub use render::Volume;
+use walls::Walls;
 
 #[derive(Debug, Error)]
 pub enum SmokeError {
@@ -45,6 +54,10 @@ pub struct Source {
     pub velocity: Vec3,
     pub density: f32,
     pub heat: f32,
+    /// Unburned fuel concentration. Zero leaves the source nonreactive.
+    pub fuel: f32,
+    /// Fraction of ambient oxidizer accompanying the injected gas (0..=1).
+    pub premix: f32,
     /// Lateral velocity fluctuation in world units per second.
     pub turbulence: f32,
     pub seed: u32,
@@ -60,6 +73,8 @@ impl Default for Source {
             velocity: Vec3::Y * 1.5,
             density: 2.5,
             heat: 1.0,
+            fuel: 0.0,
+            premix: 1.0,
             turbulence: 0.85,
             seed: 17,
             start: Duration::ZERO,
@@ -70,7 +85,7 @@ impl Default for Source {
 
 /// Open air domain with isotropic cells. The first cell center is half a
 /// cell above `min` on each axis. All sources share the same velocity field.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Plume {
     pub min: Vec3,
     pub cells: [u32; 3],
@@ -78,6 +93,10 @@ pub struct Plume {
     pub ticks_per_second: u16,
     pub pressure_iterations: u8,
     pub sources: Vec<Source>,
+    /// Negative-inside static obstacles in world space. Cells are classified
+    /// at their centers. Make walls at least one cell thick.
+    pub obstacles: Vec<Sdf>,
+    pub combustion: Combustion,
     pub wind: Vec3,
     /// Upward acceleration per unit of heat.
     pub buoyancy: f32,
@@ -89,6 +108,19 @@ pub struct Plume {
     pub vorticity: f32,
 }
 
+impl std::fmt::Debug for Plume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plume")
+            .field("min", &self.min)
+            .field("cells", &self.cells)
+            .field("cell_size", &self.cell_size)
+            .field("sources", &self.sources)
+            .field("obstacle_count", &self.obstacles.len())
+            .field("combustion", &self.combustion)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Plume {
     fn default() -> Self {
         Self {
@@ -98,6 +130,8 @@ impl Default for Plume {
             ticks_per_second: 48,
             pressure_iterations: 14,
             sources: vec![Source::default()],
+            obstacles: Vec::new(),
+            combustion: Combustion::default(),
             wind: Vec3::ZERO,
             buoyancy: 9.0,
             cooling: 2.8,
@@ -113,18 +147,25 @@ pub struct Sample {
     pub velocity: Vec3,
     pub density: f32,
     pub heat: f32,
+    pub fuel: f32,
+    pub oxidizer: f32,
+    /// Fuel consumed per second during the most recent tick.
+    pub reaction_rate: f32,
 }
 
 /// Persistent simulation storage for one playback cursor. No per-tick allocation.
 pub struct Solver<'a> {
     config: &'a Plume,
     grid: Grid,
+    walls: Walls,
+    reaction: Vec<f32>,
+    reactive: bool,
     tick: u64,
     velocity: Vec<Vec3>,
-    medium: Vec<Vec2>,
+    medium: Vec<Vec4>,
     next_v: Vec<Vec3>,
-    next_m: Vec<Vec2>,
-    corrected: Vec<Vec2>,
+    next_m: Vec<Vec4>,
+    corrected: Vec<Vec4>,
     divergence: Vec<f32>,
     pressure: Vec<f32>,
     next_p: Vec<f32>,
@@ -137,6 +178,7 @@ impl Plume {
         if self.ticks_per_second == 0
             || self.pressure_iterations == 0
             || !self.wind.is_finite()
+            || !self.combustion.valid()
             || !self.buoyancy.is_finite()
             || [self.cooling, self.dissipation, self.drag, self.vorticity]
                 .into_iter()
@@ -146,25 +188,33 @@ impl Plume {
                     || !s.velocity.is_finite()
                     || !s.radius.is_finite()
                     || s.radius <= 0.0
-                    || [s.heat, s.density, s.turbulence].into_iter().any(invalid)
+                    || !(0.0..=1.0).contains(&s.premix)
+                    || [s.heat, s.density, s.turbulence, s.fuel]
+                        .into_iter()
+                        .any(invalid)
             })
         {
             return Err(SmokeError::Settings);
         }
         let len = grid.len;
-        Ok(Solver {
+        let mut solver = Solver {
             config: self,
             grid,
+            walls: Walls::new(grid, self)?,
+            reaction: vec![0.0; len],
+            reactive: self.sources.iter().any(|s| s.fuel > 0.0),
             tick: 0,
             velocity: vec![Vec3::ZERO; len],
-            medium: vec![Vec2::ZERO; len],
+            medium: vec![Vec4::ZERO; len],
             next_v: vec![Vec3::ZERO; len],
-            next_m: vec![Vec2::ZERO; len],
-            corrected: vec![Vec2::ZERO; len],
+            next_m: vec![Vec4::ZERO; len],
+            corrected: vec![Vec4::ZERO; len],
             pressure: vec![0.0; len],
             next_p: vec![0.0; len],
             divergence: vec![0.0; len],
-        })
+        };
+        solver.walls.seal(grid, &mut solver.velocity, self.wind);
+        Ok(solver)
     }
 }
 
@@ -193,35 +243,65 @@ impl Solver<'_> {
 
     pub fn sample(&self, position: Vec3) -> Sample {
         let p = self.grid.local(position);
-        let m = self.grid.sample(&self.medium, p);
+        if self.walls.contains(self.grid, p) {
+            return Sample {
+                velocity: Vec3::ZERO,
+                density: 0.0,
+                heat: 0.0,
+                fuel: 0.0,
+                oxidizer: 0.0,
+                reaction_rate: 0.0,
+            };
+        }
+        let m = self.walls.sample_gas(self.grid, &self.medium, p);
         Sample {
             velocity: self.grid.sample(&self.velocity, p) + self.config.wind,
             density: m.x,
             heat: m.y,
+            fuel: m.z,
+            oxidizer: (self.config.combustion.ambient_oxidizer - m.w).max(0.0),
+            reaction_rate: self.grid.sample(&self.reaction, p),
         }
     }
 
     fn reset(&mut self) {
         self.tick = 0;
         self.velocity.fill(Vec3::ZERO);
-        self.medium.fill(Vec2::ZERO);
+        self.medium.fill(Vec4::ZERO);
         self.next_v.fill(Vec3::ZERO);
-        self.next_m.fill(Vec2::ZERO);
+        self.next_m.fill(Vec4::ZERO);
+        self.reaction.fill(0.0);
+        self.walls
+            .seal(self.grid, &mut self.velocity, self.config.wind);
     }
 
     fn step(&mut self) {
         let c = self.config;
         let dt = 1.0 / f32::from(c.ticks_per_second);
         let scale = dt / c.cell_size;
-        let decay = Vec2::new((-c.dissipation * dt).exp(), (-c.cooling * dt).exp());
+        let decay = Vec4::new(
+            (-c.dissipation * dt).exp(),
+            (-c.cooling * dt).exp(),
+            1.0,
+            1.0,
+        );
         let drag = (-c.drag * dt).exp();
         let grid = self.grid;
         self.next_v.fill(Vec3::ZERO);
-        // Midpoint semi-Lagrangian advection of momentum and both scalar fields.
+        let trace = |i: usize, p: Vec3, h: f32| {
+            let mid = self
+                .walls
+                .clip(grid, p, p - (self.velocity[i] + c.wind) * (h * 0.5));
+            self.walls
+                .clip(grid, p, p - (grid.sample(&self.velocity, mid) + c.wind) * h)
+        };
+        // Midpoint semi-Lagrangian advection of momentum and scalar fields.
         grid.each(|i, p| {
-            let mid = p - (self.velocity[i] + c.wind) * (0.5 * scale);
-            let from = p - (grid.sample(&self.velocity, mid) + c.wind) * scale;
-            self.next_m[i] = grid.sample(&self.medium, from);
+            if self.walls.solid[i] {
+                return;
+            }
+            let from = trace(i, p, scale);
+            self.next_m[i] = self.walls.sample_gas(grid, &self.medium, from);
             self.next_v[i] = grid.sample(&self.velocity, from) * drag;
         });
         // MacCormack correction limits numerical diffusion of smoke filaments.
@@ -229,13 +309,12 @@ impl Solver<'_> {
         grid.each(|i, p| {
             let advected = self.next_m[i];
             if advected.max_element() < 1e-7 {
-                self.corrected[i] = Vec2::ZERO;
+                self.corrected[i] = Vec4::ZERO;
                 return;
             }
-            let half = (self.velocity[i] + c.wind) * (0.5 * scale);
-            let from = p - (grid.sample(&self.velocity, p - half) + c.wind) * scale;
-            let back = p + (grid.sample(&self.velocity, p + half) + c.wind) * scale;
-            let recovered = grid.sample(&self.next_m, back);
+            let from = trace(i, p, scale);
+            let back = trace(i, p, -scale);
+            let recovered = self.walls.sample_gas(grid, &self.next_m, back);
             let estimate = advected + (self.medium[i] - recovered) * 0.5;
             self.corrected[i] = grid.limit_sample(&self.medium, from, estimate) * decay;
             self.next_v[i].y += self.corrected[i].y * c.buoyancy * dt;
@@ -243,6 +322,9 @@ impl Solver<'_> {
         std::mem::swap(&mut self.velocity, &mut self.next_v);
         std::mem::swap(&mut self.medium, &mut self.corrected);
         self.inject();
+        if self.reactive {
+            self.burn(dt);
+        }
         if c.vorticity > 0.0 {
             self.confine(dt * c.vorticity);
         }
@@ -268,7 +350,7 @@ impl Solver<'_> {
             self.grid.each(|i, p| {
                 let delta = (p - center) / radius;
                 let r2 = delta.length_squared();
-                if r2 >= 1.0 {
+                if r2 >= 1.0 || self.walls.solid[i] {
                     return;
                 }
                 let profile = (1.0 - r2).powi(2);
@@ -280,7 +362,9 @@ impl Solver<'_> {
                     (seed - phase * 9.0 + delta.y * 2.3).cos(),
                 );
                 self.velocity[i] = self.velocity[i].lerp(s.velocity + s.turbulence * eddy, mix);
-                self.medium[i] = self.medium[i].lerp(Vec2::new(s.density, s.heat), mix);
+                let deficit = self.config.combustion.ambient_oxidizer * (1.0 - s.premix);
+                self.medium[i] =
+                    self.medium[i].lerp(Vec4::new(s.density, s.heat, s.fuel, deficit), mix);
             });
         }
     }
@@ -317,7 +401,15 @@ impl Solver<'_> {
     }
 
     fn project(&mut self) {
+        self.walls
+            .seal(self.grid, &mut self.velocity, self.config.wind);
         self.compute_divergence();
+        let expansion = self.config.combustion.expansion * self.grid.cell;
+        if self.reactive {
+            for (div, rate) in self.divergence.iter_mut().zip(&self.reaction) {
+                *div -= expansion * rate;
+            }
+        }
         self.pressure.fill(0.0);
         self.next_p.fill(0.0);
         let [x, y, z] = self.grid.strides;
@@ -326,13 +418,19 @@ impl Solver<'_> {
         for _ in 0..self.config.pressure_iterations {
             let p = &self.pressure;
             self.grid.each(|i, _| {
+                if self.walls.solid[i] || self.walls.open[i] == 0 {
+                    return;
+                }
                 self.next_p[i] = (p[i + x] + p[i - x] + p[i + y] + p[i - y] + p[i + z] + p[i - z]
                     - self.divergence[i])
-                    / 6.0;
+                    / f32::from(self.walls.open[i]);
             });
             std::mem::swap(&mut self.pressure, &mut self.next_p);
         }
         self.grid.each(|i, pos| {
+            if self.walls.solid[i] {
+                return;
+            }
             let p = self.pressure[i];
             self.velocity[i] -= Vec3::new(
                 self.pressure[i + x] - p,
@@ -349,5 +447,7 @@ impl Solver<'_> {
                 self.velocity[i - z].z -= p;
             }
         });
+        self.walls
+            .seal(self.grid, &mut self.velocity, self.config.wind);
     }
 }

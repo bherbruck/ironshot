@@ -33,15 +33,36 @@ fn masking(l:vec3f, slopes:vec2f)->f32 {
     return 2.*abs(l.z)*visibility(vec3f(l.xy,abs(l.z)),slopes);
 }
 
+// Jacobian for visible-normal sampling of the refractive half-vector.
+fn refraction_pdf(eta:f32,vh:f32,lh:f32,visible_density:f32,reflectance:f32)->f32 {
+    let denom=eta*vh+lh;
+    return visible_density*vh*(1.-reflectance)*abs(lh)/max(1e-30,denom*denom);
+}
+
+fn evaluate_transmission(b:Lobe,l:vec3f,eta:f32)->Evaluation {
+    let axis=eta*b.view+l;
+    let h=normalize(select(axis,-axis,axis.z<0.));
+    let vh=dot(b.view,h);
+    let lh=dot(l,h);
+    if vh<=0. || lh>=0. {return Evaluation(vec3f(0.),0.);}
+    let density=2.*distribution(h,b.slopes)*visibility(b.view,b.slopes);
+    let pdf=refraction_pdf(eta,vh,lh,density,boundary(saturate(vh),eta));
+    let value=eta*eta*pdf*masking(l,b.slopes)/abs(l.z);
+    return Evaluation(vec3f(value),pdf);
+}
+
 fn cross_boundary(b:Lobe,eta:f32,rough:bool,origin:vec3f,geo:vec3f,primary_entry:bool)->BoundaryEvent {
     var h=vec3f(0.,0.,1.);
     if rough {h=visible_normal(b.view,b.slopes,sample_disk());}
-    let reflectance=boundary(saturate(dot(b.view,h)),eta);
+    let vh=saturate(dot(b.view,h));
+    let reflectance=boundary(vh,eta);
     var transmitted=random()>=reflectance;
     var outgoing=reflect(-b.view,h);
     var pdf=0.;
+    var visible_density=0.;
     if rough {
-        pdf=0.5*reflectance*distribution(h,b.slopes)*visibility(b.view,b.slopes);
+        visible_density=2.*distribution(h,b.slopes)*visibility(b.view,b.slopes);
+        pdf=0.25*reflectance*visible_density;
     }
     // At the first air/glass interface, integrate both Fresnel outcomes
     // when reflection escapes. This removes branch noise from bright cards
@@ -60,7 +81,7 @@ fn cross_boundary(b:Lobe,eta:f32,rough:bool,origin:vec3f,geo:vec3f,primary_entry
     }
     if transmitted {
         outgoing=refract(-b.view,h,eta);
-        pdf=0.;
+        pdf=refraction_pdf(eta,vh,dot(outgoing,h),visible_density,reflectance);
         factor*=eta*eta;
     }
     if rough {factor*=masking(outgoing,b.slopes);}

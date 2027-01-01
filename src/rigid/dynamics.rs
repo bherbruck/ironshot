@@ -1,8 +1,9 @@
 //! Sequential impulses with accumulated Coulomb friction and separate
 //! positional correction, following Bloodshot's sim/rigid/solver.
 use super::{
-    Body, Mat3, Quat, RigidError, Vec3, World,
+    Body, Mat3, Quat, RigidError, Shape, Vec3, World,
     collision::{self, Bounds, Contact},
+    convex,
 };
 
 #[derive(Clone, Copy)]
@@ -17,11 +18,11 @@ impl Mobility {
         inertia_inv: Mat3::ZERO,
     };
 
-    fn new(body: Body) -> Self {
+    fn new(world: &World, body: Body) -> Self {
         let basis = Mat3::from_quat(body.rotation);
         Self {
             mass_inv: body.mass.recip(),
-            inertia_inv: basis * Mat3::from_diagonal(body.inertia().recip()) * basis.transpose(),
+            inertia_inv: basis * inverse_inertia(world, body) * basis.transpose(),
         }
     }
 }
@@ -44,19 +45,30 @@ pub(super) fn events(world: &World, state: &mut [Body], tick: u64) {
         let b = &mut state[kick.body];
         let r = b.rotation * kick.offset;
         b.velocity += kick.impulse / b.mass;
-        b.angular_velocity += Mobility::new(*b).inertia_inv * r.cross(kick.impulse);
+        b.angular_velocity += Mobility::new(world, *b).inertia_inv * r.cross(kick.impulse);
     }
 }
 
-fn advance(body: &mut Body, gravity: Vec3, dt: f32) {
+fn inverse_inertia(world: &World, body: Body) -> Mat3 {
+    match body.shape {
+        Shape::Convex(id) => world.hulls[id.0].inverse * body.mass.recip(),
+        _ => Mat3::from_diagonal(body.inertia().recip()),
+    }
+}
+
+fn advance(world: &World, body: &mut Body, gravity: Vec3, dt: f32) {
     body.position += (body.velocity + gravity * (0.5 * dt)) * dt;
     body.velocity += gravity * dt;
     // In free flight angular momentum, rather than angular velocity,
     // is fixed in world space for an asymmetric solid.
     let q = body.rotation;
-    let inertia = body.inertia();
+    let inertia = match body.shape {
+        Shape::Convex(id) => world.hulls[id.0].inertia * body.mass,
+        _ => Mat3::from_diagonal(body.inertia()),
+    };
+    let inverse = inverse_inertia(world, *body);
     let momentum = q * (inertia * (q.conjugate() * body.angular_velocity));
-    let spin = |r: Quat| r * ((r.conjugate() * momentum) / inertia);
+    let spin = |r: Quat| r * (inverse * (r.conjugate() * momentum));
     let mid = Quat::from_scaled_axis(body.angular_velocity * (0.5 * dt)) * q;
     body.rotation = (Quat::from_scaled_axis(spin(mid) * dt) * q).normalize();
     body.angular_velocity = spin(body.rotation);
@@ -178,6 +190,7 @@ pub(super) struct Scratch {
     velocity: Vec<Velocity>,
     pseudo: Vec<Velocity>,
     bounds: Vec<Bounds>,
+    poses: Vec<Option<convex::Posed>>,
     contacts: Vec<Contact>,
     constraints: Vec<Constraint>,
 }
@@ -196,13 +209,13 @@ impl Scratch {
         for body in bodies.iter_mut() {
             let free = body.mass > 0. && u128::from(tick) >= world.tick(body.release);
             if free {
-                advance(body, world.gravity, dt);
+                advance(world, body, world.gravity, dt);
             }
             if !body.finite() {
                 return Err(RigidError::Diverged);
             }
             self.mobility.push(if free {
-                Mobility::new(*body)
+                Mobility::new(world, *body)
             } else {
                 Mobility::FIXED
             });
@@ -211,6 +224,13 @@ impl Scratch {
                 angular: body.angular_velocity,
             });
             self.pseudo.push(Velocity::default());
+        }
+        if self.poses.is_empty() {
+            self.poses = world
+                .bodies
+                .iter()
+                .map(|&body| convex::Posed::new(world, body))
+                .collect::<Result<_, _>>()?;
         }
         self.detect(world, bodies);
         self.constraints.clear();
@@ -246,12 +266,24 @@ impl Scratch {
         self.bounds.clear();
         self.contacts.clear();
         for (i, &body) in bodies[..count].iter().enumerate() {
-            let bounds = Bounds::new(i, body);
+            let bounds = match self.poses[i].as_mut() {
+                Some(pose) => pose.update(body, i),
+                None => Bounds::new(i, body),
+            };
             if let Some(floor) = world.floor
                 && self.mobility[i].mass_inv > 0.
                 && bounds.min.y <= floor.height
             {
-                collision::floor(i, count, body, floor.height, &mut self.contacts);
+                if let Shape::Convex(_) = body.shape {
+                    self.poses[i].as_ref().unwrap().floor(
+                        i,
+                        count,
+                        floor.height,
+                        &mut self.contacts,
+                    );
+                } else {
+                    collision::floor(i, count, body, floor.height, &mut self.contacts);
+                }
             }
             self.bounds.push(bounds);
         }
@@ -268,7 +300,13 @@ impl Scratch {
                     continue;
                 }
                 if self.mobility[a.index].mass_inv + self.mobility[b.index].mass_inv > 0. {
-                    collision::pair(a.index, b.index, bodies, &mut self.contacts);
+                    if matches!(bodies[a.index].shape, Shape::Convex(_))
+                        || matches!(bodies[b.index].shape, Shape::Convex(_))
+                    {
+                        convex::pair(a.index, b.index, bodies, &self.poses, &mut self.contacts);
+                    } else {
+                        collision::pair(a.index, b.index, bodies, &mut self.contacts);
+                    }
                 }
             }
         }

@@ -1,6 +1,6 @@
 use std::ops::{Add, Mul};
 
-use glam::{Vec2, Vec3};
+use glam::{Vec3, Vec4};
 
 use super::{Plume, SmokeError};
 
@@ -13,11 +13,11 @@ pub(super) struct Grid {
     pub len: usize,
     pub strides: [usize; 3],
     size: [usize; 3],
-    limit: Vec3,
+    pub limit: Vec3,
 }
 
 impl Grid {
-    pub fn limit_sample(&self, data: &[Vec2], p: Vec3, estimate: Vec2) -> Vec2 {
+    pub fn limit_sample(&self, data: &[Vec4], p: Vec3, estimate: Vec4) -> Vec4 {
         // Called only for nonzero samples within the interpolation domain.
         let [x, y, z] = p.as_uvec3().to_array().map(|n| n as usize);
         let [_, r, s] = self.strides;

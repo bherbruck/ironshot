@@ -8,6 +8,17 @@ const input = process.argv[2] ?? "target/viewer/index.html";
 const source = /^https?:/.test(input) ? new URL(input).href : pathToFileURL(resolve(input)).href;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
 try {
+  const unsupported = await browser.newPage();
+  await unsupported.addInitScript(() => {
+    Object.defineProperty(window, "VideoEncoder", { value: undefined });
+    Object.defineProperty(navigator, "gpu", { value: undefined });
+  });
+  await unsupported.goto(source);
+  await unsupported.waitForSelector("body[data-ready=true]");
+  assert.equal(await unsupported.textContent("#webm"), "WebM unavailable");
+  assert.ok(await unsupported.isDisabled("#webm"));
+  assert.ok(await unsupported.isEnabled('#format option[value="gif"]'));
+  await unsupported.close();
   for (const fallback of [true, false]) {
     const page = await browser.newPage({ viewport: { width: 980, height: 690 } });
     const errors = [];
@@ -100,10 +111,10 @@ try {
     assert.equal(await page.inputValue("#finish"), "copper");
     await page.selectOption("#format", "gif");
     await page.selectOption("#gifSize", "320");
-    await page.selectOption("#gifStep", "2");
+    await page.selectOption("#frameStep", "2");
     if (mode === "gpu" && (await page.isEnabled("#quality"))) {
       await page.selectOption("#quality", "32");
-      await page.selectOption("#gifSamples", "4");
+      await page.selectOption("#animationSamples", "4");
     }
     await page.click("#export");
     await page.waitForSelector("#export.busy");
@@ -143,6 +154,73 @@ try {
     assert.equal(decoded.count, 48);
     assert.ok(decoded.changed > 150, "Animation must contain moving parts");
     console.log("GIF", mode, loop.length, "bytes", decoded.count, "frames");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "000");
+    await page.click("#studio summary");
+    await page.selectOption("#format", "webm");
+    await page.selectOption("#movieSize", "320");
+    assert.match(await page.textContent("#imageSize"), /320 × 176 px · 48 frames · 12 fps/);
+    await page.click("#export");
+    await page.waitForSelector("#export.busy");
+    await page.click("#export");
+    await page.waitForSelector("#export:not(.busy)");
+    const movie = page.waitForEvent("download", { timeout: 90000 });
+    await page.click("#export");
+    const clip = await movie;
+    assert.equal(clip.suggestedFilename(), "bearing.webm");
+    const video = await readFile(await clip.path());
+    assert.equal(video.readUInt32BE(), 0x1a45dfa3);
+    const playback = await page.evaluate(async (encoded) => {
+      const data = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([data], { type: "video/webm" }));
+      const video = document.createElement("video");
+      // loadeddata and seeked can fire before the decoded frame reaches
+      // the compositor. Read back only after the actual frame is presented.
+      const presented = () =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(Error("Timed out decoding WebM")), 8000);
+          video.onerror = () => reject(Error(video.error.message));
+          video.requestVideoFrameCallback((_, metadata) => {
+            clearTimeout(timer);
+            resolve(metadata.mediaTime);
+          });
+        });
+      try {
+        const ready = presented();
+        video.src = url;
+        const start = await ready;
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        const capture = () => {
+          ctx.drawImage(video, 0, 0, 64, 40);
+          return ctx.getImageData(0, 0, 64, 40).data;
+        };
+        const first = capture();
+        const seeking = presented();
+        video.currentTime = 2.1;
+        const sought = await seeking;
+        const middle = capture();
+        return {
+          size: [video.videoWidth, video.videoHeight],
+          duration: video.duration,
+          start,
+          sought,
+          lit: [first, middle].map((data) => data.filter((v, i) => i % 4 === 0 && v > 105).length),
+          changed: first.filter((v, i) => Math.abs(v - middle[i]) > 45).length,
+        };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }, video.toString("base64"));
+    assert.deepEqual(playback.size, [320, 176]);
+    assert.equal(playback.start, 0);
+    assert.ok(Math.abs(playback.sought - 25 / 12) < 0.001, "Expected the frame containing 2.1 s");
+    assert.ok(
+      playback.lit.every((n) => n > 50),
+      "Both frames should show a lit assembly",
+    );
+    assert.ok(Math.abs(playback.duration - 4) < 0.001);
+    assert.ok(playback.changed > 150, "Decoded WebM must contain moving parts");
+    console.log("WebM", mode, video.length, "bytes", playback.duration, "seconds");
     await page.waitForFunction(() => document.querySelector("#frame").value === "000");
     await page.click("#studio summary");
     await page.selectOption("#format", "png");

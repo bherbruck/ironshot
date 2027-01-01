@@ -39,6 +39,7 @@ mod frame;
 pub mod geometry;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod hair;
 #[cfg(feature = "import")]
 pub mod import;
 pub mod master;
@@ -54,6 +55,7 @@ pub mod simulation;
 pub mod smoke;
 pub mod texture;
 pub mod trace;
+pub mod tracking;
 
 pub use camera::{Camera, Projection};
 pub use exposure::Exposure;

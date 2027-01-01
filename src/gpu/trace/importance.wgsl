@@ -53,26 +53,21 @@ fn sample_direction(cell:vec2u)->vec3f {
     return vec3f(radius*sin(angle),cos_theta,radius*cos(angle));
 }
 
-fn dome_direct(origin:vec3f,geo:vec3f,m:Material,b:Lobe)->vec3f {
+fn dome_direct(s:Surface,m:Material,b:Lobe)->vec3f {
     if globals.sampling.x==0u {return vec3f(0.);}
     let size=vec2u(globals.panorama.xy);
     let y=select_bin(0u,size.y);
     let x=select_bin(size.y+y*size.x,size.x);
     let cell=vec2u(x,y);
     let dir=sample_direction(cell);
-    let local=transpose(b.basis)*dir;
-    if local.z<=0. || dot(dir,geo)<=0. {return vec3f(0.);}
     let radiance=dome_value(cell);
     if peak(radiance)<=0. {return vec3f(0.);}
-    if intersect(Ray(origin,dir),0.,FAR,true).index!=MISS {return vec3f(0.);}
-    let e=evaluate(m,b,local);
-    let pdf=light_pdf(cell);
-    return e.value*radiance*(local.z*mis(pdf,e.pdf)/pdf);
+    return radiance*light_transfer(s,m,b,dir,FAR,light_pdf(cell));
 }
 
 // Only the HDR image competes with the direct dome sample. Ambient fill
 // and procedural studio lights remain independent. A zero continuation
-// density denotes a delta, a transmission, or a volume-scattering event.
+// density denotes an event without a competing direct sample.
 fn dome_escape(d:vec3f,pdf:f32)->vec3f {
     let p=globals.panorama;
     if p.w==0. {return vec3f(0.);}

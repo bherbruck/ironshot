@@ -132,7 +132,9 @@ fn seeded_impact_is_repeatable_and_preserves_mass_and_centroid() {
         .sum::<DVec3>()
         / a.source_volume;
     assert!(centroid.length() < 1e-6);
+    let mut world = World::default();
     for (x, y) in a.shards.iter().zip(&b.shards) {
+        x.body(&mut world).unwrap();
         assert_eq!(x.mesh.positions(), y.mesh.positions());
         assert_eq!(x.mesh.indices(), y.mesh.indices());
     }
@@ -154,6 +156,10 @@ fn curved_solids_and_split_normals() {
         )
         .unwrap();
         check_split(&split);
+        let mut world = World::default();
+        for shard in &split.shards {
+            shard.body(&mut world).unwrap();
+        }
     }
 }
 
@@ -166,7 +172,7 @@ fn shard_poses_and_bindings_are_seekable() {
     world.floor = None;
     world.gravity = Vec3::ZERO;
     for shard in &split.shards {
-        let mut b = shard.body();
+        let mut b = shard.body(&mut world).unwrap();
         b.velocity = shard.pivot;
         let index = world.add_body(b).unwrap();
         for visual in shard
@@ -226,4 +232,39 @@ fn rejects_open_concave_and_invalid_inputs() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn spinning_fragment_lands_on_its_rendered_vertices() {
+    let mesh = geometry::cuboid(vec3(1., 2., 3.)).unwrap();
+    let split = generate(
+        &mesh,
+        Seeds {
+            count: 8,
+            ..Seeds::default()
+        },
+        Options::default(),
+    )
+    .unwrap();
+    let shard = &split.shards[0];
+    let mut world = World::default();
+    let mut body = shard.body(&mut world).unwrap();
+    body.position = Vec3::Y * 2.;
+    body.angular_velocity = vec3(-1., 2., 1.);
+    world.add_body(body).unwrap();
+    let mut solver = world.solver().unwrap();
+    let end = Duration::from_secs(3);
+    solver.seek(end).unwrap();
+    let rested = solver.bodies()[0];
+    let lowest = shard
+        .mesh
+        .positions()
+        .iter()
+        .map(|&p| rested.matrix().transform_point3(p).y)
+        .fold(f32::INFINITY, f32::min);
+    assert!(lowest.abs() < 0.002, "{lowest}");
+    assert!(rested.position.y >= shard.inner_radius - 0.002);
+    solver.seek(Duration::ZERO).unwrap();
+    solver.seek(end).unwrap();
+    assert_eq!(solver.bodies()[0], rested);
 }

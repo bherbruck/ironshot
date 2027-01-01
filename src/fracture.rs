@@ -22,7 +22,7 @@ mod tests;
 
 use crate::{
     Instance, Material, Mesh, MeshError,
-    rigid::{Body, Shape},
+    rigid::{Body, RigidError, Shape, World},
 };
 use glam::{DVec3, Mat4, Vec3};
 use poly::Poly;
@@ -111,6 +111,8 @@ pub struct Shard {
     pub mass: f32,
     /// Radius of a sphere centered at the pivot and tangent to the nearest face.
     pub inner_radius: f32,
+    // Computed before clipping and triangulation round vertices to f32.
+    face_normals: Arc<[Vec3]>,
 }
 
 impl Shard {
@@ -120,10 +122,21 @@ impl Shard {
             .with_transform(Mat4::from_translation(self.pivot))
     }
 
+    /// Register the exact centered shard hull and return a body with
+    /// matching mass and pivot. Add the body to this same world.
+    pub fn body(&self, world: &mut World) -> Result<Body, RigidError> {
+        Ok(Body {
+            mass: self.mass,
+            position: self.pivot,
+            shape: world.register_hull(&self.mesh, Some(&self.face_normals))?,
+            ..Default::default()
+        })
+    }
+
     /// A compact collision proxy for [`crate::rigid::World`]. The inscribed
     /// sphere avoids initial overlaps between neighbors. It underestimates
     /// hull extents, so corners can visibly cross a floor or another piece.
-    pub fn body(&self) -> Body {
+    pub fn sphere_body(&self) -> Body {
         Body {
             mass: self.mass,
             position: self.pivot,
@@ -326,8 +339,13 @@ impl Source {
         let mut triangles = Vec::new();
         let mut surfaces = Vec::new();
         let mut radius = f64::INFINITY;
+        let mut face_normals = Vec::new();
         for face in &cell.faces {
             let ring = &face.ring;
+            face_normals.extend(std::iter::repeat_n(
+                face.normal.as_vec3(),
+                if ring.len() == 3 { 1 } else { ring.len() },
+            ));
             radius = radius.min(face.normal.dot(cell.points[ring[0]] - center));
             if ring.len() == 3 {
                 triangles.push([ring[0] as u32, ring[1] as u32, ring[2] as u32]);
@@ -365,6 +383,7 @@ impl Source {
             volume,
             mass,
             inner_radius,
+            face_normals: face_normals.into(),
             site: self.world(site),
         })
     }

@@ -328,3 +328,138 @@ fn rotated_drops_remain_finite_and_clear_the_floor() {
         assert!(body.finite() && bounds.min.y > -0.003, "{body:?}");
     }
 }
+
+#[test]
+fn rotated_hull_clears_the_floor_at_its_long_end() {
+    let mut world = World::default();
+    let mesh = geometry::cuboid(vec3(2., 0.4, 0.6)).unwrap();
+    let shape = world.convex_shape(&mesh).unwrap();
+    let Shape::Convex(id) = shape else {
+        unreachable!()
+    };
+    let expected = Mat3::from_diagonal(vec3(0.52, 4.36, 4.16) / 12.);
+    assert!(world.hulls[id.0].inertia.abs_diff_eq(expected, 1e-6));
+    world
+        .add_body(Body {
+            shape,
+            position: Vec3::Y * 1.35,
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut solver = world.solver().unwrap();
+    solver.seek(Duration::from_millis(500)).unwrap();
+    let b = solver.bodies()[0];
+    assert!((b.position.y - 1.).abs() < 0.001, "{b:?}");
+    assert!(b.velocity.length() < 0.01);
+}
+
+#[test]
+fn tilted_hull_reflects_spheres_boxes_and_other_hulls() {
+    for tilt in [-0.5, 0.5] {
+        for case in 0..3 {
+            let mut world = space();
+            let rotation = Quat::from_rotation_z(tilt);
+            let axis = rotation * Vec3::Y;
+            let mesh = geometry::cuboid(vec3(1., 0.25, 1.)).unwrap();
+            let shape = world.convex_shape(&mesh).unwrap();
+            world
+                .add_body(Body {
+                    shape,
+                    rotation,
+                    mass: 0.,
+                    ..Default::default()
+                })
+                .unwrap();
+            let shape = match case {
+                0 => Shape::Sphere { radius: 0.5 },
+                1 => Shape::Box {
+                    half: Vec3::splat(0.5),
+                },
+                _ => world
+                    .convex_shape(&geometry::cuboid(Vec3::ONE).unwrap())
+                    .unwrap(),
+            };
+            world
+                .add_body(Body {
+                    shape,
+                    rotation,
+                    position: axis,
+                    velocity: -2. * axis,
+                    restitution: 1.,
+                    friction: 0.,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut solver = world.solver().unwrap();
+            solver.seek(Duration::from_millis(300)).unwrap();
+            let b = solver.bodies()[1];
+            assert!(b.velocity.abs_diff_eq(2. * axis, 0.01), "{b:?}");
+            assert!(b.angular_velocity.length() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn hull_must_be_closed_and_centered() {
+    let mut world = space();
+    let mesh = geometry::cuboid(Vec3::ONE).unwrap();
+    let open = crate::Mesh::new(mesh.positions().to_vec(), mesh.indices()[1..].to_vec()).unwrap();
+    let offset = crate::Mesh::new(
+        mesh.positions()
+            .iter()
+            .map(|&p| p + 0.2 * Vec3::Z)
+            .collect(),
+        mesh.indices().to_vec(),
+    )
+    .unwrap();
+    for invalid in [open, offset] {
+        assert_eq!(world.convex_shape(&invalid), Err(RigidError::Hull));
+    }
+}
+
+#[test]
+fn skew_hull_edges_agree_with_the_oriented_box_solver() {
+    let mut world = space();
+    let half = vec3(0.8, 0.13, 0.2);
+    let shape = world
+        .convex_shape(&geometry::cuboid(2. * half).unwrap())
+        .unwrap();
+    let mut bodies = [Body {
+        shape,
+        ..Default::default()
+    }; 2];
+    let mut poses = bodies.map(|b| convex::Posed::new(&world, b).unwrap());
+    for i in 1..500 {
+        let angle = i as f32 * 0.14;
+        bodies[0].rotation = Quat::from_rotation_y(angle) * Quat::from_rotation_z(angle * 1.82);
+        bodies[1].rotation = Quat::from_rotation_x(angle * 2.35);
+        bodies[1].position = vec3(0.65, 0.38 * angle.cos(), 0.47 * (angle * 0.4).sin());
+        for (j, pose) in poses.iter_mut().enumerate() {
+            pose.as_mut().unwrap().update(bodies[j], j);
+        }
+        let mut actual = vec![];
+        convex::pair(0, 1, &bodies, &poses, &mut actual);
+        let mut expected = vec![];
+        let boxes = bodies.map(|b| Body {
+            shape: Shape::Box { half },
+            ..b
+        });
+        collision::pair(0, 1, &boxes, &mut expected);
+        assert_eq!(actual.is_empty(), expected.is_empty(), "pose {i}");
+        if !actual.is_empty() {
+            // The native box solver biases a tie by 0.2% toward a face.
+            // Check separation distance even if a different axis wins.
+            let depth = |n: Vec3| {
+                let radius = |q: Quat| half.dot((q.conjugate() * n).abs());
+                radius(bodies[0].rotation) + radius(bodies[1].rotation) + n.dot(bodies[1].position)
+            };
+            let a = depth(actual[0].normal);
+            let b = depth(expected[0].normal);
+            assert!(
+                (a - b).abs() <= b * 0.0021 + 5e-6,
+                "pose {i}, depth {a} vs {b}"
+            );
+        }
+    }
+}

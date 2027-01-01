@@ -37,18 +37,39 @@ fn cards(ray:Ray,far:f32,pdf:f32,absorption:vec3f)->vec3f {
     return sum;
 }
 
+// Shadow rays on opposite sides need opposite geometric offsets. Check
+// both the geometric and smooth normal, as in continuation sampling.
+struct Surface { origin:vec3f, other:vec3f, geo:vec3f, through:bool }
+
+fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32)->vec3f {
+    let local=transpose(b.basis)*l;
+    let front=dot(s.geo,l);
+    var e:Evaluation;
+    if local.z>0. && front>0. {
+        if intersect(Ray(s.origin,l),0.,t,true).index!=MISS {return vec3f(0.);}
+        e=evaluate(m,b,local);
+    } else if s.through && local.z<0. && front<0. {
+        if intersect(Ray(s.other,l),0.,t,true).index!=MISS {return vec3f(0.);}
+        e=evaluate_transmission(b,local,m.medium.w);
+    } else {return vec3f(0.);}
+    let cosine=abs(local.z);
+    if pdf==0. {return e.value*cosine;}
+    return e.value*(cosine*mis(pdf,e.pdf)/pdf);
+}
+
 // Sample each rectangle uniformly in area, converting the pdf to inverse
 // steradians. Every depth also draws a BSDF sample for direct visibility.
-fn direct(origin:vec3f,geo:vec3f,m:Material,b:Lobe)->vec3f {
-    var result=dome_direct(origin,geo,m,b);
+fn direct(s:Surface,m:Material,b:Lobe)->vec3f {
+    var result=dome_direct(s,m,b);
     for (var i=0u;i<globals.counts.x;i++) {
         let light=lights[i];
         var l=light.direction.xyz;
         var distance_to_light=FAR;
-        var pdf=1.;
-        let finite=light.direction.w>0.;
-        if finite {
-            let delta=l-origin+light.u.xyz*(random()-0.5)+light.v.xyz*(random()-0.5);
+        var pdf=0.;
+        if light.direction.w>0. {
+            let point=l+light.u.xyz*(random()-0.5)+light.v.xyz*(random()-0.5);
+            let opposite=s.through && dot(s.geo,point-s.origin)<0.;
+            let delta=point-select(s.origin,s.other,opposite);
             let r2=dot(delta,delta);
             if r2<=1e-20 {continue;}
             distance_to_light=sqrt(r2);
@@ -57,12 +78,7 @@ fn direct(origin:vec3f,geo:vec3f,m:Material,b:Lobe)->vec3f {
             if projected<=0. {continue;}
             pdf=r2/projected;
         }
-        let local=transpose(b.basis)*l;
-        if local.z<=0. || dot(geo,l)<=0. {continue;}
-        if intersect(Ray(origin,l),0.,distance_to_light,true).index!=MISS {continue;}
-        let e=evaluate(m,b,local);
-        let weight=select(1.,mis(pdf,e.pdf),finite);
-        result+=e.value*light.radiance.rgb*(local.z*weight/pdf);
+        result+=light.radiance.rgb*light_transfer(s,m,b,l,distance_to_light,pdf);
     }
     return result;
 }

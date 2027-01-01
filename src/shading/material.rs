@@ -26,8 +26,9 @@ pub struct Material {
     pub transmission: f32,
     /// Beer–Lambert absorption coefficients in inverse scene units.
     pub absorption: Vec3,
-    /// Volume scattering coefficient inside a transmissive solid, per scene unit.
-    /// Zero disables scattering. Use positive values for cloudy glass or resin.
+    /// Volume collision rate per scene unit. Positive values give cloudy
+    /// glass or enable the CPU random walk for opaque subsurface materials.
+    /// The mean free path is the reciprocal of this value.
     pub scattering: f32,
     /// Henyey–Greenstein mean scattering cosine, strictly between -1 and 1.
     /// Positive values favor forward scattering. Zero is isotropic.
@@ -36,8 +37,9 @@ pub struct Material {
     pub anisotropy: f32,
     /// World-space axis of positive highlight stretch, projected onto the surface.
     pub tangent: Vec3,
-    /// Fraction of diffuse response using the local Burley subsurface approximation.
-    /// This models soft retroreflection without tracking scattering inside the solid.
+    /// Fraction of the diffuse response scattered below the surface.
+    /// For opaque solids with positive [Self::scattering] the CPU tracer
+    /// follows interior paths. Other cases use a local Burley approximation.
     pub subsurface: f32,
 }
 

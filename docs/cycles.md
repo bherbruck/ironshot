@@ -44,7 +44,7 @@ ironshot dial.glb --gpu --trace 128 --bounces 8 --denoise --studio softbox --wid
 
 The bearing exposes the metallic blend and silhouette edges. The dial tests baked relief. The glass highlights remaining differences in transmitted light, reflections, noise and contact shadows. Both backends use their usual denoisers and the same final Ironshot display transform. These examples compare the finished images. They do not isolate the integrators or measure production readiness across other scenes.
 
-For the bearing, a local build before the metallic and film-filter corrections had a mean absolute error of 8.59 channel values against the Cycles reference. The revised image measured 3.52. The calculation uses 8-bit display RGB, masking out pixels where all three reference channels are within eight levels of the top-left background. The figures apply only to this shot. Use the following code with NumPy and Pillow to check the current pair from the repository root.
+For the bearing, a local build before the metallic and film-filter corrections had a mean absolute error of 8.59 channel values against the Cycles reference. The revised image measured 2.97. The calculation uses 8-bit display RGB, masking out pixels where all three reference channels are within eight levels of the top-left background. The figures apply only to this shot. Use the following code with NumPy and Pillow to check the current pair from the repository root.
 
 ```python
 from PIL import Image
@@ -58,7 +58,9 @@ subject = np.abs(reference - reference[0, 0]).max(axis=2) > 8
 print(np.abs(rgb("native") - reference)[subject].mean())
 ```
 
-For glass, the full-image mean absolute RGB error fell from 5.29 in the [previous preview](https://github.com/bherbruck/ironshot/tree/28f167108dec6c34244adcc7ed4b440f1bff32a8/docs/compare) to 4.31 at the same settings. To measure this, load the glass pair and average the absolute channel differences over the whole frame without masking. The GPU tracer now uses Sobol sampling, follows longer paths before roulette and handles escaping primary reflections on clear glass separately. Extra visibility rays can cost time. Some transmitted areas still appear brighter than Cycles. The reference keeps Blender's default glossy filtering.
+For glass, full-image mean absolute RGB error fell from 4.31 in the [film preview](https://github.com/bherbruck/ironshot/tree/c57a676f95841f80eff95e59c6ef70d99822317d/docs/compare) to 1.54 at identical settings. Average absolute channel differences over the whole glass image without masking. The corresponding full-image values for the bearing and dial are 0.78 and 2.13. These are measurements of three specific renders.
+
+The GPU tracer broadens glossy lobes after earlier scattering and samples area lights and HDR lighting through rough glass exits. Like Cycles’ default glossy filtering, this reduces noise and can soften indirect caustics. Use `--glossy-filter 0` with `--gpu --trace N` to keep the sharp paths. The default strength is 1. Set `GpuPathTracer::glossy_filter` when embedding. The reference renders remain unchanged.
 
 ## Additional Rust tools
 

@@ -29,10 +29,12 @@
 //!
 //! See `examples/titles.rs` for an animated text reveal over a mechanical assembly.
 
+mod shape;
 mod text;
 
-pub use self::text::{Text, Title};
-pub use fontdue::{Font, FontSettings};
+pub use self::shape::{Font, FontSettings, Text, TextAlign, TextDirection, TextSettings};
+pub use self::text::Title;
+pub use rustybuzz::{Feature, Language};
 pub use tiny_skia::{FillRule, LineCap, LineJoin, Path, PathBuilder, Rect, Stroke, StrokeDash};
 
 use std::time::Duration;
@@ -54,7 +56,9 @@ pub enum GraphicsError {
     Size,
     #[error("invalid font: {0}")]
     Font(&'static str),
-    #[error("text must have visible glyphs, a size in 1..=1024 px and fit in a 16 megapixel mask")]
+    #[error(
+        "text requires visible outlines, finite spacing, 1..=1024 px size and at most 65536 bytes and one million segments"
+    )]
     Text,
     #[error("invalid stroke or empty outline")]
     Stroke,
@@ -195,7 +199,7 @@ impl Shape {
                 let b = path.bounds();
                 (vec2(b.left(), b.top()), vec2(b.right(), b.bottom()))
             }
-            Self::Text(text) => (Vec2::splat(-1.), text.size() + Vec2::ONE),
+            Self::Text(text) => (Vec2::ZERO, text.size()),
         }
     }
 
@@ -207,13 +211,12 @@ impl Shape {
         if pose.matrix2.determinant() == 0. {
             return Ok(mask);
         }
-        match self {
-            Self::Path(path, rule) => {
-                let [a, b, c, d, x, y] = pose.to_cols_array();
-                mask.fill_path(path, *rule, true, Transform::from_row(a, b, c, d, x, y));
-            }
-            Self::Text(text) => text.paint(&mut mask, pose),
-        }
+        let (path, rule) = match self {
+            Self::Path(path, rule) => (path, *rule),
+            Self::Text(text) => (text.outline(), FillRule::Winding),
+        };
+        let [a, b, c, d, x, y] = pose.to_cols_array();
+        mask.fill_path(path, rule, true, Transform::from_row(a, b, c, d, x, y));
         Ok(mask)
     }
 }

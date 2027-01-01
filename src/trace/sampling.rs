@@ -127,6 +127,16 @@ impl Sample {
         ((bits >> 9) as f32 + 0.5) / 8_388_608.0
     }
 
+    /// A separate sequence for a variable number of interior collisions.
+    /// Scrambling the sequence per pixel and bounce keeps the outer camera,
+    /// light and BSDF dimensions independent of the walk length.
+    pub fn interior(self, dimension: usize) -> Self {
+        Self {
+            seed: mix(self.seed ^ (dimension as u32).wrapping_mul(0x85ebca6b)),
+            index: self.index,
+        }
+    }
+
     pub fn pair(self, dimension: usize) -> Vec2 {
         Vec2::new(self.draw(dimension), self.draw(dimension + 1))
     }
@@ -151,7 +161,7 @@ pub(super) fn visible(v: Vec3, alpha: Vec2, mut disk: Vec2) -> Vec3 {
 }
 
 fn specular_weight(mat: &Material) -> f32 {
-    let diffuse = (1.0 - mat.metallic) * mat.albedo.max_element();
+    let diffuse = (1.0 - mat.metallic) * (1.0 - mat.transmission) * mat.albedo.max_element();
     let spec = mat.f0().max_element().max(mat.clearcoat * 0.1);
     if diffuse == 0.0 {
         1.0

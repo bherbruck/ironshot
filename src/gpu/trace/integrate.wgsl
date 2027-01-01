@@ -7,6 +7,9 @@ fn path(start: Ray) -> vec3f {
     var media: array<u32,32>;
     var count = 0u;
     var pdf = 0.;
+    // The filter threshold is the largest density that can trigger blur.
+    // Start there so primary hits and chains of ideal interfaces stay sharp.
+    var min_pdf = globals.studio.w;
     var eta_compensation = 1.;
     var opaque_bounces = 0u;
     for (var depth = 0u; depth <= globals.counts.z; depth++) {
@@ -73,6 +76,7 @@ fn path(start: Ray) -> vec3f {
         let bias = max(peak(abs(p))+hit.t,0.001)*0.000001;
         let origin = p + geo * bias;
         result += weight * m.emission.rgb;
+        let min_slope=filter_slope(min_pdf);
         if transmission > 0. && random() < transmission {
             var eta = incident_ior/m.surface.x;
             if !entering {
@@ -83,18 +87,22 @@ fn path(start: Ray) -> vec3f {
                     weight *= exp(-obj.glass.rgb*hit.t);
                 }
             }
-            let b = lobe(m,n,v,vec3f(0.));
-            let rough = m.emission.w>0. && eta!=1.;
+            let b = lobe(m,n,v,vec3f(0.),min_slope);
+            let rough = (m.emission.w>0. || min_slope>0.) && eta!=1.;
+            // A filtered dielectric exit can connect a broad transmitted
+            // lobe directly to a card or sky. Only sample the air side.
+            let through = min_slope>0. && !entering && count<=1u;
             if rough {
                 m.medium.w = eta;
-                result += weight * direct(origin,geo,m,b);
+                result += weight * direct(Surface(origin,p-geo*bias,geo,through),m,b);
             }
             let event = cross_boundary(b,eta,rough,origin,geo,depth==0u && entering);
             result += weight * event.reflection;
             let side = dot(geo,event.direction);
             if event.factor<=0. || (event.transmitted && side>=0.) || (!event.transmitted && side<=0.) {break;}
             weight *= event.factor;
-            pdf = event.pdf;
+            if rough {min_pdf=min(min_pdf,event.pdf);}
+            pdf = select(event.pdf,0.,event.transmitted && !through);
             if event.transmitted {
                 if entering {
                     if count>=32u {break;}
@@ -112,11 +120,12 @@ fn path(start: Ray) -> vec3f {
             opaque_bounces++;
             if transmission>0. {m.albedo.w=min(m.albedo.w/(1.-transmission),1.);}
             let f0 = mix(vec3f(dielectric(m.surface.x)),m.albedo.rgb,m.albedo.w);
-            let b = lobe(m,n,v,f0);
-            result += weight * direct(origin,geo,m,b);
+            let b = lobe(m,n,v,f0,min_slope);
+            result += weight * direct(Surface(origin,origin,geo,false),m,b);
             let event = scatter(m,b);
             if event.pdf<=0. || dot(event.direction,geo)<=0. { break; }
             pdf = event.pdf;
+            min_pdf=min(min_pdf,event.pdf);
             weight *= event.weight;
             ray = Ray(origin,event.direction);
         }
@@ -158,7 +167,8 @@ fn film(pixel: vec2u) -> vec2f {
 }
 
 @compute @workgroup_size(8,8,1)
-fn integrate(@builtin(global_invocation_id) id: vec3u) {
+fn integrate(@builtin(global_invocation_id) local_id: vec3u) {
+    let id = local_id + vec3u(0u,globals.sampling.y,0u);
     if any(id.xy >= globals.image.xy) { return; }
     let i = id.x + id.y * globals.image.x;
     var accum = vec4f(0.,0.,0.,1.);

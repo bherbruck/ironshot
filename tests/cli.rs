@@ -165,6 +165,28 @@ fn project_seek_matches_a_layered_dissolve() {
     assert_eq!(seek, fs::read(seq.join("f000004.png")).unwrap());
     assert_ne!(seek, fs::read(seq.join("f000003.png")).unwrap());
     assert!(!run(&["--at", "7"]).status.success());
+    assert!(
+        run(&["--at", "3", "--limit", "2", "--grain", "0.2", "-o", "chunk"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_dir(dir.path().join("chunk")).unwrap().count(), 2);
+    assert!(
+        run(&["--at", "4", "--grain", "0.2", "-o", "grain.png"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read(dir.path().join("chunk/f000004.png")).unwrap(),
+        fs::read(dir.path().join("grain.png")).unwrap()
+    );
+    fs::write(&file, r#"{"tracks":[[{"start":0,"end":12,"pins":[{"point":[0,0,0],"uv":[[0.3,0.5],[0.7,0.5]]}]}]]}"#).unwrap();
+    assert!(run(&["-o", "left.png"]).status.success());
+    assert!(run(&["--at", "11", "-o", "right.png"]).status.success());
+    assert_ne!(
+        fs::read(dir.path().join("left.png")).unwrap(),
+        fs::read(dir.path().join("right.png")).unwrap()
+    );
     for bad in [
         r#"{"tracks":[]}"#,
         r#"{"tracks":[[{"start":0,"end":4,"keys":[[0,1],[3,0]]}]]}"#,

@@ -35,6 +35,7 @@ struct Settings {
     camera: Camera,
     bounces: u32,
     seed: u32,
+    glossy_filter: f32,
 }
 
 struct Image {
@@ -73,6 +74,10 @@ pub struct GpuPathTracer {
     pub bounces: u32,
     /// Seed shared by all passes in a sequence.
     pub seed: u32,
+    /// Minimum scattering density (per steradian) below which later glossy
+    /// interactions are broadened. Defaults to 1.0. This reduces noise at the
+    /// cost of softer caustics. Set to zero to disable path regularization.
+    pub glossy_filter: f32,
     device: Device,
     queue: Queue,
     adapter_name: Option<String>,
@@ -100,7 +105,8 @@ impl GpuPathTracer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn headless(samples: u32, bounces: u32) -> Result<Self, GpuError> {
         check(samples, bounces)?;
-        let instance = wgpu::Instance::default();
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
@@ -141,9 +147,11 @@ impl GpuPathTracer {
                 "path tracing requires eight compute storage buffers",
             ));
         }
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipelines = Pipelines::new(&device, &queue);
-        if let Some(error) = scope.pop().await {
+        let validation = scope.pop().await;
+        if let Some(error) = validation.or(internal.pop().await) {
             return Err(GpuError::Validation(error.to_string()));
         }
         Ok(Self {
@@ -153,6 +161,7 @@ impl GpuPathTracer {
             samples,
             bounces,
             seed: 0,
+            glossy_filter: 1.,
             adapter_name: None,
             settings: None,
             world: None,
@@ -199,8 +208,22 @@ impl GpuPathTracer {
         camera: &Camera,
         target: &Texture,
     ) -> Result<(), RenderError> {
+        self.record(encoder, scene, camera, target, false)
+    }
+
+    fn record(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        target: &Texture,
+        headless: bool,
+    ) -> Result<(), RenderError> {
         validate(scene, camera)?;
         check(self.samples, self.bounces)?;
+        if !self.glossy_filter.is_finite() || self.glossy_filter < 0. {
+            return Err(GpuError::Limit("expected a finite, nonnegative glossy filter").into());
+        }
         let size = target.size();
         if target.format() != COLOR
             || target.sample_count() != 1
@@ -217,6 +240,7 @@ impl GpuPathTracer {
             camera: *camera,
             seed: self.seed,
             bounces: self.bounces,
+            glossy_filter: self.glossy_filter,
         };
         if self.settings != Some(settings) {
             self.settings = Some(settings);
@@ -252,6 +276,7 @@ impl GpuPathTracer {
                 world: self.world.as_ref().unwrap(),
                 image: self.image.as_ref().unwrap(),
                 target,
+                submit: headless.then_some(&self.queue),
                 first: self.accumulated,
                 count: self.samples,
             },
@@ -287,7 +312,7 @@ impl GpuPathTracer {
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let color = self.export.as_ref().unwrap().0.clone();
-        self.encode(&mut encoder, scene, camera, &color)?;
+        self.record(&mut encoder, scene, camera, &color, true)?;
         let a = &self.image.as_ref().unwrap().attachments;
         let readback = &self.export.as_ref().unwrap().1;
         readback.copy(&mut encoder, &color, &a.linear, &a.ids, &a.depth);

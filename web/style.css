@@ -811,7 +811,7 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
   content: "×";
   font-size: 21px;
 }
-#gifOptions {
+#animationOptions {
   display: grid;
   gap: 10px;
   margin-top: 10px;

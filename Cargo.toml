@@ -20,7 +20,7 @@ name = "titles"
 required-features = ["cli"]
 
 [features]
-graphics = ["dep:tiny-skia", "dep:fontdue"]
+graphics = ["dep:tiny-skia", "dep:rustybuzz", "dep:unicode-bidi", "dep:unicode-script"]
 default = ["cli"]
 cli = ["dep:clap", "dep:gif", "dep:png", "cycles", "graphics", "dep:serde"]
 cycles = ["import", "dep:anyhow", "dep:exr", "dep:tempfile"]
@@ -36,9 +36,11 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", features = ["HtmlCanvasElement","CanvasRenderingContext2d","ImageData"], optional = true }
 
 [dependencies]
+rustybuzz = { version = "0.20.1", optional = true }
+unicode-bidi = { version = "0.3", optional = true }
+unicode-script = { version = "0.5", optional = true }
 serde = {version="1", features=["derive"], optional=true}
 tiny-skia = { version = "0.12", optional = true }
-fontdue = { version = "0.9", optional = true }
 tempfile = { version = "3", optional = true }
 serde_json = { version = "1", optional = true }
 wgpu = { version = "30", default-features = false, features = ["std","dx12","metal","vulkan","wgsl"], optional = true }

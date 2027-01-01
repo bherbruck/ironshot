@@ -7,6 +7,7 @@ use super::{
     bvh::{Hit, Ray},
     dielectric::{self, Media},
     sampling::{self, Sample},
+    subsurface,
 };
 use crate::Material;
 use glam::Vec3;
@@ -26,12 +27,17 @@ struct Surface {
     view: Vec3,
     // The relative index is present only for the dielectric lobe.
     eta: Option<f32>,
+    diffuse_exit: bool,
 }
 
 impl Surface {
     fn response(&self, dir: Vec3) -> (Vec3, f32) {
         let m = &self.material;
         let n = self.normal;
+        if self.diffuse_exit {
+            let pdf = n.dot(dir).max(0.0) * std::f32::consts::FRAC_1_PI;
+            return (Vec3::splat(pdf), pdf);
+        }
         if let Some(eta) = self.eta {
             dielectric::reflection(m, n, self.view, dir, eta)
         } else {
@@ -41,9 +47,61 @@ impl Surface {
             )
         }
     }
+
+    fn scatter(&self, sample: Sample, dim: usize) -> Option<(Vec3, Vec3, f32)> {
+        if self.diffuse_exit {
+            let dir = subsurface::cosine(self.normal, sample.disk(dim));
+            let pdf = dir.dot(self.normal) * std::f32::consts::FRAC_1_PI;
+            return (pdf > 0.0).then_some((dir, Vec3::ONE, pdf));
+        }
+        sampling::scatter(&self.material, self.normal, self.view, sample, dim)
+    }
 }
 
 impl PreparedScene<'_> {
+    /// Choose between the retained local lobes and transport from another
+    /// surface point. One branch owns both direct and indirect estimates.
+    fn subsurface_vertex(
+        &self,
+        surface: &mut Surface,
+        instance: usize,
+        start: Vec3,
+        sample: Sample,
+        dim: usize,
+    ) -> Option<Vec3> {
+        let mat = surface.material;
+        let share = subsurface::share(&mat, surface.normal.dot(surface.view));
+        // Give local gloss at least one sample in five on average.
+        let probability = share * 0.8;
+        if sample.draw(dim) >= probability {
+            // The BRDF's transmission factor removes only diffuse energy.
+            // Refraction was already ruled out for this opaque surface.
+            surface.material.transmission = mat.subsurface;
+            surface.material.subsurface = 0.0;
+            return Some(Vec3::splat(1.0 / (1.0 - probability)));
+        }
+        let exit = self.walk(
+            instance,
+            start,
+            surface.geometric,
+            &mat,
+            sample.interior(dim),
+        )?;
+        surface.origin = exit.origin;
+        surface.geometric = exit.geometric;
+        surface.normal = exit.normal;
+        surface.view = exit.normal;
+        surface.diffuse_exit = true;
+        // Pigment is accounted for along the walk, so the exit is white.
+        surface.material = Material {
+            base_ior: 1.0,
+            roughness: 1.0,
+            albedo: Vec3::ONE,
+            ..Default::default()
+        };
+        Some(exit.gain * (share / probability))
+    }
+
     fn direct(
         &self,
         surface: &Surface,
@@ -64,7 +122,7 @@ impl PreparedScene<'_> {
                 return Vec3::ZERO;
             }
             // Directional sources have no competing BSDF sample.
-            if proposal.is_none() && surface.eta.is_none() {
+            if proposal.is_none() && surface.eta.is_none() && !surface.diffuse_exit {
                 let n = surface.normal;
                 return surface.material.brdf(n, surface.view, dir) * radiance * n.dot(dir);
             }
@@ -229,19 +287,45 @@ impl PreparedScene<'_> {
                 material.transmission = 0.0;
             }
             let eta = glass.then(|| media.eta(&material, hit.front_face));
-            let surface = Surface {
+            let mut surface = Surface {
                 material,
                 normal,
                 geometric: hit.normal,
                 origin,
                 view,
                 eta,
+                diffuse_exit: false,
             };
+            if material.subsurface > 0.0
+                && material.scattering > 0.0
+                && glass_fraction == 0.0
+                && material.metallic < 1.0
+                && hit.front_face
+            {
+                let Some(gain) =
+                    self.subsurface_vertex(&mut surface, hit.instance, p - offset, sample, dim)
+                else {
+                    break;
+                };
+                weight *= gain;
+            }
             let terminal = depth == self.settings.bounces;
             if let Some(map) = &self.caustics {
                 if glass_fraction == 0.0 && material.metallic < 1.0 && !media.inside() {
-                    sum +=
-                        weight * map.radiance(hit.instance, p, hit.normal, normal, view, &material);
+                    let point = if surface.diffuse_exit {
+                        surface.origin
+                    } else {
+                        p
+                    };
+                    sum += weight
+                        * map.radiance(
+                            hit.instance,
+                            point,
+                            surface.geometric,
+                            surface.normal,
+                            surface.view,
+                            &surface.material,
+                        );
                     chain = Some(0);
                 } else if !glass {
                     chain = None;
@@ -252,7 +336,12 @@ impl PreparedScene<'_> {
             }
             if terminal {
                 if !glass {
-                    sum += weight * lights.terminal(&material, normal, view);
+                    let mut local = surface.material;
+                    if local.transmission > 0.0 {
+                        local.albedo *= 1.0 - local.transmission;
+                        local.transmission = 0.0;
+                    }
+                    sum += weight * lights.terminal(&local, surface.normal, surface.view);
                 }
                 break;
             }
@@ -291,17 +380,15 @@ impl PreparedScene<'_> {
                     ray = Ray::new(origin, dir);
                 }
             } else {
-                let Some((dir, factor, pdf)) =
-                    sampling::scatter(&material, normal, view, sample, dim + 4)
-                else {
+                let Some((dir, factor, pdf)) = surface.scatter(sample, dim + 4) else {
                     break;
                 };
-                if dir.dot(hit.normal) <= 0.0 {
+                if dir.dot(surface.geometric) <= 0.0 {
                     break;
                 }
                 weight *= factor;
                 continuation = Some(pdf);
-                ray = Ray::new(origin, dir);
+                ray = Ray::new(surface.origin, dir);
             }
             if !weight.is_finite() || weight.max_element() <= 0.0 {
                 break;

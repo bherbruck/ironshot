@@ -170,8 +170,8 @@ test("still dimensions preserve the viewport aspect within the eight megapixel b
   assert.deepEqual([...size(600, 800, 1920)], [1440, 1920]);
 });
 
-test("GIF plans sample the full loop at every playback speed", () => {
-  const plan = runInNewContext(source + "\ngifPlan");
+test("movie and GIF plans sample the full loop at every playback speed", () => {
+  const plan = runInNewContext(source + "\nanimationPlan");
   const timeline = new Timeline(96, 24);
   for (const speed of [0.25, 0.5, 1, 2]) {
     timeline.setSpeed(speed, 0);

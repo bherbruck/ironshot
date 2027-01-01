@@ -3,12 +3,22 @@
 // slope values on polished surfaces survive f32 rounding.
 struct Lobe {
     basis: mat3x3f, view: vec3f, slopes: vec2f, f0: vec3f,
-    specular: f32, coat: f32,
+    specular: f32, coat: f32, coat_slope: f32,
 }
 struct Evaluation { value: vec3f, pdf: f32 }
 struct Scatter { direction: vec3f, weight: vec3f, pdf: f32 }
 
-fn lobe(m:Material,n:vec3f,view:vec3f,f0:vec3f)->Lobe {
+// A low-density scatter spreads a ray over a wide solid angle. Resolving
+// a narrow specular peak afterwards has high variance. Use a minimum GGX
+// slope on this suffix of the path, following Cycles' Filter Glossy model.
+// This trades caustic detail for convergence. Primary rays stay sharp.
+fn filter_slope(min_pdf:f32)->f32 {
+    let threshold=globals.studio.w;
+    if min_pdf>=threshold {return 0.;}
+    return 0.5*sqrt(1.-min_pdf/threshold);
+}
+
+fn lobe(m:Material,n:vec3f,view:vec3f,f0:vec3f,min_slope:f32)->Lobe {
     let axis = select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(n.y)>0.9);
     var x = normalize(cross(axis,n));
     let y = cross(n,m.axis.xyz);
@@ -20,11 +30,11 @@ fn lobe(m:Material,n:vec3f,view:vec3f,f0:vec3f)->Lobe {
     // Local half-vectors preserve the narrow GGX peak of polished glass.
     // Clamp only the slopes, after applying the anisotropic stretch.
     let alpha = m.emission.w*m.emission.w;
-    let stretch = max(vec2f(alpha/aspect,alpha*aspect),vec2f(0.0001));
+    let stretch = max(vec2f(alpha/aspect,alpha*aspect),vec2f(max(0.0001,min_slope)));
     let slopes = select(stretch,stretch.yx,m.axis.w<0.);
     let specular = clamp(max(m.albedo.w,peak(f0)),0.2,1.);
     let coat = m.surface.y*0.25;
-    return Lobe(basis,transpose(basis)*view,slopes,f0,specular,coat);
+    return Lobe(basis,transpose(basis)*view,slopes,f0,specular,coat,max(min_slope,slope(m.surface.z)));
 }
 
 fn visibility(dir:vec3f,alpha:vec2f)->f32 {
@@ -61,7 +71,7 @@ fn evaluate(m:Material,b:Lobe,l:vec3f)->Evaluation {
     var value=diffuse+fresnel*pdf_factor*visibility(l,b.slopes);
     var pdf=mix(l.z*INV_PI,0.5*pdf_factor,b.specular);
     if b.coat>0. {
-        let alpha=vec2f(slope(m.surface.z));
+        let alpha=vec2f(b.coat_slope);
         let term=distribution(h,alpha)*visibility(v,alpha);
         value=mix(value,vec3f(term*visibility(l,alpha)),coat_weight(m,edge));
         pdf=mix(pdf,0.5*term,b.coat);
@@ -86,7 +96,7 @@ fn scatter(m:Material,b:Lobe)->Scatter {
     let choice=random();
     var l=vec3f(disk,sqrt(max(0.,1.-dot(disk,disk))));
     if choice<b.coat+(1.-b.coat)*b.specular {
-        let alpha=select(b.slopes,vec2f(slope(m.surface.z)),choice<b.coat);
+        let alpha=select(b.slopes,vec2f(b.coat_slope),choice<b.coat);
         l=reflect(-b.view,visible_normal(b.view,alpha,disk));
     }
     let e=evaluate(m,b,l);

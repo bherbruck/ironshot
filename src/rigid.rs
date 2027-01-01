@@ -27,6 +27,8 @@
 //! ```
 
 mod collision;
+mod convex;
+pub use convex::HullId;
 mod dynamics;
 #[cfg(test)]
 mod tests;
@@ -38,6 +40,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RigidError {
+    #[error(
+        "expected a registered, convex, outward-wound closed hull centered at its volume centroid"
+    )]
+    Hull,
     #[error("invalid collider, material, pose, velocity or mass")]
     Body,
     #[error("invalid gravity, floor, tick rate or iteration count")]
@@ -58,6 +64,8 @@ pub enum RigidError {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
+    /// A collision mesh registered in this world using [`World::convex_shape`].
+    Convex(HullId),
     Sphere {
         radius: f32,
     },
@@ -154,6 +162,7 @@ impl Body {
 
     fn validate(self) -> Result<(), RigidError> {
         let extents = match self.shape {
+            Shape::Convex(_) => Vec3::ONE,
             Shape::Sphere { radius } => Vec3::splat(radius),
             Shape::Box { half } => half,
         };
@@ -164,6 +173,7 @@ impl Body {
             || !extents.is_finite()
             || extents.min_element() <= 0.
             || (self.mass > 0.
+                && !matches!(self.shape, Shape::Convex(_))
                 && (!self.inertia().recip().is_finite()
                     || !self.inertia().is_finite()
                     || !self.mass.recip().is_finite()))
@@ -175,6 +185,7 @@ impl Body {
 
     fn inertia(self) -> Vec3 {
         match self.shape {
+            Shape::Convex(_) => unreachable!("hulls use their full inertia tensor"),
             Shape::Sphere { radius } => Vec3::splat(0.4 * self.mass * radius * radius),
             Shape::Box { half } => {
                 let h = half * half;
@@ -226,6 +237,7 @@ pub struct World {
     bodies: Vec<Body>,
     bindings: Vec<Binding>,
     impulses: Vec<Impulse>,
+    hulls: Vec<std::sync::Arc<convex::Hull>>,
 }
 
 impl Default for World {
@@ -238,6 +250,7 @@ impl Default for World {
             bodies: Vec::new(),
             bindings: Vec::new(),
             impulses: Vec::new(),
+            hulls: Vec::new(),
         }
     }
 }
@@ -247,6 +260,15 @@ const NANOS: u128 = 1_000_000_000;
 impl World {
     pub fn add_body(&mut self, body: Body) -> Result<usize, RigidError> {
         body.validate()?;
+        if let Shape::Convex(id) = body.shape {
+            let hull = self.hulls.get(id.0).ok_or(RigidError::Hull)?;
+            if body.mass > 0.
+                && (!(hull.inertia * body.mass).is_finite()
+                    || !(hull.inverse * body.mass.recip()).is_finite())
+            {
+                return Err(RigidError::Body);
+            }
+        }
         let id = self.bodies.len();
         self.bodies.push(body);
         Ok(id)

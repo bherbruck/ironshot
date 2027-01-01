@@ -72,3 +72,9 @@ For native GPU readback, call `GpuPathTracer::render_progressive` repeatedly. Fo
 Implement [Renderer](../src/renderer.rs) in your own crate. Use `frame.planes_mut()` to fill all requested planes, or `frame.replace_rgba(bytes)?` for an sRGB-only image. The latter clears picks and decodes display RGB into the optional linear buffer. Supply true scene radiance via the planes for HDR or shutter accumulation. Use `RenderError::Backend` to preserve a backend-specific error.
 
 The [renderer tests](../tests/renderer.rs) exercise a third-party implementation. The [GPU tests](../tests/gpu.rs) check CPU agreement on interior pixels and multi-view command recording. Small differences near edges, highlights and half-float limits are expected.
+
+## GPU exports and repeatability
+
+For native headless rendering, `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12` selects an API when supported by the driver. On Windows, DirectX 12 tracing needs the modern shader compiler. Make `dxcompiler.dll` and `dxil.dll` from the Windows SDK available on PATH and set `WGPU_DX12_COMPILER=dxc`. Vulkan is the tested default on the development RTX 4090. Hosts may supply an existing device instead.
+
+The compute tracer divides large outputs into horizontal bands of workgroups. Each invocation owns the sample sum for one pixel for up to 128 paths. For larger requests it accumulates in chunks. This avoids repeatedly loading and storing a pixel across dozens of four-path dispatches during a typical final render. The GPU test `repeated_banded_frames_are_identical` checks a non-aligned viewport across repeated frames. Use a fixed seed and identical device, driver and render settings when comparing results. Temporal denoising intentionally depends on preceding frames. Different backends and progressive sample schedules can round differently.

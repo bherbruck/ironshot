@@ -22,7 +22,17 @@ struct Project {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Landmark {
+    point: [f32; 3],
+    /// Normalized top-left coordinates at the two ends of the shot.
+    uv: [[f32; 2]; 2],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Spec {
+    #[serde(default)]
+    pins: Vec<Landmark>,
     start: u32,
     end: u32,
     input: Option<PathBuf>,
@@ -78,6 +88,10 @@ impl Edit {
                     s.start < s.end && s.end <= 1_000_000,
                     "invalid start or end at shot {}",
                     sources.len()
+                );
+                ensure!(
+                    matches!(s.pins.len(), 0 | 1 | 4..),
+                    "use one pin for pan or at least four for perspective tracking"
                 );
                 end = end.max(s.end);
                 let mut local = args.clone();
@@ -183,7 +197,7 @@ impl Edit {
 }
 
 impl Source {
-    fn pose(&mut self, position: Duration) -> Result<Camera> {
+    fn pose(&mut self, position: Duration, size: [u32; 2]) -> Result<Camera> {
         let t = position.div_duration_f32(self.duration).clamp(0., 1.);
         let interp = |[a, b]: [f32; 2]| a + (b - a) * t;
         if let Some(clip) = &self.shot.motion {
@@ -200,6 +214,28 @@ impl Source {
             Projection::Perspective { fov_y } => *fov_y = 2. * ((0.5 * *fov_y).tan() / zoom).atan(),
             Projection::Orthographic { height } => *height /= zoom,
         }
+        if !self.spec.pins.is_empty() {
+            use ironshot::{
+                glam::Vec2,
+                tracking::{Pin, solve},
+            };
+            let pins: Vec<_> = self
+                .spec
+                .pins
+                .iter()
+                .map(|p| Pin {
+                    point: p.point.into(),
+                    uv: Vec2::from(p.uv[0]).lerp(p.uv[1].into(), t),
+                })
+                .collect();
+            camera = if let [pin] = pins.as_slice() {
+                camera
+                    .pin_subject(pin.point, size[0] as f32 / size[1] as f32, pin.uv)
+                    .context("subject pin is behind the camera")?
+            } else {
+                solve(camera,size,&pins).context("camera solve needs a perspective lens and four agreeing non-collinear points")?.camera
+            };
+        }
         ensure!(camera.is_valid(), "invalid animated camera");
         Ok(camera)
     }
@@ -214,7 +250,7 @@ impl Source {
     ) -> Result<Frame> {
         let mut frame = Frame::new(w, h)?;
         frame.enable_linear();
-        let camera = self.pose(position)?;
+        let camera = self.pose(position, [w, h])?;
         let scene = &self.shot.scene;
         scene.validate()?;
         if let Backend::Cycles(worker) = renderer {
