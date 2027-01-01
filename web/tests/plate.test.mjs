@@ -218,6 +218,108 @@ test("independent NTSC sequence and plate clocks survive a fast reverse trim", (
   );
 });
 
+function childPlate(rate = [24000, 1001], length = 30) {
+  const plate = new PlateClip(PlateAsset.solid([0, 0, 0, 0]), { rate, length });
+  const sequence = new ShotSequence([{ ...shot, plate, last: length - 1 }], rate, {
+    size: [640, 360],
+  });
+  return PlateAsset.composition("detail", sequence);
+}
+
+test("a live composition samples its own cadence and exports a child reference without bytes", () => {
+  const asset = childPlate();
+  assert.ok(asset instanceof PlateAsset && asset.video);
+  assert.deepEqual([asset.width, asset.height, asset.bytes.length], [640, 360, 0]);
+  assert.equal(asset.duration, (30 * 1001) / 24000);
+  const rate = [30000, 1001];
+  const plate = new PlateClip(asset, { rate, length: 38, plate_fps: 60 });
+  assert.equal(plate.plateClock, asset.sequence.clock);
+  assert.equal(plate.maxFrame, 37);
+  for (let i = 0; i < 38; i++) {
+    const index = Math.floor((4 * i) / 5);
+    assert.equal(plate.compositionFrame(i), index);
+    assert.equal(plate.frameTime(i), asset.sequence.clock.seconds(index));
+  }
+  const plate_clock = { first: 35, speed: [-5, 4], rate };
+  const reverse = new PlateClip(asset, { fps: 24, length: 29, plate_clock });
+  for (let i = 0; i < 29; i++) assert.equal(reverse.compositionFrame(i), 28 - i);
+  const native = reverse.film(
+    { shot: { ...shot, last: 28 }, length: 29 },
+    reverse.clock,
+    assert.fail,
+  );
+  assert.equal(native.composition, "detail");
+  assert.deepEqual(native.plate_clock, plate_clock);
+  assert.deepEqual([...native.plate_rate], [24000, 1001]);
+  for (const key of ["plate", "solid", "plate_files", "generator", "offset"])
+    assert.ok(!(key in native));
+  const freeze = new PlateClip(asset, {
+    ...base,
+    plate_clock: { ...plate_clock, speed: [0, 1] },
+  });
+  assert.equal(freeze.compositionFrame(47), 28);
+});
+
+test("composition offsets, exclusive-end holds and retimed remap keys select child frames", () => {
+  const asset = childPlate([12, 1], 24);
+  const clip = new PlateClip(asset, { ...base, offset: 0.25, length: 42 });
+  assert.equal(clip.compositionFrame(0), 3);
+  assert.equal(clip.compositionFrame(41), 23);
+  assert.throws(() => clip.validate({ first: 0, last: 42 }), /exceeds composition/);
+  // One nanosecond is added before native child lookup. The final picture
+  // still belongs to the child if two nanoseconds remain before its end.
+  const boundary = new PlateClip(asset, { ...base, offset: 0.249999998 });
+  assert.equal(boundary.maxFrame, 42);
+  assert.equal(boundary.compositionFrame(42), 23);
+  const keyed = new PlateClip(asset, {
+    ...base,
+    keys: [
+      [0, 1],
+      [12, 1],
+      [24, 0],
+      [48, 0.5],
+    ],
+  });
+  assert.equal(keyed.compositionFrame(0), 23);
+  assert.equal(keyed.compositionFrame(18), 12);
+  assert.equal(keyed.compositionFrame(36), 6);
+  const edit = { ...shot, first: 4, last: 26, rate: -2 };
+  const spec = keyed.film({ shot: edit, length: 12 }, keyed.clock, assert.fail);
+  const restored = new PlateClip(asset, { ...spec, length: 12, fps: 24 });
+  for (let i = 0; i < 12; i++)
+    assert.equal(restored.compositionFrame(i), keyed.compositionFrame(26 - 2 * i));
+});
+
+test("composition validation catches nested children, invalid clocks and out-of-range frames", () => {
+  const asset = childPlate([24, 1], 48);
+  const plate_clock = { first: 0, speed: [1, 1], rate: [24, 1] };
+  for (const patch of [
+    { plate_clock, offset: 0.5 },
+    { plate_clock: { ...plate_clock, first: 1 } },
+    { plate_clock: { ...plate_clock, speed: [-1, 2] } },
+    { plate_clock: { ...plate_clock, pictures: true } },
+    { plate_rate: [0, 1] },
+    { composition: "wrong" },
+  ])
+    assert.throws(() => new PlateClip(asset, { ...base, ...patch }));
+  const plate = new PlateClip(asset, {
+    ...base,
+    plate_keys: [
+      [0, 0],
+      [12, 2],
+      [48, 0],
+    ],
+  });
+  assert.throws(() => plate.validate(shot), /exceeds composition/);
+  assert.throws(() => PlateAsset.composition("empty", new ShotSequence()), /nonempty/);
+  assert.throws(() => PlateAsset.composition(" ", asset.sequence), /identifier/);
+  const nested = new ShotSequence([{ ...shot, plate: new PlateClip(asset, base) }], 24, {
+    size: [320, 180],
+    compositions: { detail: asset.sequence },
+  });
+  assert.throws(() => PlateAsset.composition("outer", nested), /one level/);
+});
+
 test("v4 retains independent plate rates, signed clocks and source seconds", async () => {
   const a = {
     plate: "test.png",
@@ -474,4 +576,141 @@ test("superseded decodes are released before they can paint stale pixels", async
   assert.equal(await result, undefined);
   assert.equal(closed, 1);
   pool.clear();
+});
+
+test("v6 shares child media and resources and preserves edits at independent rates", async () => {
+  const doc = {
+    rate: [30000, 1001],
+    compositions: {
+      detail: {
+        rate: [24000, 1001],
+        size: [640, 360],
+        markers: { cue: 7 },
+        shutter_samples: 1,
+        shutter_deg: 180,
+        luts: { soft: "look.cube" },
+        tracks: [[{ start: 0, end: 48, plate: "test.png", effects: [{ type: "grade", stops: 1 }] }]],
+      },
+    },
+    luts: { grade: "look.cube" },
+    tracks: [
+      [{ start: 0, end: 40, plate: "test.png" }],
+      [{ start: 0, end: 40, composition: "detail" }],
+      [{ start: 6, end: 24, composition: "detail" }],
+    ],
+  };
+  const cube = Uint8Array.of(65, 123, 10);
+  const loaded = await FilmProject.read(
+    [
+      { name: "edit.json", size: 1000, text: async () => JSON.stringify(doc) },
+      { name: "test.png", size: still.bytes.length, arrayBuffer: async () => still.bytes },
+      { name: "look.cube", size: cube.length, arrayBuffer: async () => cube },
+    ],
+    output,
+  );
+  const { items, meta, clock } = loaded.sequence;
+  const edited = new ShotSequence(
+    [items[0], { ...items[1], first: 3, rate: -1, opacity: 0.75 }, items[2]],
+    clock,
+    meta,
+  );
+  const edit = { ...loaded.edit, selected: 1, frame: 9 };
+  const file = ViewerProject.packSequence(loaded, edited, edit);
+  const data = Buffer.from(await file.arrayBuffer());
+  assert.equal(data.readUInt32LE(8), 6);
+  assert.equal(data.readUInt32LE(28), 0);
+  assert.equal(data.readUInt32LE(32), still.bytes.length);
+  assert.equal(data.readUInt32LE(36), cube.length);
+  const restored = await ViewerProject.unpack(file);
+  assert.equal(restored.soundtrack, undefined);
+  assert.equal(restored.edit.selected, 1);
+  assert.equal(restored.edit.frame, 9);
+  const root = restored.sequence;
+  const child = root.meta.compositions.detail;
+  assert.equal(child.clock.toString(), "24000/1001");
+  assert.equal(child.meta.markers.cue, 7);
+  assert.equal(child.meta.shutter_deg, 180);
+  assert.equal(child.meta.resources[0].bytes, root.meta.resources[0].bytes);
+  assert.equal(child.items[0].plate.asset, root.items[0].plate.asset);
+  assert.equal(child.items[0].plate.settings.effects[0].stops, 1);
+  assert.equal(root.items[1].plate.asset.sequence, child);
+  assert.equal(root.items[2].plate.asset.sequence, child);
+  assert.equal(root.sample(9).layers[1].opacity, 0.75);
+  for (let i = 0; i < 37; i++) {
+    const layer = root.sample(i).layers[1];
+    assert.equal(layer.shot.plate.compositionFrame(layer.frame), Math.floor(((39 - i) * 4) / 5));
+  }
+  const again = ViewerProject.packSequence(restored, root, restored.edit);
+  assert.deepEqual(Buffer.from(await again.arrayBuffer()), data);
+});
+
+test("v6 rejects dangling and nested references even with a valid checksum", async () => {
+  const child = childPlate();
+  const plate = new PlateClip(child, { fps: 24, length: 20 });
+  const comps = { detail: child.sequence };
+  const sequence = new ShotSequence([{ ...shot, plate, last: 19 }], 24, { compositions: comps });
+  const loaded = await FilmProject.read(
+    [{ name: "in.json", size: 100, text: async () => '{"tracks":[[{"start":0,"end":24}]]}' }],
+    output,
+  );
+  const file = ViewerProject.packSequence(loaded, sequence, loaded.edit);
+  assert.equal((await ViewerProject.unpack(file)).sequence.length, 20);
+  const header = Buffer.from(await file.slice(0, 40).arrayBuffer());
+  const json = await file.slice(40).text();
+  for (const change of [
+    (m) => (m.shots[0].plate.composition = "constructor"),
+    (m) => (m.shots[0].plate.asset = 0),
+    (m) => (m.edit.film.compositions.detail.film.compositions = {}),
+    (m) => (m.edit.film.compositions.detail.shots = m.shots),
+    (m) => (m.edit.film.compositions.detail.shots = [{ ...shot, project: m.source }]),
+    (m) => (m.edit.film.compositions.detail.film.resources = [{ name: "font.ttf", asset: 0 }]),
+  ]) {
+    const manifest = JSON.parse(json);
+    change(manifest);
+    const bytes = Buffer.from(JSON.stringify(manifest));
+    header.writeUInt32LE(bytes.length, 12);
+    header.writeUInt32LE(ViewerProject.checksum([bytes]), 24);
+    await assert.rejects(
+      ViewerProject.unpack(new Blob([header, bytes])),
+      /reference|composition|asset/,
+    );
+  }
+});
+
+test("child limits cover total canvases, shared files, IDs and simultaneous float results", () => {
+  const asset = childPlate();
+  const item = { ...shot, last: 19, plate: new PlateClip(asset, { fps: 24, length: 20 }) };
+  const child = asset.sequence;
+  const build = (compositions) => new ShotSequence([item], 24, { compositions });
+  assert.throws(() => build({}), /composition/);
+  assert.throws(() => build({ detail: childPlate().sequence }), /mismatched/);
+  assert.throws(() => build({ detail: child, "bad path": child }), /identifier/);
+  assert.throws(() => build({ detail: child, a: child, b: child, c: child, d: child }), /four/);
+  const full = new ShotSequence(child.items, child.clock, { size: [3840, 2160] });
+  assert.throws(() => build({ detail: child, full }), /canvas/);
+  const big = new PlateClip(PlateAsset.composition("full", full), { fps: 24, length: 20 });
+  assert.throws(
+    () =>
+      new ShotSequence(
+        [{ ...item, plate: big }, { ...item, plate: big, track: 1 }],
+        24,
+        { compositions: { full } },
+      ),
+    /128 MiB/,
+  );
+  const resources = Array.from({ length: 256 }, (_, i) => ({
+    name: i + ".cube",
+    bytes: Uint8Array.of(i),
+  }));
+  const other = new ShotSequence(child.items, child.clock, { size: [16, 16], resources });
+  const meta = { compositions: { detail: child, other } };
+  assert.doesNotThrow(() => new ShotSequence([item], 24, { ...meta, resources }));
+  assert.throws(
+    () =>
+      new ShotSequence([item], 24, {
+        ...meta,
+        resources: [{ name: "extra.cube", bytes: Uint8Array.of(1) }],
+      }),
+    /256/,
+  );
 });

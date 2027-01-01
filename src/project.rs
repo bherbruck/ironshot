@@ -322,13 +322,15 @@ impl Edit {
         let mut failure = None;
         let previous = std::mem::take(&mut self.active_plates);
         let (width, height) = (target.width(), target.height());
-        let frame = time.as_secs_f64() * self.rate.as_f64();
+        // Frame timestamps are rounded down to whole nanoseconds. Converting
+        // one back to frames can leave a hold curve just before its key.
+        // Keep the frame index exact and convert only the signed shutter
+        // offset, using the same interval as Shutter::samples.
+        let center = self.rate.time(index);
+        let phase = time.abs_diff(center).div_duration_f64(self.rate.time(1));
+        let frame = index as f64 + if time < center { -phase } else { phase };
         let mut coverage = std::collections::BTreeMap::new();
-        let now = if self.frame_locked {
-            self.rate.time(index)
-        } else {
-            time
-        };
+        let now = if self.frame_locked { center } else { time };
         let status = self.timeline.composite_grouped(
             now,
             target,
@@ -340,7 +342,7 @@ impl Edit {
                     Source::Scene(scene) => scene.render(
                         renderer,
                         position,
-                        time.as_secs_f64() * self.rate.as_f64(),
+                        frame,
                         [width, height],
                         seed,
                         self.denoiser.as_mut(),
@@ -602,14 +604,7 @@ impl SceneSource {
         if self.spec.turntable {
             camera = camera.orbit(std::f32::consts::TAU * t.rem_euclid(1.), 0.);
         }
-        // FrameRate truncates to whole nanoseconds. Snap exact frame seeks
-        // before looking up held projection changes, without rounding shutter taps.
         let frame = output_frame - f64::from(self.spec.start);
-        let frame = if (frame - frame.round()).abs() < 1e-6 {
-            frame.round()
-        } else {
-            frame
-        };
         if let Some(key) = motion::sample(&self.spec.camera_keys, frame) {
             camera = key.apply(
                 camera,

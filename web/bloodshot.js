@@ -91,11 +91,27 @@ class Bloodshot {
     return { solid: PlateAsset.color(value.color ?? "#ffffff") };
   }
 
-  static #sources(media) {
+  static #canvas(size) {
+    if (
+      !Array.isArray(size) ||
+      size.length !== 2 ||
+      !size.every((n) => Number.isInteger(n) && n >= 16 && n <= 7680 && n % 2 === 0) ||
+      size[0] * size[1] > 33554432
+    )
+      throw Error("Use even Bloodshot canvas dimensions from 16 to 7680, up to 32 megapixels.");
+    return size[0] * size[1];
+  }
+
+  static async #sources(media, pool, child) {
     const sources = new Map(),
-      luts = new Map();
+      luts = new Map(),
+      compositions = new Map(),
+      childPools = new Map(),
+      names = new Map(),
+      warnings = new Set();
     const sizes = new Map();
-    let embedded = 0;
+    let embedded = 0,
+      pixels = 0;
     for (const [id, spec] of Object.entries(media)) {
       this.#id(id);
       if (typeof spec === "string" && /\.cube$/i.test(spec)) {
@@ -103,6 +119,29 @@ class Bloodshot {
         continue;
       }
       try {
+        if (spec?.type === "comp") {
+          if (child) throw Error("Only one level of linked compositions is supported.");
+          this.#fields(spec, ["type", "path"], "composition");
+          if (typeof spec.path !== "string" || !spec.path.trim())
+            throw Error("A linked composition needs a local project path.");
+          if (compositions.size >= 4) throw Error("Choose at most four linked compositions.");
+          const childPool = await pool.child(spec.path);
+          const raw = await childPool.manifest();
+          if (raw?.version !== 1)
+            throw Error("A linked composition must be a Bloodshot v1 project.");
+          pixels += this.#canvas(raw.size);
+          if (pixels > 3840 * 2160)
+            throw Error("Linked compositions exceed 8,294,400 canvas pixels in total.");
+          // Files with the same basename in separate child folders must
+          // resolve relative to the project that references each one.
+          const linked = await this.read(raw, childPool, true);
+          childPools.set(id, childPool);
+          compositions.set(id, linked.film);
+          sources.set(id, { composition: id, plate_rate: linked.film.rate });
+          for (const [shot, name] of linked.names) names.set(shot, name);
+          if (linked.warning) warnings.add(linked.warning);
+          continue;
+        }
         let value = spec;
         if (spec?.type === "text" && Object.hasOwn(spec, "text_path")) {
           const name = spec.text_path;
@@ -125,7 +164,23 @@ class Bloodshot {
         throw Error("Media " + id + ". " + e.message);
       }
     }
-    return { sources, luts };
+    return { sources, luts, compositions, childPools, names, warnings };
+  }
+
+  static #compositionRange(shot, film, duration) {
+    // The source offset and speed use parent frames. Both endpoints must
+    // resolve to an available child frame, including reverse and holds.
+    const mapping = new PlateClock(shot.plate_clock, duration);
+    const count = Math.max(...film.tracks.map((row) => row.at(-1).end));
+    const last = shot.plate_clock.speed[0] < 0 ? 0 : duration - 1;
+    if (PlateClock.frameAt(mapping.time(last), FrameRate.read(film)) >= count)
+      throw Error(
+        "The source range exceeds composition " +
+          shot.composition +
+          " (" +
+          count +
+          " child frames).",
+      );
   }
 
   static #blend(mode) {
@@ -299,7 +354,7 @@ class Bloodshot {
     );
   }
 
-  static async read(input, pool) {
+  static async read(input, pool, child = false) {
     this.#fields(
       input,
       [
@@ -318,13 +373,7 @@ class Bloodshot {
     );
     if (input.version !== 1) throw Error("Expected a Bloodshot version 1 project.");
     const { size, media, clips, groups = {}, events = [], markers = {} } = input;
-    if (
-      !Array.isArray(size) ||
-      size.length !== 2 ||
-      !size.every((n) => Number.isInteger(n) && n >= 16 && n <= 7680 && n % 2 === 0) ||
-      size[0] * size[1] > 33554432
-    )
-      throw Error("Use even Bloodshot canvas dimensions from 16 to 7680, up to 32 megapixels.");
+    this.#canvas(size);
     if (!Array.isArray(events) || events.length)
       throw Error("Bloodshot events cannot be imported in the browser.");
     const owners = this.#groups(groups, size);
@@ -347,11 +396,14 @@ class Bloodshot {
       throw Error("Choose a Bloodshot edit with 1 to 64 clips.");
     const clock = FrameRate.read({ rate: this.fraction(input.rate) });
     const rate = [clock.n, clock.d];
-    const { sources, luts } = this.#sources(media);
+    const { sources, luts, compositions, childPools, names, warnings } = await this.#sources(
+      media,
+      pool,
+      child,
+    );
     const ids = new Map(),
       tracks = new Map(),
       sound = new Map(),
-      names = new Map(),
       waves = new Map();
     let previous,
       length = 0,
@@ -435,6 +487,8 @@ class Bloodshot {
         if (![c.audio, c.video].every((v) => v == null || typeof v === "boolean"))
           throw Error("Use boolean audio and video flags.");
         const byPicture = c.clock === "pictures" && asset.plate_files && n === d;
+        if (c.clock === "pictures" && asset.composition)
+          throw Error("Use the parent time clock for a linked composition.");
         if (c.clock != null && c.clock !== "time" && !byPicture)
           throw Error("Picture-index clocks require native rendering. Use time-based media.");
         if (
@@ -504,15 +558,17 @@ class Bloodshot {
           shot.plate_rect = c.rect.map((x, i) => x / size[i % 2]);
         }
         const plate = asset.plate ? await pool.plate(asset.plate) : null;
-        if (asset.plate_files || asset.generator) {
+        if (asset.plate_files || asset.generator || asset.composition) {
           if (n <= 0 && c.audio !== false) throw Error("Reverse or freeze requires audio:false.");
           if (n < 0 && BigInt(first) * BigInt(d) + BigInt(duration - 1) * BigInt(n) < 0n)
             throw Error("The reverse source range reaches before frame zero.");
           shot.plate_clock = { first, speed: [n, d], rate: byPicture ? asset.plate_rate : rate };
+          if (asset.composition)
+            this.#compositionRange(shot, compositions.get(asset.composition), duration);
         } else if (n <= 0 && (!plate?.video || c.audio !== false))
           throw Error("Reverse or freeze needs moving pictures with audio:false.");
         if (plate?.video) {
-          if (c.audio === true || (gain_db !== 0 && c.audio !== false))
+          if (!child && (c.audio === true || (gain_db !== 0 && c.audio !== false)))
             throw Error(
               "Embedded movie audio requires native rendering. Use audio:false and add a separate WAV.",
             );
@@ -551,9 +607,22 @@ class Bloodshot {
       frame_locked: true,
       tone_map: "clip",
       tracks: [...tracks.values()],
-      sound: [...sound.values()],
       markers: this.#markers(markers, ids),
     };
+    if (child) {
+      // The parent owns the mix. The transparent tail above still extends
+      // the child's picture range through its last audio-only frame.
+      if (sound.size || muted)
+        warnings.add("Linked compositions use picture only. Add sound to the parent film.");
+      if (input.shutter_samples != null) {
+        film.shutter_samples = input.shutter_samples;
+        film.shutter_deg = input.shutter_deg;
+      }
+    } else {
+      film.sound = [...sound.values()];
+      if (muted) warnings.add("Movie audio stays muted. Add separate WAV clips for sound.");
+    }
+    if (compositions.size) film.compositions = Object.fromEntries(compositions);
     if (owners.size) {
       film.groups = Object.fromEntries(
         Object.entries(groups).map(([id, group]) => [
@@ -567,7 +636,8 @@ class Bloodshot {
     return {
       film,
       names,
-      warning: muted ? "Movie audio stays muted. Add separate WAV clips for sound." : "",
+      warning: [...warnings].join(" "),
+      childPools,
     };
   }
 }

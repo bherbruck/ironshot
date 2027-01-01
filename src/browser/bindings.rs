@@ -278,6 +278,12 @@ pub struct LinearPlate {
     image: super::montage::linear::Image,
 }
 impl LinearPlate {
+    pub(crate) fn from_frame(frame: Frame) -> Result<Self, JsValue> {
+        Ok(Self {
+            image: super::montage::linear::Image::from_frame(frame)?,
+        })
+    }
+
     pub(crate) fn pixels(&self) -> (usize, &[[f32; 4]]) {
         (self.image.width, &self.image.pixels)
     }

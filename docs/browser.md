@@ -141,13 +141,15 @@ The browser accepts local PNG, JPEG, Radiance HDR, flat EXR, browser-decodable W
 
 Import [generated media](bloodshot-generators.md), [text and paths](bloodshot-text.md), [isolated groups and mattes](groups.md), [transform curves](plate-transform.md), [blend modes](blend-modes.md) and [effects](bloodshot-effects.md) including light wrap and Cube LUTs. Select any referenced TTF, OTF and Cube files with the film. The viewer embeds [DejaVu fonts](browser-fonts.md) for symbolic font names. The saved project carries external font and LUT bytes in its version 5 resource section. For the native CLI, **Film + assets ZIP** includes these files.
 
-Embedded movie sound stays muted. Add a separate WAV track for preview and Opus export. Explicit embedded audio, picture-indexed movies, linked compositions, speed ramps, gain curves and multiple shutter samples require the [native importer](bloodshot.md). The browser reports unsupported fields during import.
+Open [linked compositions](browser-compositions.md) with the parent and child files together. In a linked shot, choose **Edit composition** to work on its timeline. The portable project stores child tracks and their shared media in version 6.
+
+Embedded movie sound stays muted. Add a separate WAV track for preview and Opus export. Explicit embedded audio, picture-indexed movies, speed ramps, gain curves and multiple shutter samples require the [native importer](bloodshot.md). The browser reports unsupported fields during import.
 
 ## Exchange films with the native CLI
 
 Open **Studio → Film JSON · Bloodshot v1** and choose **Open film**. Select the JSON, local models, plates and WAV files together. You can also drop those files onto the viewer. Try [showreel.json](../examples/showreel.json) on its own for a three-shot edit with camera motion and a dissolve.
 
-For models in subdirectories, **Open folder** resolves paths relative to the JSON within the selected directory. Select a folder containing one film JSON. In browsers without directory selection, select the JSON and all referenced models together by filename. Duplicate names require a directory selection. The viewer reads only selected local files and never fetches a URL. Embed glTF buffers and textures in each model. A missing file, unsupported edit or model error leaves the current project open.
+For models in subdirectories, **Open folder** resolves paths relative to the JSON within the selected directory. Select a folder containing one parent film JSON and only its linked child JSON files. In browsers without directory selection, select the JSON and all referenced models together by filename. Duplicate names require a directory selection. The viewer reads only selected local files and never fetches a URL. Embed glTF buffers and textures in each model. A missing file, unsupported edit or model error leaves the current project open.
 
 **Save JSON** writes `film.json` for the [native renderer](film.md). When a sequence exists the whole sequence is exported, even when editing its source. With no sequence the active source becomes one shot. Place the JSON beside the original model files, or choose **Film + assets ZIP** to include them. The ZIP uses a flat directory, shares identical asset references and renames duplicate filenames. Extract the archive before loading it. In the extracted directory, render a frame or animation with these commands.
 

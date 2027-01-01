@@ -103,6 +103,47 @@ fn rational_child_clock_reverses_and_freezes_across_cuts() {
     );
 }
 #[test]
+fn held_transforms_switch_on_the_authored_child_and_parent_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // At 24 fps neither frame 1 nor frame 2 starts on a whole nanosecond.
+    let mut tile = json!({
+        "version":1, "rate":"24", "size":[32,16],
+        "media":{"ink":{"type":"solid","color":"#FFFFFF80"}},
+        "clips":[{"id":"ink","src":"ink","track":0,"at":0,"in":0,"duration":4,
+            "rect":[2,2,8,8],
+            "transform":{"tx":[{"at":0,"value":0,"ease":"hold"},{"at":1,"value":20}]}}]
+    });
+    let mut edit = json!({
+        "version":1, "rate":"24", "size":[32,32],
+        "media":{"tile":{"type":"comp","path":"tile.json"}},
+        "clips":[{"id":"tile","src":"tile","track":0,"at":0,"in":0,"duration":4,
+            "rect":[0,0,32,16],
+            "transform":{"ty":[{"at":0,"value":0,"ease":"hold"},{"at":2,"value":16}]}}]
+    });
+    let coverage = |index| {
+        let image = frame(root, "master.json", index);
+        [(5, 5), (25, 5), (25, 21)].map(|(x, y)| image.get_pixel(x, y)[3])
+    };
+    save(root, "tile.json", &tile);
+    save(root, "master.json", &edit);
+    assert_eq!(coverage(0), [128, 0, 0]);
+    assert_eq!(coverage(1), [0, 128, 0]);
+    assert_eq!(coverage(2), [0, 0, 128]);
+
+    // Each shutter straddles its own cut. Only the early tap sees the
+    // previous position. The center and late taps see the new position.
+    for doc in [&mut tile, &mut edit] {
+        doc["shutter_deg"] = json!(360);
+        doc["shutter_samples"] = json!(3);
+    }
+    save(root, "tile.json", &tile);
+    save(root, "master.json", &edit);
+    assert_eq!(coverage(1), [43, 85, 0]);
+    assert_eq!(coverage(2), [0, 43, 85]);
+}
+
+#[test]
 fn conversion_and_packaging_embed_child_and_rebase_its_local_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

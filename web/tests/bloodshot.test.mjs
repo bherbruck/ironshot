@@ -6,10 +6,11 @@ import { runInNewContext } from "node:vm";
 const source = ["timeline", "audio", "plate", "sequence", "bloodshot", "film"]
   .map((name) => readFileSync(new URL("../" + name + ".js", import.meta.url), "utf8"))
   .join("\n");
-const { Bloodshot, FilmProject, ViewerProject, PlateAsset } = runInNewContext(
-  source + "\n({Bloodshot,FilmProject,ViewerProject,PlateAsset})",
-  { Blob, TextEncoder, TextDecoder },
-);
+const { Bloodshot, FilmProject, ViewerProject, PlateAsset, PlateClock, FrameRate } =
+  runInNewContext(
+    source + "\n({Bloodshot,FilmProject,ViewerProject,PlateAsset,PlateClock,FrameRate})",
+    { Blob, TextEncoder, TextDecoder },
+  );
 // The browser integration test exercises real decoders. Node uses the
 // original media bytes but stands in for the browser's metadata callback.
 PlateAsset.prototype.decoder = async function () {
@@ -108,6 +109,172 @@ const clip = (id, src, track, patch = {}) => ({
   duration: 12,
   ...patch,
 });
+function compositionFrames(shot) {
+  const length = shot.end - shot.start;
+  const mapping = new PlateClock(shot.plate_clock, length);
+  const clock = FrameRate.from(shot.plate_rate);
+  return Array.from({ length }, (_, i) => Math.round(mapping.sample(i, clock, 0) * clock.fps));
+}
+
+test("motion.json resolves each child once, retaining local filenames, shot identities and clocks", async () => {
+  const input = JSON.parse(example("motion.json"));
+  const opened = new Map(),
+    assets = [];
+  const root = {
+    async child(path) {
+      assert.ok(!opened.has(path), "read each linked film once");
+      const pool = {
+        async manifest() {
+          return JSON.parse(example(path));
+        },
+        async plate(name) {
+          assets.push([path, name]);
+          return PlateAsset.open(name, example(name));
+        },
+      };
+      opened.set(path, pool);
+      return pool;
+    },
+  };
+  const { film, names, warning, childPools } = await Bloodshot.read(input, root);
+  assert.equal(warning, "");
+  assert.deepEqual(assets, [
+    ["assembly.json", "coupling.mp4"],
+    ["alloy.json", "openpbr.png"],
+    ["fan.json", "airflow.mp4"],
+  ]);
+  assert.equal(childPools.size, 3);
+  assert.deepEqual(plain(film.markers), { assembly: 0, alloy: 48, fan: 96 });
+  for (const id of ["assembly", "alloy", "fan"]) {
+    const child = film.compositions[id];
+    assert.equal(childPools.get(id), opened.get(id + ".json"));
+    assert.deepEqual(plain(child.size), [768, 460]);
+    assert.deepEqual(plain(child.rate), [24, 1]);
+    assert.equal("sound" in child, false);
+    const last = child.tracks.at(-1)[0];
+    assert.equal(names.get(last), id);
+    assert.equal(last.end, 116);
+    assert.equal(child.tracks[0][0].effects[0].type, "frame");
+  }
+  const cards = film.tracks.flat().filter((shot) => shot.composition);
+  assert.equal(cards.length, 6);
+  for (const shot of cards) {
+    const original = input.clips.find((c) => c.id === names.get(shot));
+    assert.equal(shot.composition, original.src);
+    assert.deepEqual(plain(shot.transform), original.transform);
+    assert.deepEqual(plain(shot.plate_rate), [24, 1]);
+    assert.deepEqual(plain(shot.plate_clock), {
+      first: original.in,
+      speed: [1, 1],
+      rate: [30000, 1001],
+    });
+    assert.deepEqual(
+      compositionFrames(shot),
+      Array.from({ length: original.duration }, (_, i) =>
+        Math.floor(((original.in + i) * 1001 * 24) / 30000),
+      ),
+    );
+  }
+});
+
+test("the editor loads the motion project and shares linked clips across cards", async () => {
+  const documents = ["fan.json", "motion.json", "assembly.json", "alloy.json"].map((name) => {
+    const data = example(name);
+    return { name, size: data.length, text: async () => data.toString() };
+  });
+  const { sequence } = await FilmProject.read([...files, ...documents], output);
+  assert.equal(sequence.length, 144);
+  assert.equal(sequence.items.length, 11);
+  const fan = sequence.meta.compositions.fan;
+  const card = sequence.items.find((shot) => shot.name === "card3");
+  assert.equal(card.plate.asset.sequence, fan);
+  assert.equal(card.plate.compositionFrame(0), 24);
+  assert.equal(card.plate.compositionFrame(113), 114);
+  assert.equal(fan.items[1].name, "fan");
+});
+
+// The native tests/compositions.rs fixture maps a 30000/1001 parent to a
+// 24000/1001 child. Its last partial source interval is still a valid seek.
+const parentEdit = () => ({
+  version: 1,
+  rate: "30000/1001",
+  size: [32, 16],
+  media: { unit: { type: "comp", path: "assets/unit.json" } },
+  clips: [
+    clip("ahead", "unit", 0, { at: 1, duration: 4 }),
+    clip("backwards", "unit", 0, { at: 5, in: 3, duration: 4, speed: -1, audio: false }),
+    clip("hold", "unit", 0, { at: 9, in: 2, duration: 3, speed: 0, audio: false }),
+  ],
+});
+const childEdit = () => ({
+  version: 1,
+  rate: "24000/1001",
+  size: [16, 16],
+  media: { paper: { type: "solid" } },
+  clips: [clip("art", "paper", 0, { duration: 3 })],
+});
+const link = (parent, child, assets = {}) =>
+  Bloodshot.read(parent, {
+    async child() {
+      return { manifest: async () => child, ...assets };
+    },
+  });
+
+test("composition clips sample independent rational clocks through forward, reverse and frozen cuts", async () => {
+  const { film } = await link(parentEdit(), childEdit());
+  const [ahead, backwards, hold] = film.tracks[0];
+  assert.deepEqual(compositionFrames(ahead), [0, 0, 1, 2]);
+  assert.deepEqual(compositionFrames(backwards), [2, 1, 0, 0]);
+  assert.deepEqual(compositionFrames(hold), [1, 1, 1]);
+  const parent = parentEdit();
+  parent.clips = [clip("slow", "unit", 0, { duration: 8, speed: "1/2" })];
+  const slow = await link(parent, childEdit());
+  assert.deepEqual(compositionFrames(slow.film.tracks[0][0]), [0, 0, 0, 1, 1, 2, 2, 2]);
+  parent.clips[0].duration = 9;
+  await assert.rejects(link(parent, childEdit()), /source range exceeds composition/);
+});
+
+test("composition ranges use exclusive child boundaries truncated to nanoseconds", async () => {
+  const child = childEdit(),
+    parent = parentEdit();
+  child.rate = parent.rate = 3;
+  child.clips[0].duration = 1;
+  parent.clips = [clip("subframe", "unit", 0, { duration: 2, speed: "999999998/1000000000" })];
+  const { film } = await link(parent, child);
+  assert.deepEqual(compositionFrames(film.tracks[0][0]), [0, 0]);
+  parent.clips[0].speed = "999999999/1000000000"; // Exactly 333333333 ns, the child's end.
+  await assert.rejects(link(parent, child), /source range exceeds composition/);
+});
+
+test("composition links reject invalid graphs, over-budget canvases and out-of-range mappings", async () => {
+  for (const [patch, pattern] of [
+    [{ in: 1 }, /source range exceeds composition/],
+    [{ clock: "pictures" }, /parent time clock/],
+    [{ speed: -1, audio: false }, /before frame zero/],
+    [{ speed: 0 }, /audio:false/],
+  ]) {
+    const parent = parentEdit();
+    Object.assign(parent.clips[0], patch);
+    await assert.rejects(link(parent, childEdit()), pattern);
+  }
+  await assert.rejects(link(parentEdit(), parentEdit()), /one level/);
+  await assert.rejects(link(parentEdit(), { tracks: [] }), /Bloodshot v1/);
+  await assert.rejects(link(parentEdit(), { ...childEdit(), clips: [] }), /1 to 64/);
+  await assert.rejects(link(parentEdit(), { ...childEdit(), size: [3840, 2162] }), /8,294,400/);
+  const parent = parentEdit();
+  for (let i = 1; i <= 4; i++) parent.media["extra" + i] = { type: "comp", path: i + ".json" };
+  await assert.rejects(link(parent, childEdit()), /at most four/);
+  await assert.rejects(link(parent, { ...childEdit(), size: [1920, 1082] }), /8,294,400/);
+  await assert.rejects(
+    Bloodshot.read(parentEdit(), {
+      async child() {
+        throw Error("Missing unit.json");
+      },
+    }),
+    /Media unit.*Missing unit.json/,
+  );
+});
+
 const layered = () => ({
   version: 1,
   size: [960, 540],
@@ -320,12 +487,52 @@ test("solid-only edits round-trip without a dummy file and retain cropped alpha"
   assert.equal(FilmProject.write(sequence).assets.size, 0);
 });
 
-test("reverse and hold clocks stay exact, WAV tails extend the visible range", async () => {
+function oneSecondWav() {
   const wav = Buffer.alloc(16044);
   Buffer.from(
     "52494646a43e000057415645666d74201000000001000100401f0000803e00000200100064617461803e0000",
     "hex",
   ).copy(wav);
+  return wav;
+}
+
+test("linked films keep local shutter and markers but extend transparent tails without mixing child sound", async () => {
+  const child = childEdit();
+  Object.assign(child, {
+    shutter_samples: 1,
+    shutter_deg: 120,
+    markers: { tail: { clip: "tail", edge: "end", offset: -1 } },
+  });
+  child.media.audio = "local.wav";
+  child.clips.push(clip("tail", "audio", 1, { duration: 12 }));
+  const parent = parentEdit();
+  parent.clips = [clip("window", "unit", 0, { duration: 15 })];
+  const { film, names, warning } = await link(parent, child, {
+    async model(name, audio) {
+      assert.equal(audio, true);
+      assert.equal(name, "local.wav");
+      return { name, bytes: oneSecondWav() };
+    },
+  });
+  const linked = film.compositions.unit;
+  assert.match(warning, /picture only/);
+  assert.equal(linked.shutter_samples, 1);
+  assert.equal(linked.shutter_deg, 120);
+  assert.equal(linked.markers.tail, 11);
+  assert.equal("sound" in linked, false);
+  assert.equal(film.sound.length, 0);
+  assert.equal(names.get(linked.tracks[0][0]), "art");
+  assert.deepEqual(plain(linked.tracks[1][0]), {
+    start: 3,
+    end: 12,
+    solid: [0, 0, 0, 0],
+    fit: "stretch",
+  });
+  assert.equal(compositionFrames(film.tracks[0][0]).at(-1), 11);
+});
+
+test("reverse and hold clocks stay exact, WAV tails extend the visible range", async () => {
+  const wav = oneSecondWav();
   const doc = {
     ...edit,
     rate: 24,

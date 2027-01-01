@@ -373,7 +373,7 @@ class ViewerProject {
       throw Error("Expected 1 byte to 64 MiB of audio.");
     if ((version === 4 && !sizes[4]) || sizes[4] > 128 << 20)
       throw Error("Expected 1 byte to 128 MiB of plates.");
-    if (version === 5 && (!sizes[5] || sizes[5] > 64 << 20))
+    if ((version === 5 && !sizes[5]) || sizes[5] > 64 << 20)
       throw Error("Expected 1 byte to 64 MiB of film resources.");
   }
 
@@ -403,13 +403,41 @@ class ViewerProject {
       names[id] = file.name;
       return id;
     };
-    // Keep resource bytes out of the JSON. Version 5 adds a length and a
-    // checksummed section after the optional WAV and plate sections.
-    const film = { ...sequence.meta };
-    const resources = film.resources ?? [];
-    ShotSequence.checkResources(resources);
-    if (resources.length)
-      film.resources = resources.map(({ name, bytes }) => ({ name, size: bytes.length }));
+    ShotSequence.checkAssets(sequence);
+    const shots = (items) =>
+      items.map(({ project, plate, ...shot }) => {
+        if (!plate) return { ...shot, project: reference(project) };
+        const { asset, settings } = plate;
+        if (asset.composition)
+          return { ...shot, plate: { composition: asset.composition, ...settings } };
+        if (asset.solid) return { ...shot, plate: { solid: asset.solid, ...settings } };
+        const id = asset.frames ? asset.frames.map(plateId) : plateId(asset);
+        return { ...shot, plate: { asset: id, ...settings } };
+      });
+    // Version 6 shares the v5 section layout. Each film has its own names
+    // pointing into one resource pool, just as its shots share the plate pool.
+    const children = sequence.meta.compositions;
+    const resources = [];
+    const metadata = (meta) => {
+      const film = { ...meta };
+      if (film.resources) {
+        film.resources = film.resources.map(({ name, bytes }) => {
+          if (children) return { name, asset: index(resources, bytes) };
+          resources.push(bytes);
+          return { name, size: bytes.length };
+        });
+      }
+      return film;
+    };
+    const film = metadata(sequence.meta);
+    if (children) {
+      film.compositions = Object.fromEntries(
+        Object.entries(children).map(([id, child]) => [
+          id,
+          { ...child.clock.fields(), film: metadata(child.meta), shots: shots(child.items) },
+        ]),
+      );
+    }
     const manifest = {
       source: reference(source),
       edit: {
@@ -419,13 +447,7 @@ class ViewerProject {
         ...sequence.clock.fields(),
         film,
       },
-      shots: sequence.items.map(({ project, plate, ...shot }) => {
-        if (!plate) return { ...shot, project: reference(project) };
-        if (plate.asset.solid)
-          return { ...shot, plate: { solid: plate.asset.solid, ...plate.settings } };
-        const id = plate.asset.frames ? plate.asset.frames.map(plateId) : plateId(plate.asset);
-        return { ...shot, plate: { asset: id, ...plate.settings } };
-      }),
+      shots: shots(sequence.items),
       models: models.map((asset) => asset.length),
       hdrs: hdrs.map((asset) => asset.length),
     };
@@ -433,14 +455,15 @@ class ViewerProject {
     if (soundtrack?.clips.length) manifest.sound = soundtrack.pack(wavs);
     if (plates.length)
       manifest.plates = plates.map((data, i) => ({ size: data.length, name: names[i] }));
+    if (children) manifest.resources = resources.map((bytes) => bytes.length);
     return this.#write(
-      resources.length ? 5 : plates.length ? 4 : wavs.length ? 3 : 2,
+      children ? 6 : resources.length ? 5 : plates.length ? 4 : wavs.length ? 3 : 2,
       manifest,
       models,
       hdrs,
       wavs,
       plates,
-      resources.map(({ bytes }) => bytes),
+      resources,
     );
   }
 
@@ -469,10 +492,10 @@ class ViewerProject {
       throw Error("Choose a viewer project saved as .ironshot.");
     const words = new DataView(header);
     const version = words.getUint32(8, true);
-    if (![1, 2, 3, 4, 5].includes(version))
+    if (![1, 2, 3, 4, 5, 6].includes(version))
       throw Error(`Unsupported viewer project version ${version}.`);
     const sizes = this.#limits.map((_, i) => words.getUint32(12 + i * 4, true));
-    const headerSize = this.#headerSize + 4 * Math.max(0, version - 2);
+    const headerSize = this.#headerSize + 4 * Math.max(0, Math.min(version, 5) - 2);
     if (header.byteLength < headerSize) throw Error("Incomplete Ironshot project header.");
     if (version >= 3) sizes.push(words.getUint32(28, true));
     if (version >= 4) sizes.push(words.getUint32(32, true));
@@ -515,7 +538,7 @@ class ViewerProject {
       }
       const plates = sizes[4] ? await PlateAsset.unpack(state.plates, sections[4]) : [];
       if (!sizes[4] && state.plates) throw Error("Missing project plate section.");
-      const project = this.#sequence(state, model, hdr, plates);
+      const project = this.#sequence(state, model, hdr, plates, version === 6 ? sections[5] : null);
       if (sizes[3]) project.soundtrack = Soundtrack.unpack(state.sound, sections[3]);
       else if (state.sound) throw Error("Missing project WAV section.");
       return project;
@@ -524,12 +547,12 @@ class ViewerProject {
     return { state, model, hdr };
   }
 
-  static #sequence(manifest, modelBytes, hdrBytes, plates) {
+  static #sequence(manifest, modelBytes, hdrBytes, plates, resourceBytes) {
     const { source, shots, edit } = manifest;
     if (!Array.isArray(shots) || !shots.length || shots.length > 32)
       throw Error("Expected a sequence of 1 to 32 shots.");
-    const split = (bytes, sizes, limit) => {
-      if (!Array.isArray(sizes) || sizes.length > shots.length + 1)
+    const split = (bytes, sizes, limit, count = shots.length + 1) => {
+      if (!Array.isArray(sizes) || sizes.length > count)
         throw Error("Invalid asset list.");
       let offset = 0;
       const assets = sizes.map((size) => {
@@ -556,28 +579,68 @@ class ViewerProject {
       this.#validate(ref.state, model.length, hdr.length);
       return { state: ref.state, model, hdr };
     };
-    const sequence = new ShotSequence(
-      shots.map((shot) => {
-        if (!shot.plate) return { ...shot, project: project(shot.project) };
-        if (!shot.project && shot.plate.solid != null && shot.plate.asset == null)
-          return { ...shot, plate: new PlateClip(PlateAsset.solid(shot.plate.solid), shot.plate) };
-        if (!shot.project && Array.isArray(shot.plate.asset)) {
-          const ids = shot.plate.asset;
-          if (ids.length > 256 || !ids.every(Number.isInteger))
-            throw Error("Invalid sequence references.");
-          const asset = PlateAsset.series(
-            ids.map((i) => plates[i]),
-            FrameRate.read(shot.plate, "plate_"),
-          );
-          return { ...shot, plate: new PlateClip(asset, shot.plate) };
+    const plateAsset = (settings, children) => {
+      const { solid, asset, composition } = settings;
+      if ([solid, asset, composition].filter((v) => v != null).length !== 1)
+        throw Error("Expected one project plate reference.");
+      if (composition != null) {
+        if (typeof composition !== "string" || !children || !Object.hasOwn(children, composition))
+          throw Error("Missing or nested composition reference.");
+        return PlateAsset.composition(composition, children[composition]);
+      }
+      if (solid != null) return PlateAsset.solid(solid);
+      if (Array.isArray(asset)) {
+        if (asset.length > 256 || !asset.every(Number.isInteger))
+          throw Error("Invalid sequence references.");
+        return PlateAsset.series(
+          asset.map((i) => plates[i]),
+          FrameRate.read(settings, "plate_"),
+        );
+      }
+      if (!Number.isInteger(asset)) throw Error("Invalid project plate reference.");
+      return plates[asset];
+    };
+    const restore = (items, clock, film, child = false) => {
+      if (!Array.isArray(items) || !items.length || items.length > 32)
+        throw Error("Expected a sequence of 1 to 32 shots.");
+      const clips = items.map((shot) => {
+        if (!shot.plate) {
+          if (child) throw Error("Child compositions support plate shots only.");
+          return { ...shot, project: project(shot.project) };
         }
-        if (shot.project || !Number.isInteger(shot.plate.asset))
-          throw Error("Invalid project plate reference.");
-        return { ...shot, plate: new PlateClip(plates[shot.plate.asset], shot.plate) };
-      }),
-      FrameRate.read(edit ?? {}, "", 24),
-      edit?.film,
-    );
+        if (shot.project) throw Error("Invalid project plate reference.");
+        const asset = plateAsset(shot.plate, film?.compositions);
+        return { ...shot, plate: new PlateClip(asset, shot.plate) };
+      });
+      return new ShotSequence(clips, FrameRate.read(clock, "", 24), film);
+    };
+    const film = edit?.film;
+    if (resourceBytes) {
+      const pool = split(resourceBytes, manifest.resources, 64 << 20, 256);
+      const resolveResources = (meta) => {
+        if (meta.resources == null) return;
+        if (!Array.isArray(meta.resources) || meta.resources.length > 256)
+          throw Error("Invalid film resource references.");
+        meta.resources = meta.resources.map(({ name, asset }) => ({
+          name,
+          bytes: resolve(pool, asset),
+        }));
+      };
+      const children = ShotSequence.compositionEntries(film?.compositions);
+      resolveResources(film);
+      film.compositions = Object.fromEntries(
+        children.map(([id, child]) => {
+          if (!child?.film || Object.hasOwn(child.film, "compositions"))
+            throw Error("Only one level of compositions is supported.");
+          if (child.sound || child.film.sound) throw Error("Child compositions must be silent.");
+          resolveResources(child.film);
+          return [id, restore(child.shots, child, child.film, true)];
+        }),
+      );
+    } else if (film?.compositions !== undefined) {
+      throw Error("Compositions need a version 6 viewer project.");
+    }
+    const sequence = restore(shots, edit ?? {}, film);
     if (
       !Number.isInteger(edit?.selected) ||
       edit.selected < 0 ||

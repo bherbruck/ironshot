@@ -53,39 +53,124 @@ class FilmTimeline extends Timeline {
 }
 
 class FilmFiles {
-  #cache = new Map();
-  #plates = new Map();
-  #plateBytes = 0;
-  #total = 0;
-  #audio = 0;
-  constructor(files) {
+  #shared;
+  #ready;
+  #text;
+  #children = new Map();
+  constructor(files, child) {
+    if (files instanceof FilmFiles) {
+      this.files = files.files;
+      this.#shared = files.#shared;
+      this.project = child.file;
+      this.directory = child.directory;
+      this.#text = child.text;
+      return;
+    }
     this.files = Array.from(files);
     if (this.files.length > 4096) throw Error("Select a smaller folder with up to 4,096 files.");
     const projects = this.files.filter((f) => /\.json$/i.test(f.name));
-    if (projects.length !== 1)
-      throw Error("Select one film JSON file together with its models, plates and WAV files.");
-    this.project = projects[0];
-    this.directory = this.project.webkitRelativePath?.split("/").slice(0, -1) ?? [];
-  }
-  async manifest() {
-    if (this.project.size > 4 << 20) throw Error("Film JSON exceeds 4 MiB.");
-    try {
-      return JSON.parse(await this.project.text());
-    } catch {
-      throw Error("The film must be valid JSON.");
+    if (!projects.length || projects.length > 5)
+      throw Error("Select one film JSON file and at most four linked compositions.");
+    this.#shared = {
+      projects,
+      cache: new Map(),
+      plates: new Map(),
+      models: 0,
+      audio: 0,
+      plateBytes: 0,
+    };
+    if (projects.length === 1) {
+      this.project = projects[0];
+      this.directory = FilmFiles.#directory(this.project);
     }
   }
+
+  static #directory(file) {
+    return file.webkitRelativePath?.split("/").slice(0, -1) ?? [];
+  }
+
+  // Select by composition links, never by filename or file-picker order.
+  // Inspect only bounded JSON candidates. No media decoders run here.
+  async #discover() {
+    const { projects } = this.#shared;
+    if (projects.some((file) => file.size > 4 << 20)) throw Error("Film JSON exceeds 4 MiB.");
+    const documents = new Map();
+    const referenced = new Set();
+    for (const file of projects) {
+      let text, raw;
+      try {
+        text = await file.text();
+        raw = JSON.parse(text);
+      } catch {
+        throw Error("The film must be valid JSON. Check " + file.name + ".");
+      }
+      const links = new Map();
+      const directory = FilmFiles.#directory(file);
+      if (raw?.version === 1 && raw.media && typeof raw.media === "object") {
+        let count = 0;
+        for (const source of Object.values(raw.media)) {
+          if (source?.type !== "comp") continue;
+          if (++count > 4) throw Error("Choose at most four linked compositions.");
+          const target = this.#resolve(source.path, "composition", file);
+          if (target.file === file) throw Error("Composition cycle in " + file.name + ".");
+          const previous = links.get(target.file);
+          if (previous && previous.join("/") !== target.directory.join("/"))
+            throw Error("Ambiguous composition " + source.path + ". Open its folder.");
+          referenced.add(target.file);
+          links.set(target.file, target.directory);
+        }
+      }
+      documents.set(file, { file, text, directory, links, version: raw?.version });
+    }
+    const roots = projects.filter((file) => !referenced.has(file));
+    if (!roots.length) throw Error("Composition cycle in the selected JSON files.");
+    if (roots.length !== 1)
+      throw Error("Ambiguous film selection. Select one film JSON and only its linked children.");
+    const root = documents.get(roots[0]);
+    for (const child of referenced) {
+      const doc = documents.get(child);
+      if (doc.links.size)
+        throw Error("Only one level of linked compositions is supported. Check for cycles.");
+      if (doc.version !== 1) throw Error("A composition must be a Bloodshot v1 project.");
+      this.#children.set(child, new FilmFiles(this, { ...doc, directory: root.links.get(child) }));
+    }
+    this.project = root.file;
+    this.directory = root.directory;
+    this.#text = root.text;
+  }
+
+  async #initialize() {
+    if (this.#text === undefined) await (this.#ready ??= this.#discover());
+  }
+
+  async manifest() {
+    await this.#initialize();
+    // The translator can annotate its input. Reused children share the
+    // source text, but every call receives an independent editable tree.
+    return JSON.parse(this.#text);
+  }
+
+  async child(input) {
+    await this.#initialize();
+    const { file, directory } = this.#resolve(input, "composition");
+    const child = this.#children.get(file);
+    if (!child || child.directory.join("/") !== directory.join("/"))
+      throw Error("No linked child composition for " + input + ".");
+    return child;
+  }
+
   async plate(input) {
     if (typeof input !== "string" || input.includes("#") || !PlateAsset.accepts(input))
       throw Error(
         "Use PNG, JPEG, HDR, EXR, WebM, MP4, M4V or MOV plates. List numbered images in plate_files or use the native renderer.",
       );
     const { name, bytes } = await this.model(input, false, true);
-    if (!this.#plates.has(bytes)) {
-      if (this.#plates.size >= 256) throw Error("Use up to 256 plate files per project.");
-      this.#plates.set(bytes, await PlateAsset.open(name, bytes));
+    const { plates } = this.#shared;
+    if (!plates.has(bytes)) {
+      if (plates.size >= 256) throw Error("Use up to 256 plate files per project.");
+      plates.set(bytes, PlateAsset.open(name, bytes));
     }
-    return this.#plates.get(bytes);
+    return plates.get(bytes);
   }
   async sequence(files, clock) {
     if (!Array.isArray(files) || files.length < 1 || files.length > 256)
@@ -94,53 +179,77 @@ class FilmFiles {
     for (const file of files) frames.push(await this.plate(file));
     return PlateAsset.series(frames, clock);
   }
-  async model(input, audio = false, plate = false, resource = false) {
-    if (input == null) return {};
-    if (typeof input !== "string" || input.length > 1024 || /^[\\/]|[:\x00-\x1f]/.test(input))
+
+  #resolve(input, kind, base = this.project) {
+    if (
+      typeof input !== "string" ||
+      !input.length ||
+      input.length > 1024 ||
+      /^[\\/]|[:\x00-\x1f\x7f]|[\\/]$|(?:^|[\\/])\.{1,2}$/.test(input)
+    )
       throw Error("Use a relative file path within the selected files.");
-    if (audio && !/\.wav$/i.test(input))
-      throw Error("Audio in browser films requires local WAV files.");
-    if (!plate && !audio && !resource && !/\.(glb|gltf|obj|stl)$/i.test(input))
-      throw Error("Only GLB, embedded glTF, OBJ and STL models can be opened in a browser film.");
-    const path = this.directory.slice();
+    if (kind === "composition" && !/\.json$/i.test(input))
+      throw Error("A linked composition requires a relative JSON path.");
+    const path = base === this.project ? this.directory.slice() : FilmFiles.#directory(base);
+    const rootDepth = base.webkitRelativePath ? 1 : 0;
     for (const part of input.split(/[\\/]/)) {
       if (!part || part === ".") continue;
       if (part === "..") {
-        if (path.length <= 1)
+        if (path.length <= rootDepth)
           throw Error("Choose a folder containing both the film and " + input + ".");
         path.pop();
       } else path.push(part);
     }
     // Directory selection resolves exact relative paths. A manual
     // multi-selection has no paths, so require a unique basename.
-    const matches = this.files.filter((file) =>
-      file.webkitRelativePath
-        ? file.webkitRelativePath === path.join("/")
-        : file.name === path.at(-1),
+    const relative = path.join("/");
+    const candidates = kind === "composition" ? this.#shared.projects : this.files;
+    const matches = candidates.filter((file) =>
+      file.webkitRelativePath ? file.webkitRelativePath === relative : file.name === path.at(-1),
     );
     if (matches.length !== 1)
       throw Error(
         matches.length
-          ? (plate ? "Ambiguous plate " : audio ? "Ambiguous audio " : "Ambiguous model ") +
+          ? "Ambiguous " + kind + " " + input + ". Open its folder to resolve duplicate names."
+          : "Missing " +
+              kind +
+              " " +
               input +
-              ". Open its folder to resolve duplicate names."
-          : (plate ? "Missing plate " : audio ? "Missing audio file " : "Missing model ") +
-              input +
-              ". Select the film JSON with its models, plates and WAV files or open their folder.",
+              ". Select the film and its assets or open their folder.",
       );
-    const file = matches[0];
+    return { file: matches[0], directory: path.slice(0, -1) };
+  }
+
+  async model(input, audio = false, plate = false, resource = false) {
+    if (input == null) return {};
+    if (typeof input !== "string")
+      throw Error("Use a relative file path within the selected files.");
+    if (audio && !/\.wav$/i.test(input))
+      throw Error("Audio in browser films requires local WAV files.");
+    if (!plate && !audio && !resource && !/\.(glb|gltf|obj|stl)$/i.test(input))
+      throw Error("Only GLB, embedded glTF, OBJ and STL models can be opened in a browser film.");
+    if (!this.project) await this.#initialize();
+    const { file } = this.#resolve(input, plate ? "plate" : audio ? "audio file" : "model");
     const limit = plate ? 64 : 32;
     if (file.size > limit << 20) throw Error(file.name + " exceeds " + limit + " MiB.");
-    if (!this.#cache.has(file)) {
-      if (plate) this.#plateBytes += file.size;
-      else if (audio) this.#audio += file.size;
-      else this.#total += file.size;
-      if (this.#total > 64 << 20) throw Error("Film models exceed 64 MiB in total.");
-      if (this.#audio > 64 << 20) throw Error("WAV files exceed 64 MiB in total.");
-      if (this.#plateBytes > 128 << 20) throw Error("Film plates exceed 128 MiB in total.");
-      this.#cache.set(file, new Uint8Array(await file.arrayBuffer()));
+    const shared = this.#shared;
+    if (!shared.cache.has(file)) {
+      const key = plate ? "plateBytes" : audio ? "audio" : "models";
+      const used = shared[key] + file.size;
+      if (used > (plate ? 128 : 64) << 20)
+        throw Error(
+          plate
+            ? "Film plates exceed 128 MiB in total."
+            : audio
+              ? "WAV files exceed 64 MiB in total."
+              : "Film models exceed 64 MiB in total.",
+        );
+      shared[key] = used;
+      // Reserve before awaiting so parallel imports share the same read.
+      const read = Promise.resolve(file.arrayBuffer()).then((bytes) => new Uint8Array(bytes));
+      shared.cache.set(file, read);
     }
-    return { name: file.name, bytes: this.#cache.get(file) };
+    return { name: file.name, bytes: await shared.cache.get(file) };
   }
 }
 
@@ -155,10 +264,61 @@ class FilmProject {
   static async read(files, output) {
     const pool = new FilmFiles(files);
     const raw = await pool.manifest();
-    const { film, names, warning } =
+    const { film, names, warning, childPools } =
       raw?.version != null || raw?.media != null || raw?.clips != null
         ? await Bloodshot.read(raw, pool)
         : { film: raw };
+    // Native children share the parent directory. Linked v1 children have
+    // their own relative paths within the same pool of selected files.
+    const compositions = await this.#children(film?.compositions, pool, childPools, names);
+    const sequence = await this.#sequence(film, pool, names, output, compositions);
+    const soundtrack =
+      film.sound == null
+        ? undefined
+        : await Soundtrack.fromFilm(film.sound, (input) => pool.model(input, true));
+    const { clock } = sequence;
+    const source =
+      sequence.items.find((item) => item.project) ??
+      (await this.#shot({ start: 0, end: 96 }, pool, 0, clock, sequence.plateGrade, output));
+    return {
+      ...source.project,
+      warning,
+      sequence,
+      soundtrack,
+      edit: { selected: 0, frame: 0, preview: true, speed: "1", open: true, ...clock.fields() },
+    };
+  }
+
+  static async #children(docs = {}, pool, childPools, names) {
+    const children = [];
+    for (const [id, doc] of ShotSequence.compositionEntries(docs)) {
+      try {
+        if (doc?.size == null) throw Error("A child composition needs a canvas size.");
+        if (Object.hasOwn(doc, "compositions"))
+          throw Error("Only one level of compositions is supported.");
+        if (
+          doc.sound != null &&
+          !(Array.isArray(doc.sound) && doc.sound.every((row) => Array.isArray(row) && !row.length))
+        )
+          throw Error("Place composition audio on the parent soundtrack.");
+        const local = childPools?.get(id) ?? pool;
+        const sequence = await this.#sequence(doc, local, names);
+        children.push([id, sequence]);
+      } catch (error) {
+        throw Error("Composition " + id + ". " + (error.message ?? error));
+      }
+    }
+    return Object.fromEntries(children);
+  }
+
+  static #sources = ["plate", "solid", "plate_files", "generator", "composition"];
+
+  static #isPlate(spec) {
+    return FilmProject.#sources.some((key) => spec?.[key] != null);
+  }
+
+  static async #sequence(film, pool, names, output, compositions) {
+    const child = compositions === undefined;
     this.#fields(
       film,
       [
@@ -173,31 +333,17 @@ class FilmProject {
         "groups",
         "group_canvas",
         "luts",
+        ...(child ? ["shutter_samples", "shutter_deg"] : ["compositions"]),
       ],
       "film",
     );
-    const soundtrack =
-      film.sound == null
-        ? undefined
-        : await Soundtrack.fromFilm(film.sound, (input) => pool.model(input, true));
     if (!Array.isArray(film.tracks) || film.tracks.length > 32 || !film.tracks.every(Array.isArray))
       throw Error("Choose a film with up to 32 picture tracks.");
     const count = film.tracks.reduce((total, row) => total + row.length, 0);
     if (!count || count > 32) throw Error("Choose a film with 1 to 32 shots.");
     const clock = FrameRate.read(film, "", 24);
     const grade =
-      film.tone_map ??
-      (film.tracks.some((row) =>
-        row.some(
-          (shot) =>
-            shot?.plate != null ||
-            shot?.solid != null ||
-            shot?.plate_files != null ||
-            shot?.generator != null,
-        ),
-      )
-        ? "clip"
-        : "");
+      film.tone_map ?? (film.tracks.some((row) => row.some(this.#isPlate)) ? "clip" : "");
     const resources = new Map();
     const resolveResource = async (path, type) => {
       if (typeof path !== "string" || !(type === "font" ? /\.(ttf|otf)$/i : /\.cube$/i).test(path))
@@ -214,19 +360,32 @@ class FilmProject {
     for (const shot of film.tracks.flat()) {
       const g = shot?.generator;
       if (g?.type === "text" && g.font != null && !["system", "mono", "tabular"].includes(g.font))
-        g.font = await resolveResource(g.font, "font");
+        shot.generator = { ...g, font: await resolveResource(g.font, "font") };
     }
     if (resources.size) film.resources = [...resources.values()];
+    const children = child || !Object.keys(compositions).length ? {} : { compositions };
     const items = [];
     for (const [track, shots] of film.tracks.filter((row) => row.length).entries()) {
       let previousEnd = 0;
       for (const [index, spec] of shots.entries()) {
         try {
-          const item = await this.#shot(spec, pool, previousEnd, clock, grade, output);
+          if (child && !this.#isPlate(spec))
+            throw Error(
+              "Child compositions support picture plates only. Render 3D scenes natively.",
+            );
+          const item = await this.#shot(
+            spec,
+            pool,
+            previousEnd,
+            clock,
+            grade,
+            output,
+            compositions,
+          );
           if (names?.has(spec)) item.name = names.get(spec).slice(0, 80);
           items.push({ ...item, track });
           previousEnd = spec.end;
-          if (new ShotSequence(items, clock).entries.at(-1).end !== previousEnd)
+          if (new ShotSequence(items, clock, children).entries.at(-1).end !== previousEnd)
             throw Error(
               "Shots cannot nest or overlap twice. Leave one clean frame between transitions.",
             );
@@ -237,25 +396,11 @@ class FilmProject {
         }
       }
     }
-    const sequence = new ShotSequence(items, clock, film);
-    const source =
-      items.find((item) => item.project) ??
-      (await this.#shot({ start: 0, end: 96 }, pool, 0, clock, grade, output));
-    return {
-      ...source.project,
-      warning,
-      sequence,
-      soundtrack,
-      edit: { selected: 0, frame: 0, preview: true, speed: "1", open: true, ...clock.fields() },
-    };
+    return new ShotSequence(items, clock, { ...film, ...children });
   }
 
-  static async #shot(spec, pool, previousEnd, clock, grade, output) {
-    const media =
-      spec?.plate != null ||
-      spec?.solid != null ||
-      spec?.plate_files != null ||
-      spec?.generator != null;
+  static async #shot(spec, pool, previousEnd, clock, grade, output, compositions) {
+    const media = this.#isPlate(spec);
     if (spec?.pins !== undefined && (!Array.isArray(spec.pins) || spec.pins.length))
       throw Error("Tracked camera pins require the native renderer.");
     this.#fields(
@@ -264,10 +409,7 @@ class FilmProject {
         ? [
             "start",
             "end",
-            "plate",
-            "solid",
-            "plate_files",
-            "generator",
+            ...this.#sources,
             "transform",
             "fit_align",
             "blend",
@@ -370,19 +512,20 @@ class FilmProject {
         throw Error("plate_clock replaces offset and remap keys.");
       if (spec.first)
         throw Error("The first field applies to numbered images in the native renderer.");
-      if (
-        [spec.solid, spec.plate, spec.plate_files, spec.generator].filter((x) => x != null)
-          .length !== 1
-      )
-        throw Error("Choose one of plate, plate_files, generator and solid.");
-      const asset =
-        spec.generator != null
-          ? PlateAsset.solid([0, 0, 0, 0])
-          : spec.solid != null
-            ? PlateAsset.solid(spec.solid)
-            : spec.plate_files != null
-              ? await pool.sequence(spec.plate_files, FrameRate.read(spec, "plate_", clock))
-              : await pool.plate(spec.plate);
+      if (this.#sources.filter((key) => spec[key] != null).length !== 1)
+        throw Error("Choose one of plate, plate_files, generator, composition and solid.");
+      let asset;
+      if (spec.composition != null) {
+        const id = spec.composition;
+        if (!compositions) throw Error("Only one level of compositions is supported.");
+        if (typeof id !== "string" || !Object.hasOwn(compositions, id))
+          throw Error("Unknown composition " + id + ".");
+        asset = PlateAsset.composition(id, compositions[id]);
+      } else if (spec.generator != null) asset = PlateAsset.solid([0, 0, 0, 0]);
+      else if (spec.solid != null) asset = PlateAsset.solid(spec.solid);
+      else if (spec.plate_files != null)
+        asset = await pool.sequence(spec.plate_files, FrameRate.read(spec, "plate_", clock));
+      else asset = await pool.plate(spec.plate);
       return {
         ...timing,
         name: asset.name.slice(0, 80),
@@ -590,10 +733,43 @@ class FilmProject {
       byBytes.set(bytes, chosen);
       return chosen;
     };
-    // Reserve these names before flattening the asset directory so references
-    // inside text specs and LUT tables stay valid.
-    const { resources, ...meta } = sequence.meta;
-    for (const { name, bytes } of resources ?? []) input(name, bytes);
+    // All compositions share a single flat archive. Reserve explicit font
+    // names before adding any bundled faces, which may use the same names.
+    for (const edit of [sequence, ...Object.values(sequence.meta.compositions ?? {})]) {
+      for (const { name, bytes } of edit.meta.resources ?? []) input(name, bytes);
+    }
+    const document = this.#document(sequence, clock, { input, notices, bundle });
+    if (
+      Array.from(assets).reduce(
+        (sum, [name, bytes]) => sum + (PlateAsset.accepts(name) ? 0 : bytes.length),
+        0,
+      ) >
+      64 << 20
+    )
+      throw Error("Film models exceed 64 MiB in total.");
+    if (soundtrack?.clips.length) document.sound = soundtrack.film(input);
+    const bytes = new TextEncoder().encode(JSON.stringify(document, null, 2) + "\n");
+    if (bytes.length > 4 << 20) throw Error("Film JSON exceeds 4 MiB. Trim long animated shots.");
+    return { bytes, assets, notices: [...notices] };
+  }
+
+  static #document(sequence, clock, archive) {
+    const { input, notices, bundle } = archive;
+    const { resources = [], compositions, ...meta } = sequence.meta;
+    // Names are local to each sequence. Rewrite collisions on the exported
+    // copy only so reopening a ZIP still selects the right font or LUT.
+    const files = new Map(resources.map(({ name, bytes }) => [name, input(name, bytes)]));
+    if (meta.luts)
+      meta.luts = Object.fromEntries(
+        Object.entries(meta.luts).map(([id, file]) => [id, files.get(file) ?? file]),
+      );
+    if (compositions)
+      meta.compositions = Object.fromEntries(
+        ShotSequence.compositionEntries(compositions).map(([id, child]) => [
+          id,
+          this.#document(child, child.clock, archive),
+        ]),
+      );
     const grades = new Set();
     const shots = sequence.entries.map((entry) => {
       try {
@@ -608,8 +784,11 @@ class FilmProject {
         if (shot.plate) {
           grades.add(shot.plate.settings.grade);
           Object.assign(spec, shot.plate.film(entry, clock, input));
-          if (bundle && spec.generator?.type === "text")
-            spec.generator = FilmFonts.embed(spec.generator, input);
+          if (spec.generator?.type === "text") {
+            const font = files.get(spec.generator.font);
+            if (font) spec.generator = { ...spec.generator, font };
+            else if (bundle) spec.generator = FilmFonts.embed(spec.generator, input);
+          }
           return spec;
         }
         const { state, model } = shot.project;
@@ -652,24 +831,13 @@ class FilmProject {
       }
     });
     if (grades.size > 1) throw Error("Use one tone map for the film.");
-    if (
-      Array.from(assets).reduce(
-        (sum, [name, bytes]) => sum + (PlateAsset.accepts(name) ? 0 : bytes.length),
-        0,
-      ) >
-      64 << 20
-    )
-      throw Error("Film models exceed 64 MiB in total.");
     const document = {
       ...meta,
       ...clock.fields(),
       tracks: sequence.tracks.map((row) => row.map((entry) => shots[entry.index])),
     };
-    if (soundtrack?.clips.length) document.sound = soundtrack.film(input);
     if (grades.size) document.tone_map = [...grades][0];
-    const bytes = new TextEncoder().encode(JSON.stringify(document, null, 2) + "\n");
-    if (bytes.length > 4 << 20) throw Error("Film JSON exceeds 4 MiB. Trim long animated shots.");
-    return { bytes, assets, notices: [...notices] };
+    return document;
   }
 
   static #motion({ shot, length }) {

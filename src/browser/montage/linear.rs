@@ -140,6 +140,29 @@ impl Layout {
 }
 
 impl Image {
+    /// A child frame stores straight scene RGB and coverage separately.
+    /// Associate once before any filtering or placement in the parent.
+    pub(crate) fn from_frame(frame: crate::Frame) -> Result<Self, String> {
+        let width = frame.width;
+        let count = width * frame.height;
+        if frame.linear.len() != count {
+            return Err("Missing linear child picture.".into());
+        }
+        // A 4K child has almost 100 MiB of depth and picking buffers.
+        // Release those before allocating its packed floating-point plate.
+        drop((frame.depth, frame.ids, frame.faces));
+        let pixels = frame
+            .linear
+            .into_iter()
+            .zip(frame.rgba.as_chunks::<4>().0)
+            .map(|(rgb, rgba)| {
+                let alpha = f32::from(rgba[3]) / 255.;
+                (rgb * alpha).extend(alpha).to_array()
+            })
+            .collect();
+        Ok(Self { width, pixels })
+    }
+
     pub fn inspect(kind: &str, bytes: &[u8]) -> Result<String, String> {
         let layout = Layout::open(kind, bytes)?;
         let (channels, groups): (Vec<_>, Vec<_>) = layout
@@ -238,6 +261,36 @@ impl Image {
 mod tests {
     use super::{Cursor, Image, check_size};
     use crate::browser::montage::Mixer;
+
+    #[test]
+    fn child_picture_keeps_linear_hdr_and_associates_alpha_once() {
+        let mut frame = crate::Frame::new(2, 1).unwrap();
+        frame.enable_linear();
+        frame.linear[0] = glam::Vec3::new(4.75, 0.012345, -0.06);
+        frame.linear[1] = glam::Vec3::splat(20.);
+        frame
+            .rgba
+            .copy_from_slice(&[255, 255, 255, 85, 255, 255, 255, 0]);
+        let image = Image::from_frame(frame).unwrap();
+        let a = 85_f32 / 255.;
+        assert_eq!(image.width, 2);
+        assert_eq!(image.pixels[0], [4.75 * a, 0.012345 * a, -0.06 * a, a]);
+        assert_eq!(image.pixels[1], [0.; 4]);
+
+        // Reuse the same child with different parent exposures. Tone mapping
+        // before this point would irreversibly clip the red highlight.
+        let mut parent = Mixer::default();
+        for (ev, red) in [(-2., 255), (-4., 148)] {
+            parent.begin(2, 1).unwrap();
+            parent.grade("clip").unwrap();
+            parent
+                .linear_plate(&image, "stretch", &[0.5, 0.5, 1., 0., 1., ev], "over")
+                .unwrap();
+            let result = parent.finish(false).unwrap();
+            assert_eq!([result[0], result[3]], [red, 85]);
+            assert_eq!(result[4..], [0; 4]);
+        }
+    }
 
     fn exr_bytes(alpha: f32) -> Vec<u8> {
         use exr::prelude::*;

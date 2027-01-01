@@ -666,7 +666,7 @@ body[data-backend="cpu"] #led {
   right: 24px;
   top: calc(100% + 9px);
   width: min(313px, calc(100vw - 28px));
-  max-height: calc(100dvh - 184px);
+  max-height: calc(100dvh - 204px);
   overflow: auto;
   padding: 17px;
   border: 1px solid #3b4351;
@@ -876,15 +876,16 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
 #filmRate {
   margin-bottom: 10px;
 }
-#filmIO #sampleFilm {
-  display:inline;
-  height:auto;
-  padding:0;
-  color:#ffa18d;
-  font:inherit;
-  text-decoration:underline;
-  background:none;
-  border:none;
+#filmIO :is(#sampleFilm, #sampleMotion) {
+  display: inline;
+  width: auto;
+  height: auto;
+  padding: 0;
+  color: #ffa18d;
+  font: inherit;
+  text-decoration: underline;
+  background: none;
+  border: none;
 }
 #filmFps {
   width: 100%;
@@ -1199,6 +1200,19 @@ body[data-editor] {
 #plateSize {
   color: #d0c9ff;
   font: 11px var(--mono);
+}
+#childName {
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: none;
+  color: #ffd3c5;
+  font: 12px var(--mono);
+}
+#editor :is(#editChild, #returnToFilm) {
+  color: #ffd3c5;
+  border-color: #81493d;
+  background: #362523;
 }
 #plateControls input {
   width: 68px;

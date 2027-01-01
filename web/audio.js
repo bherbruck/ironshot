@@ -615,6 +615,7 @@ class SoundEditor {
   async add(file) {
     const version = ++this.#version;
     try {
+      if (this.editor.editingChild) throw Error("Return to the parent film to add audio.");
       if (!this.editor.sequence.length) throw Error("Add a picture shot before attaching sound.");
       if (file.size > 32 << 20) throw Error("Choose a WAV file up to 32 MiB.");
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -693,7 +694,7 @@ class SoundEditor {
 
   refresh() {
     const $ = this.$,
-      hasShots = Boolean(this.editor.sequence.length);
+      hasShots = Boolean(this.editor.sequence.length) && !this.editor.editingChild;
     $("audioToggle").hidden = !hasShots;
     $("audioToggle").textContent = this.track.clips.length
       ? "Audio · " + this.track.clips.length

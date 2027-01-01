@@ -136,6 +136,14 @@ pub struct MotionMixer {
 }
 
 impl MotionMixer {
+    fn finish_frame(&mut self) -> Result<Frame, JsValue> {
+        self.stack
+            .take()
+            .ok_or("Missing canvas")?
+            .finish()
+            .map_err(error)
+    }
+
     fn submit(&mut self, index: usize, json: &str, source: Option<Pixels>) -> Result<()> {
         let Draw {
             info,
@@ -360,13 +368,15 @@ impl MotionMixer {
             })
             .map_err(error)
     }
+    /// Complete a nested composition before display grading or flattening.
+    /// Reuse the returned plate with linear_plate(), then call its free().
+    /// The mixer can begin the next frame independently.
+    pub fn finish_linear(&mut self) -> Result<LinearPlate, JsValue> {
+        LinearPlate::from_frame(self.finish_frame()?)
+    }
+
     pub fn finish(&mut self, flatten: bool) -> Result<ImageData, JsValue> {
-        let mut frame = self
-            .stack
-            .take()
-            .ok_or("Missing canvas")?
-            .finish()
-            .map_err(error)?;
+        let mut frame = self.finish_frame()?;
         let planes = frame.planes_mut();
         for (&rgb, p) in planes
             .linear

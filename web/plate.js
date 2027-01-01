@@ -107,6 +107,24 @@ class PlateAsset {
   static solid(color) {
     return new PlateAsset("Solid", new Uint8Array(), color);
   }
+
+  static composition(id, sequence) {
+    if (typeof id !== "string") throw Error("A composition needs an identifier.");
+    ShotSequence.checkAssets({ items: [], meta: { compositions: { [id]: sequence } } });
+    const [width, height] = sequence.meta.size;
+    // The child owns all media. No file or movie decoder belongs to this reference.
+    return Object.assign(Object.create(PlateAsset.prototype), {
+      name: id,
+      composition: id,
+      sequence,
+      bytes: new Uint8Array(),
+      video: true,
+      width,
+      height,
+      duration: sequence.clock.seconds(sequence.length),
+    });
+  }
+
   static series(files, clock) {
     const first = files[0];
     if (
@@ -252,8 +270,10 @@ class PlateAsset {
               source.duration.toFixed(3) +
               " s. Trim the shot or lower its offset.",
           );
-        // Seek into the requested sample, away from rounded timestamp edges.
-        const target = Math.min(time + 0.0001, (time + source.duration) / 2);
+        // A 1 ms WebM time base rounds 25/24 s up to 1.042 s. Seek just
+        // past the half-tick so a rounded-up PTS still selects frame 25.
+        const inset = this.type === "video/webm" ? 0.00051 : 0.0001;
+        const target = Math.min(time + inset, (time + source.duration) / 2);
         if (Math.abs(source.currentTime - target) > 1e-6)
           await wait("seeked", () => {
             source.currentTime = target;
@@ -322,10 +342,14 @@ class PlateClock {
     );
   }
 
+  static frameAt(ns, rate) {
+    // Invert floor(index * period) <= ns, as in FrameRate::frame_at.
+    return Number(((ns + 1n) * BigInt(rate.n) - 1n) / (1000000000n * BigInt(rate.d)));
+  }
+
   sample(frame, rate, offset) {
     const ns = this.time(frame) + BigInt(Math.round(offset * 1e9));
-    const index = ((ns + 1n) * BigInt(rate.n) - 1n) / (1000000000n * BigInt(rate.d));
-    return rate.seconds(Number(index));
+    return rate.seconds(PlateClock.frameAt(ns, rate));
   }
 
   // Generators evaluate a source frame directly. Movie offsets and sampled
@@ -417,7 +441,11 @@ class PlateClip {
     )
       throw Error("Choose finite plate coordinates and a positive scale up to 100×.");
     this.clock = FrameRate.read(settings);
-    this.plateClock = FrameRate.read(settings, "plate_", this.clock);
+    const declared = FrameRate.read(settings, "plate_", this.clock);
+    // Native composition plates always sample the child's own cadence.
+    this.plateClock = asset.sequence?.clock ?? declared;
+    if (settings.composition != null && settings.composition !== asset.composition)
+      throw Error("Composition reference does not match the child sequence.");
     if (
       plate_keys != null &&
       (!Array.isArray(plate_keys) || plate_keys.length < 2 || !Array.isArray(keys) || keys.length)
@@ -490,8 +518,8 @@ class PlateClip {
       plate_keys != null,
     );
     if (plate_clock != null) {
-      if (this.timeline.keys.length || (this.settings.generator && offset))
-        throw Error("plate_clock replaces remap keys and generator offsets.");
+      if (this.timeline.keys.length || ((this.settings.generator || asset.composition) && offset))
+        throw Error("plate_clock replaces remap keys and source offsets.");
       this.settings.plate_clock = plate_clock;
     }
     if (!this.timeline.keys.length)
@@ -499,20 +527,45 @@ class PlateClip {
         plate_clock ?? { first: 0, speed: [1, 1], rate: [this.clock.n, this.clock.d] },
         length,
       );
+    if (asset.composition && plate_clock) this.validate({ first: 0, last: length - 1 });
   }
 
   get maxFrame() {
     const { length, offset } = this.settings;
     if (this.timeline.keys.length || this.settings.plate_clock) return length - 1;
     if (!this.asset.video) return 71999;
+    if (this.asset.composition) {
+      // The child ends at its first excluded timestamp. Leave one additional
+      // nanosecond for the native unclocked-plate rounding allowance.
+      const end = this.plateClock.ticks(this.asset.sequence.length, 1e9, "floor");
+      const last = BigInt(end - Math.round(offset * 1e9) - 2);
+      return Math.max(0, Math.min(71999, PlateClock.frameAt(last, this.clock)));
+    }
     return Math.max(
       0,
       Math.min(71999, Math.ceil((this.asset.duration - offset) * this.clock.fps - 1e-6) - 1),
     );
   }
 
+  compositionFrame(frame) {
+    const { offset, length, plate_clock, plate_keys } = this.settings;
+    if (plate_clock) return PlateClock.frameAt(this.sampler.time(frame), this.plateClock);
+    // Native unclocked plates allow one nanosecond for timeline truncation.
+    // A normalized remap may name the exclusive end. Keep it inside the clip.
+    let ns;
+    if (this.sampler) ns = this.sampler.time(frame) + 1n;
+    else {
+      const value = this.timeline.phase(frame);
+      const end = this.clock.ticks(length, 1e9, "floor");
+      const t = Math.round(value * (plate_keys ? 1e9 : end)) + 1;
+      ns = BigInt(plate_keys ? t : Math.min(t, end - 2));
+    }
+    return PlateClock.frameAt(ns + BigInt(Math.round(offset * 1e9)), this.plateClock);
+  }
+
   frameTime(frame) {
     if (!this.asset.video) return 0;
+    if (this.asset.composition) return this.plateClock.seconds(this.compositionFrame(frame));
     const { plate_keys, offset, length } = this.settings;
     if (this.sampler) return this.sampler.sample(frame, this.plateClock, offset);
     const duration = this.clock.seconds(length);
@@ -525,18 +578,23 @@ class PlateClip {
   validate(shot) {
     if (!this.asset.video) return;
     const { first, last } = shot;
-    const beyond =
-      this.frameTime(last) >= this.asset.duration ||
-      this.timeline.keys.some(
-        ([frame]) => frame >= first && frame < last && this.frameTime(frame) >= this.asset.duration,
-      );
-    if (beyond || this.frameTime(first) >= this.asset.duration)
+    const outside = this.asset.composition
+      ? (frame) => this.compositionFrame(frame) >= this.asset.sequence.length
+      : (frame) => this.frameTime(frame) >= this.asset.duration;
+    if (
+      outside(first) ||
+      outside(last) ||
+      this.timeline.keys.some(([at]) => at >= first && at < last && outside(at))
+    ) {
+      if (this.asset.composition)
+        throw Error("Clip exceeds composition “" + this.asset.composition + "”.");
       throw Error(
         this.asset.name +
           " ends at " +
           this.asset.duration.toFixed(3) +
           " s. Lower Out or the source offset.",
       );
+    }
   }
 
   // A direct native import keeps its original key timing. For trimmed or
@@ -555,7 +613,8 @@ class PlateClip {
     // Portable viewer projects use an empty transparent solid as storage for
     // generated layers. Native JSON requires exactly one picture source.
     if (!spec.generator) {
-      if (this.asset.solid) spec.solid = this.asset.solid;
+      if (this.asset.composition) spec.composition = this.asset.composition;
+      else if (this.asset.solid) spec.solid = this.asset.solid;
       else if (this.asset.frames)
         spec.plate_files = this.asset.frames.map((f) => reference(f.name, f.bytes));
       else spec.plate = reference(this.asset.name, this.asset.bytes);
@@ -624,10 +683,14 @@ class PlateClip {
 class PlatePool {
   #cache = new Map();
   #linear = new Map();
+  #children = new Map();
   #pending = Promise.resolve();
   #pixels = 0;
+  #epoch = 0;
 
   clear() {
+    this.#epoch++;
+    this.#prune(new Map());
     for (const plane of this.#linear.values()) plane.free();
     this.#linear.clear();
     for (const { decoder } of this.#cache.values()) decoder.close();
@@ -635,46 +698,105 @@ class PlatePool {
     this.#pixels = 0;
   }
 
-  prepare(plan, current) {
+  prepare(plan, active) {
+    const epoch = this.#epoch;
+    const current = () => epoch === this.#epoch && active();
     const task = this.#pending.then(async () => {
       if (!current()) return;
-      // Linear sources stay in float storage on the Wasm side. Release each
-      // inactive pass before loading the next shot, even across hard cuts.
-      const visible = new Set();
-      for (const layer of plan.layers) {
-        const plate = layer.shot.plate;
-        if (!plate) continue;
-        const { asset } = plate;
-        const time = plate.frameTime(layer.frame);
-        const image = asset.frames ? asset.frames[Math.round(time * plate.plateClock.fps)] : asset;
-        if (!image) throw Error("Frame outside the supplied image sequence.");
-        layer.source = image;
-        layer.time = time;
-        layer.decode =
-          plate.plane ??
-          (image.linear ? image.plane(plate.settings.exr_pass ?? asset.defaultPass) : null);
-        if (layer.decode) visible.add(layer.decode);
-      }
-      for (const [decode, plane] of this.#linear) {
-        if (visible.has(decode)) continue;
-        plane.free();
-        this.#linear.delete(decode);
-      }
-      for (const layer of plan.layers) {
-        const plate = layer.shot.plate;
-        if (!plate) continue;
+      if (this.#children.size || plan.meta?.compositions) {
+        await this.#resolveChildren(plan, current);
         if (!current()) return;
-        if (layer.decode) {
-          if (!this.#linear.has(layer.decode)) this.#linear.set(layer.decode, layer.decode());
-          layer.media = this.#linear.get(layer.decode);
-          continue;
-        }
-        layer.media = await this.#frame(layer.source, layer.source.video ? layer.time : 0, current);
       }
+      await this.#decode(plan, current);
       if (current()) return plan;
     });
     this.#pending = task.catch(() => {});
     return task;
+  }
+
+  // A child clock can hold a picture across parent frames. A split screen
+  // can also show several times from one child. Retain exactly the set of
+  // (sequence, frame) pairs used by this draw, independent of track order.
+  #prune(wanted) {
+    for (const [sequence, { graphics, frames }] of this.#children) {
+      const times = wanted.get(sequence);
+      for (const [index, plane] of frames) {
+        if (times?.has(index)) continue;
+        plane.free();
+        frames.delete(index);
+      }
+      if (!times) {
+        graphics.free();
+        this.#children.delete(sequence);
+      }
+    }
+  }
+
+  async #resolveChildren(plan, current) {
+    const wanted = new Map();
+    for (const layer of plan.layers) {
+      const plate = layer.shot.plate;
+      if (plate?.asset.composition == null) continue;
+      const { sequence } = plate.asset;
+      const index = plate.compositionFrame(layer.frame);
+      if (!wanted.has(sequence)) wanted.set(sequence, new Map());
+      const times = wanted.get(sequence);
+      if (!times.has(index)) times.set(index, []);
+      times.get(index).push(layer);
+    }
+    this.#prune(wanted);
+    for (const [sequence, times] of wanted) {
+      if (!this.#children.has(sequence))
+        this.#children.set(sequence, { graphics: new FilmGraphics(sequence), frames: new Map() });
+      const { graphics, frames } = this.#children.get(sequence);
+      for (const [index, layers] of times) {
+        if (!frames.has(index)) {
+          const child = sequence.sample(index);
+          // Finish this canvas before the next seek can recycle its source
+          // planes. Only the linear result has to survive the parent draw.
+          await this.#decode(child, current);
+          if (!current()) return;
+          frames.set(index, graphics.picture(child));
+        }
+        for (const layer of layers) layer.media = frames.get(index);
+      }
+    }
+  }
+
+  async #decode(plan, current) {
+    // Linear sources stay in float storage on the Wasm side. Release each
+    // inactive pass before loading the next shot, even across hard cuts.
+    const visible = new Set();
+    for (const layer of plan.layers) {
+      const plate = layer.shot.plate;
+      if (!plate || plate.asset.composition != null) continue;
+      const { asset } = plate;
+      const time = plate.frameTime(layer.frame);
+      const image = asset.frames ? asset.frames[Math.round(time * plate.plateClock.fps)] : asset;
+      if (!image) throw Error("Frame outside the supplied image sequence.");
+      layer.source = image;
+      layer.time = time;
+      layer.decode =
+        plate.plane ??
+        (image.linear ? image.plane(plate.settings.exr_pass ?? asset.defaultPass) : null);
+      if (layer.decode) visible.add(layer.decode);
+    }
+    for (const [decode, plane] of this.#linear) {
+      if (visible.has(decode)) continue;
+      plane.free();
+      this.#linear.delete(decode);
+    }
+    for (const layer of plan.layers) {
+      const plate = layer.shot.plate;
+      if (!plate || plate.asset.composition != null) continue;
+      if (!current()) return;
+      if (layer.decode) {
+        if (!this.#linear.has(layer.decode)) this.#linear.set(layer.decode, layer.decode());
+        layer.media = this.#linear.get(layer.decode);
+        continue;
+      }
+      layer.media = await this.#frame(layer.source, layer.source.video ? layer.time : 0, current);
+    }
   }
 
   async #frame(asset, time, current) {

@@ -32,6 +32,8 @@ ironshot project render examples/bloodshot/coating.json -o coating.mp4
 
 The [motion study](../examples/bloodshot/motion.json) moves three product shots along a Bézier curve. Each shot is a linked 24 fps project with its own placement and shadow. A 30000/1001 fps parent controls the position, tilt and size of each canvas. Try the same frame before and after moving the package.
 
+[Edit the linked study in your browser](https://bherbruck.github.io/ironshot/#motion) or [open the original files](browser-compositions.md).
+
 ```sh
 ironshot project inspect examples/bloodshot/motion.json --at @fan
 ironshot project still examples/bloodshot/motion.json --at @fan -o fan.png

@@ -817,8 +817,9 @@
       const project = snapshot();
       if (sourceTimeline) editor.frame = timeline.frame;
       if (editor.sequence.length) {
+        const { sequence, edit, soundtrack } = editor.document();
         downloadBlob(
-          ViewerProject.packSequence(project, editor.sequence, editor.state(), editor.sound.track),
+          ViewerProject.packSequence(project, sequence, edit, soundtrack),
           "sequence.ironshot",
         );
       } else {
@@ -835,8 +836,9 @@
     if (busy) return;
     try {
       if (timeline.playing) toggle(false);
-      let sequence = editor.sequence,
-        speed = Number(editor.speed);
+      const filmEdit = editor.document();
+      let sequence = filmEdit.sequence,
+        speed = Number(filmEdit.edit.speed);
       if (!sequence.length) {
         if (cameraDraft) throw Error("Record camera changes with K first.");
         const project = snapshot();
@@ -856,7 +858,7 @@
         );
         speed = timeline.speed;
       }
-      const film = FilmProject.write(sequence, speed, editor.sound.track, bundle);
+      const film = FilmProject.write(sequence, speed, filmEdit.soundtrack, bundle);
       const blob = bundle
         ? filmArchive(film)
         : new Blob([film.bytes], { type: "application/json" });
@@ -958,11 +960,19 @@
       throw error;
     }
   }
-  function openTitles() {
+  function openStudy(linked) {
     const asset = (name, data, type) =>
       new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], name, { type });
+    if (linked) {
+      const source = "__MOTION_FILES__";
+      const files = source.map((args) => asset(...args));
+      return openProject(files[0], files, { marker: "fan", shot: "card3" });
+    }
     const film = asset("coating.json", "__TITLE_EDIT__", "application/json");
-    return openProject(film, [film, asset("coated.webm", "__TITLE_PLATE__", "video/webm")], true);
+    return openProject(film, [film, asset("coated.webm", "__TITLE_PLATE__", "video/webm")], {
+      marker: "explode",
+      shot: "titlecard",
+    });
   }
   async function openProject(file, filmFiles, showcase = false) {
     if (!file) return;
@@ -974,11 +984,11 @@
         ? await FilmProject.read(filmFiles, snapshot().state.output)
         : await ViewerProject.unpack(file);
       if (id !== importId) return;
-      if (FilmGraphics.required(project.sequence)) new FilmGraphics(project.sequence).free();
+      FilmGraphics.validate(project.sequence);
       if (showcase) {
-        project.edit.frame = project.sequence.meta.markers.explode;
+        project.edit.frame = project.sequence.meta.markers[showcase.marker];
         project.edit.selected = project.sequence.items.findIndex(
-          (shot) => shot.name === "titlecard",
+          (shot) => shot.name === showcase.shot,
         );
       }
       // Check every referenced camera and model before touching the active
@@ -995,7 +1005,7 @@
       }
       const ready = prepareProject(project);
       editor.sourceMode();
-      activateProject(project, ready);
+      activateProject(project, ready, false, Boolean(showcase));
       editor.restore(project);
       if (filmFiles && !showcase)
         notify(
@@ -1010,7 +1020,7 @@
       if (id === importId) notify("Could not open project. " + error);
     }
   }
-  function activateProject(project, ready, editing = false) {
+  function activateProject(project, ready, editing = false, showcase = false) {
     const { state, model, hdr } = project;
     const { output, studio } = state;
     toggle(false);
@@ -1060,7 +1070,7 @@
     syncTracingControls();
     exportOptions();
     applyLook();
-    notify(["Project opened.", ...fallback].join(" "));
+    if (!showcase || fallback.length) notify(["Project opened.", ...fallback].join(" "));
   }
   function stillSize() {
     const edge = Number($("resolution").value);
@@ -1425,7 +1435,8 @@
     setup("bearing");
     backend.disabled = true;
     $("open").onclick = () => $("file").click();
-    $("sampleFilm").onclick = openTitles;
+    $("sampleFilm").onclick = () => openStudy(false);
+    $("sampleMotion").onclick = () => openStudy(true);
     $("file").onchange = (event) => openFiles(event.target.files);
     for (const [button, input] of [
       ["openFilm", "filmFiles"],
@@ -1755,7 +1766,7 @@
     backend.disabled = false;
     if (["#coupling", "#coated"].includes(location.hash)) openCoupling(location.hash.slice(1));
     draw();
-    if (location.hash === "#titles") await openTitles();
+    if (["#titles", "#motion"].includes(location.hash)) await openStudy(location.hash === "#motion");
     loading.hidden = true;
     document.body.dataset.ready = "true";
   } catch (error) {

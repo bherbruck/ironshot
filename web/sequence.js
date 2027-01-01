@@ -6,11 +6,10 @@ class ShotSequence {
   tracks = [];
   plateGrade;
 
-  static checkResources(resources) {
+  static checkResources(resources, pool = new Set()) {
     if (!Array.isArray(resources) || resources.length > 256)
       throw Error("Use up to 256 local film resources.");
     const names = new Set();
-    let total = 0;
     for (const file of resources) {
       const { name, bytes } = file ?? {};
       if (
@@ -31,9 +30,63 @@ class ShotSequence {
         !bytes.length
       )
         throw Error("Expected nonempty bytes for film resource " + name + ".");
-      total += bytes.length;
-      if (total > 64 << 20) throw Error("Film resources exceed 64 MiB in total.");
+      pool.add(bytes);
     }
+    if (pool.size > 256) throw Error("Use up to 256 local film resources.");
+    if (Array.from(pool).reduce((n, bytes) => n + bytes.length, 0) > 64 << 20)
+      throw Error("Film resources exceed 64 MiB in total.");
+  }
+
+  static compositionEntries(children) {
+    if (!children || Object.prototype.toString.call(children) !== "[object Object]")
+      throw Error("Expected a named map of compositions.");
+    const entries = Object.entries(children);
+    if (entries.length > 4) throw Error("Use up to four child compositions.");
+    if (entries.some(([id]) => !/^[A-Za-z0-9_.-]{1,128}$/.test(id)))
+      throw Error("Invalid composition identifier.");
+    return entries;
+  }
+
+  // Count the stored media once, even when several shots refer to a child
+  // or the same file appears in more than one composition.
+  static checkAssets({ items, meta }) {
+    const plates = new Set();
+    const resources = new Set();
+    const collect = (shots, film, child) => {
+      if (film.resources != null) ShotSequence.checkResources(film.resources, resources);
+      for (const { plate, project } of shots) {
+        if (child && (!plate || project))
+          throw Error("Child compositions support plate shots only.");
+        if (!plate) continue;
+        const asset = plate.asset;
+        const id = asset.composition;
+        if (id != null) {
+          if (child) throw Error("Only one level of compositions is supported.");
+          if (
+            !film.compositions ||
+            !Object.hasOwn(film.compositions, id) ||
+            film.compositions[id] !== asset.sequence
+          )
+            throw Error("Missing or mismatched composition " + id + ".");
+        } else if (!asset.solid) {
+          for (const file of asset.frames ?? [asset]) plates.add(file.bytes);
+        }
+      }
+    };
+    collect(items, meta, false);
+    let pixels = 0;
+    for (const [, child] of ShotSequence.compositionEntries(meta.compositions ?? {})) {
+      if (!(child instanceof ShotSequence) || !child.length || !child.meta.size)
+        throw Error("Expected a nonempty child sequence with a canvas size.");
+      if (child.meta.compositions) throw Error("Only one level of compositions is supported.");
+      const [w, h] = child.meta.size;
+      pixels += w * h;
+      if (pixels > 3840 * 2160) throw Error("Composition canvas budget exceeded.");
+      collect(child.items, child.meta, true);
+    }
+    if (plates.size > 256) throw Error("Use up to 256 plate files per project.");
+    if (Array.from(plates).reduce((n, bytes) => n + bytes.length, 0) > 128 << 20)
+      throw Error("Plate files exceed 128 MiB in total.");
   }
 
   constructor(items = [], fps = 24, film = {}) {
@@ -54,9 +107,23 @@ class ShotSequence {
         throw Error("Use a group canvas up to 8192 pixels per side.");
       this.meta.group_canvas = group_canvas;
     }
-    if (resources != null) {
-      ShotSequence.checkResources(resources);
-      this.meta.resources = resources;
+    if (resources != null) this.meta.resources = resources;
+    if (film.compositions !== undefined) {
+      this.meta.compositions = Object.fromEntries(
+        ShotSequence.compositionEntries(film.compositions),
+      );
+    }
+    if (film.shutter_samples !== undefined || film.shutter_deg !== undefined) {
+      const { shutter_samples, shutter_deg } = film;
+      if (
+        shutter_samples !== 1 ||
+        !Number.isInteger(shutter_deg) ||
+        shutter_deg < 0 ||
+        shutter_deg > 360
+      )
+        throw Error("Browser films support one shutter sample and 0 to 360 degrees.");
+      this.meta.shutter_samples = shutter_samples;
+      this.meta.shutter_deg = shutter_deg;
     }
     if (size != null) {
       if (
@@ -101,7 +168,6 @@ class ShotSequence {
       fadeOut: 0,
       ...shot,
     }));
-    const plates = new Set();
     for (const [index, shot] of this.items.entries()) {
       const { track, gap, opacity, transparent, fadeIn, fadeOut } = shot;
       if (
@@ -125,7 +191,6 @@ class ShotSequence {
       const { first, last, rate, transition, overlap, name } = shot;
       if (shot.plate) {
         if (!(shot.plate instanceof PlateClip) || shot.project) throw Error("Invalid plate shot.");
-        for (const file of shot.plate.asset.frames ?? [shot.plate.asset]) plates.add(file);
         this.plateGrade ??= shot.plate.settings.grade;
         if (this.plateGrade !== shot.plate.settings.grade)
           throw Error("Use one display transform for the film.");
@@ -167,23 +232,40 @@ class ShotSequence {
       row.push(entry);
       this.entries.push(entry);
     }
-    if (plates.size > 256) throw Error("Use up to 256 plate files per project.");
-    if (Array.from(plates).reduce((n, a) => n + a.bytes.length, 0) > 128 << 20)
-      throw Error("Plate files exceed 128 MiB in total.");
+    ShotSequence.checkAssets(this);
     // The maximum can only increase on a shot's first frame. Count both
     // sides of a transition, even when two clips share the same decoder.
     const media = this.entries.filter(({ shot }) => shot.plate);
     for (const { start } of media) {
       const pixels = media.reduce((n, entry) => {
         if (start < entry.start || start >= entry.end) return n;
-        const { width, height, linear } = entry.shot.plate.asset;
-        return n + width * height * (linear ? 4 : 1);
+        const { width, height, linear, composition } = entry.shot.plate.asset;
+        return n + width * height * (linear || composition ? 4 : 1);
       }, 0);
       if (pixels > 33554432)
         throw Error(
           "Simultaneous plates exceed 128 MiB of decoded pixels. Reduce their source dimensions.",
         );
     }
+  }
+
+  // Rebind every use in a single revision. A shortened edit must still
+  // cover all the parent clips, including reverse and held source clocks.
+  withComposition(id, sequence) {
+    const { compositions } = this.meta;
+    if (!compositions || !Object.hasOwn(compositions, id)) throw Error("Unknown composition " + id);
+    if (compositions[id] === sequence) return this;
+    const asset = PlateAsset.composition(id, sequence);
+    const items = this.items.map((shot) => {
+      const plate = shot.plate;
+      return plate?.asset.composition === id
+        ? { ...shot, plate: new PlateClip(asset, plate.settings) }
+        : shot;
+    });
+    return new ShotSequence(items, this.clock, {
+      ...this.meta,
+      compositions: { ...compositions, [id]: sequence },
+    });
   }
 
   sample(frame) {
@@ -405,6 +487,7 @@ class SequenceRenderer {
 // A source remains editable while the sequence plays independent snapshots.
 // Structural changes produce a fresh edit list so one-step undo is cheap.
 class SequenceEditor {
+  #parent;
   sequence = new ShotSequence();
   selected = 0;
   frame = 0;
@@ -434,6 +517,8 @@ class SequenceEditor {
     this.switchView = switchView;
     this.notify = notify;
     this.sound = new SoundEditor($, this);
+    $("editChild").onclick = () => this.#enterChild();
+    $("returnToFilm").onclick = () => this.#leaveChild();
     const picker = (mode) => {
       $("plateFile").dataset.mode = mode;
       $("plateFile").click();
@@ -817,7 +902,42 @@ class SequenceEditor {
     document.body.toggleAttribute("data-editor", open);
   }
 
-  restore({ sequence = new ShotSequence(), edit, soundtrack }) {
+  get editingChild() {
+    return !!this.#parent;
+  }
+
+  // Project and film downloads always include the containing sequence.
+  // Still and movie exports use the timeline currently on screen.
+  document() {
+    if (!this.#parent)
+      return { sequence: this.sequence, edit: this.state(), soundtrack: this.sound.track };
+    const { sequence, id, edit, soundtrack } = this.#parent;
+    return { sequence: sequence.withComposition(id, this.sequence), edit, soundtrack };
+  }
+
+  #enterChild() {
+    const { shot, start, end } = this.sequence.entries[this.selected];
+    const { composition: id, sequence } = shot.plate.asset;
+    const parent = { ...this.document(), id, previous: this.#previous };
+    const sample = this.sequence.sample(Math.min(end - 1, Math.max(start, this.frame)));
+    const layer = sample.layers.find(({ index }) => index === this.selected);
+    const frame = shot.plate.compositionFrame(layer.frame);
+    const selected = sequence.sample(frame).layers.at(-1)?.index ?? 0;
+    this.restore({ sequence, edit: { selected, frame, open: true, preview: true } }, parent);
+  }
+
+  #leaveChild() {
+    const { sequence, edit, previous } = this.#parent;
+    const film = this.document();
+    const undo =
+      sequence === film.sequence
+        ? previous
+        : { sequence, selected: edit.selected, frame: edit.frame };
+    this.restore(film, undefined, undo);
+  }
+
+  restore({ sequence = new ShotSequence(), edit, soundtrack }, parent, undo) {
+    this.#parent = parent;
     this.#plateVersion++;
     this.sequence = sequence;
     this.sound.restore(soundtrack, edit?.audio);
@@ -829,7 +949,7 @@ class SequenceEditor {
     this.selected = edit?.selected ?? 0;
     this.frame = edit?.frame ?? 0;
     this.speed = edit?.speed ?? "1";
-    this.#previous = null;
+    this.#previous = undo;
     this.#open(Boolean(edit?.open));
     this.#mode(Boolean(edit?.preview));
   }
@@ -910,7 +1030,8 @@ class SequenceEditor {
         items.length ? this.sequence.meta : undefined,
       );
       // Validate the new revision before replacing the currently playable cut.
-      if (FilmGraphics.required(next)) new FilmGraphics(next).free();
+      if (this.#parent) this.#parent.sequence.withComposition(this.#parent.id, next);
+      FilmGraphics.validate(next);
       this.#previous = { sequence: this.sequence, selected: this.selected, frame: this.frame };
       this.sequence = next;
       this.selected = selected;
@@ -929,7 +1050,10 @@ class SequenceEditor {
     const $ = this.$;
     this.sound.refresh();
     const entry = this.sequence.entries[this.selected];
-    $("filmRate").hidden = !entry;
+    $("filmRate").hidden = !entry || this.editingChild;
+    $("returnToFilm").hidden = !this.editingChild;
+    $("childName").hidden = !this.editingChild;
+    $("childName").textContent = this.#parent?.id ?? "";
     $("filmFps").value = this.sequence.clock.toString();
     const markers = $("markers");
     const stops = Object.entries(this.sequence.meta.markers ?? {}).sort((a, b) => a[1] - b[1]);
@@ -943,8 +1067,9 @@ class SequenceEditor {
     $("sourceMode").setAttribute("aria-pressed", String(!this.preview));
     $("programMode").setAttribute("aria-pressed", String(this.preview));
     $("programMode").disabled = !entry;
-    $("addShot").hidden = this.preview;
+    $("addShot").hidden = this.preview || this.editingChild;
     const plate = entry?.shot.plate;
+    $("editChild").hidden = plate?.asset.composition == null;
     $("updateShot").hidden = !entry || Boolean(plate) || this.preview;
     $("loadShot").hidden = !entry || Boolean(plate) || !this.preview;
     $("plateControls").hidden = !plate;
@@ -998,19 +1123,21 @@ class SequenceEditor {
       $("plateScale").value = Number((scale * 100).toFixed(6));
       $("plateFps").value = plate.plateClock.toString();
       $("plateOffset").value = offset;
-      $("plateFps").parentElement.hidden = $("plateOffset").parentElement.hidden =
-        !plate.asset.video;
+      $("plateFps").parentElement.hidden = !plate.asset.video || plate.asset.composition != null;
+      $("plateOffset").parentElement.hidden = !plate.asset.video;
       $("plateSize").textContent = plate.settings.generator
         ? "Generated"
-        : solid
-          ? "Solid"
-          : plate.asset.frames
-            ? plate.asset.frames.length + " images"
-            : plate.asset.width +
-              "×" +
-              plate.asset.height +
-              (plate.asset.linear ? " · " + plate.asset.linear.toUpperCase() : "") +
-              (plate.asset.video ? " · " + plate.asset.duration.toFixed(2) + " s" : "");
+        : plate.asset.composition != null
+          ? plate.asset.composition + " · " + plate.plateClock + " fps"
+          : solid
+            ? "Solid"
+            : plate.asset.frames
+              ? plate.asset.frames.length + " images"
+              : plate.asset.width +
+                "×" +
+                plate.asset.height +
+                (plate.asset.linear ? " · " + plate.asset.linear.toUpperCase() : "") +
+                (plate.asset.video ? " · " + plate.asset.duration.toFixed(2) + " s" : "");
     }
     $("undoShot").disabled =
       !this.#previous || Boolean(this.sound.track.clips.length && !this.#previous.sequence.length);
@@ -1036,7 +1163,8 @@ class SequenceEditor {
       else
         $(id).value = field === "opacity" ? Number((shot.opacity * 100).toFixed(6)) : shot[field];
     }
-    $("overlayShot").disabled = this.sequence.items.length >= 32;
+    $("overlayShot").disabled =
+      this.sequence.items.length >= 32 || (this.editingChild && !this.preview);
     $("overlayShot").title = this.preview
       ? "Copy selected shot to a transparent track at the playhead"
       : "Place the source on a new transparent track at the sequence playhead";

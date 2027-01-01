@@ -251,3 +251,171 @@ test("materials variants transfer only on glTF assets", async () => {
   for (const invalid of [{ input: "model.obj" }, { gltf_variant: -1 }, { gltf_variant: 1.5 }])
     await assert.rejects(read({ tracks: [[{ ...shot, ...invalid }]] }), /variant/);
 });
+
+test("native compositions share an independent clock, transparent frames and group animation", async () => {
+  const child = {
+    size: [64, 36],
+    rate: [24000, 1001],
+    shutter_samples: 1,
+    shutter_deg: 180,
+    markers: { reveal: 2 },
+    groups: {
+      title: {
+        isolate: true,
+        transform: {
+          opacity: [
+            { at: 0, value: 0 },
+            { at: 3, value: 1 },
+          ],
+        },
+      },
+    },
+    group_canvas: [64, 36],
+    tracks: [
+      [
+        { start: 0, end: 3, solid: [1, 0, 0, 0.5], parent: "title" },
+        { start: 3, end: 4, solid: [0, 0, 0, 0] },
+      ],
+    ],
+  };
+  const reverse = { first: 3, speed: [-1, 1], rate: child.rate };
+  const { sequence } = await read({
+    rate: [48000, 1001],
+    compositions: { title: child },
+    tracks: [
+      [
+        { start: 0, end: 8, composition: "title", transparent: true },
+        { start: 8, end: 12, composition: "title", plate_clock: reverse },
+      ],
+    ],
+  });
+  const check = (seq) => {
+    const [a, b] = seq.items.map((item) => item.plate);
+    assert.equal(a.asset.sequence, seq.meta.compositions.title);
+    assert.equal(b.asset.sequence, a.asset.sequence);
+    assert.equal(seq.plateGrade, "clip");
+    assert.deepEqual(
+      Array.from({ length: 8 }, (_, i) => a.compositionFrame(i)),
+      [0, 0, 1, 1, 2, 2, 3, 3],
+    );
+    assert.deepEqual(
+      Array.from({ length: 4 }, (_, i) => b.compositionFrame(i)),
+      [3, 2, 1, 0],
+    );
+  };
+  check(sequence);
+  const out = FilmProject.write(sequence);
+  assert.equal(out.assets.size, 0);
+  const doc = parse(out);
+  const nested = doc.compositions.title;
+  assert.equal(nested.compositions, undefined);
+  assert.deepEqual(nested.tracks[0][1].solid, [0, 0, 0, 0]);
+  for (const key of [
+    "groups",
+    "group_canvas",
+    "size",
+    "rate",
+    "shutter_samples",
+    "shutter_deg",
+    "markers",
+  ])
+    assert.deepEqual(nested[key], child[key]);
+  assert.equal(doc.tracks[0][0].composition, "title");
+  assert.equal(doc.tracks[0][0].transparent, true);
+  assert.deepEqual(doc.tracks[0][1].plate_clock, reverse);
+  check((await read(doc)).sequence);
+});
+
+test("composition ZIP flattens distinct child resources and deduplicates shared inputs", async () => {
+  const label = (folder) => ({
+    size: [80, 36],
+    luts: { grade: folder + "/look.cube" },
+    tracks: [
+      [
+        {
+          start: 0,
+          end: 8,
+          generator: { type: "text", text: folder, font: folder + "/label.ttf" },
+          effects: [{ type: "lut", src: "grade", space: "linear" }],
+        },
+      ],
+    ],
+  });
+  const doc = {
+    compositions: { a: label("left"), b: label("right"), c: label("left") },
+    tracks: [
+      ["a", "b", "c"].map((composition, i) => ({ start: i * 8, end: i * 8 + 8, composition })),
+    ],
+  };
+  const { sequence } = await FilmProject.read(
+    [
+      file("film.json", JSON.stringify(doc), "root/film.json"),
+      ...["left", "right"].flatMap((folder) =>
+        ["look.cube", "label.ttf"].map((name) =>
+          file(name, folder + name, "root/" + folder + "/" + name),
+        ),
+      ),
+    ],
+    {},
+  );
+  const out = FilmProject.write(sequence, 1, undefined, true);
+  const native = parse(out);
+  assert.equal(out.assets.size, 4);
+  assert.deepEqual(native.compositions.a, native.compositions.c);
+  for (const [id, folder] of [
+    ["a", "left"],
+    ["b", "right"],
+  ]) {
+    const { luts, tracks, resources } = native.compositions[id];
+    assert.equal(resources, undefined);
+    assert.equal(tracks[0][0].effects[0].src, "grade");
+    const font = tracks[0][0].generator.font;
+    assert.equal(new TextDecoder().decode(out.assets.get(luts.grade)), folder + "look.cube");
+    assert.equal(new TextDecoder().decode(out.assets.get(font)), folder + "label.ttf");
+    assert.equal(sequence.meta.compositions[id].meta.luts.grade, "look.cube");
+  }
+  const archive = new DataView(await filmArchive(out).arrayBuffer());
+  assert.equal(archive.getUint16(archive.byteLength - 12, true), 5);
+  const files = Array.from(out.assets, ([name, bytes]) =>
+    file(name, new TextDecoder().decode(bytes)),
+  );
+  const reopened = await read(native, files);
+  assert.deepEqual(parse(FilmProject.write(reopened.sequence)), native);
+});
+
+test("composition validation rejects unknown references, nested children and out-of-budget canvases", async () => {
+  const shot = { start: 0, end: 1, composition: "badge" };
+  const root = { tracks: [[shot]] };
+  const badge = { size: [80, 36], tracks: [[{ start: 0, end: 1, solid: [1, 1, 1, 1] }]] };
+  for (const [change, error] of [
+    [{ size: undefined }, /size/],
+    [{ size: [0, 12] }, /canvas/],
+    [{ compositions: {} }, /one level/],
+    [{ tracks: [[shot]] }, /one level/],
+    [{ tracks: [[{ start: 0, end: 1, demo: "bearing" }]] }, /3D/],
+    [{ sound: [[{ input: "sample.wav" }]] }, /parent soundtrack/],
+    [{ shutter_samples: 1 }, /shutter/],
+    [{ shutter_samples: 2, shutter_deg: 180 }, /shutter/],
+  ]) {
+    await assert.rejects(
+      read({ ...root, compositions: { badge: { ...badge, ...change } } }),
+      error,
+    );
+  }
+  for (const [compositions, error] of [
+    [[], /map/],
+    [{}, /Unknown composition/],
+    [{ badge, a: badge, b: badge, c: badge, d: badge }, /four/],
+    [{ badge, full: { ...badge, size: [3840, 2160] } }, /budget/],
+  ])
+    await assert.rejects(read({ ...root, compositions }), error);
+  for (const [change, error] of [
+    [{ composition: "toString" }, /Unknown composition/],
+    [{ solid: [0, 0, 0, 1] }, /Choose one/],
+    [{ plate_clock: { first: 1, speed: [1, 1], rate: [24, 1] } }, /exceeds composition/],
+  ])
+    await assert.rejects(
+      read({ tracks: [[{ ...shot, ...change }]], compositions: { badge } }),
+      error,
+    );
+});

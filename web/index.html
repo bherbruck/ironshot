@@ -55,7 +55,7 @@
       <p id="projectAssets" hidden></p>
       <button type="button" id="filmToggle" aria-controls="filmIO" aria-expanded="false">Film JSON · Bloodshot v1<svg><use href="#down"/></svg></button>
       <div id="filmIO" hidden>
-        <p>Open a film with its local media or try the <button id="sampleFilm" type="button" title="Open an editable six-second film">title demo</button>.</p>
+        <p>Open a film with its media or try <button id="sampleFilm" type="button" title="Open an editable six-second film">titles</button> or <button id="sampleMotion" type="button" title="Edit a film with three linked compositions">linked clips</button>.</p>
         <label id="filmRate" hidden title="Enter a rate from 1–240 fps, such as 24 or 30000/1001">Sequence fps<input type="text" id="filmFps" spellcheck="false" list="frameRates" value="24"></label>
         <datalist id="frameRates">
           <option value="24000/1001" label="23.976"></option>
@@ -223,6 +223,8 @@
 </main>
 <section id="editor" aria-label="Shot sequence" hidden>
   <div class="edit-actions">
+    <button id="returnToFilm" hidden title="Return to the parent film with your changes">← Film</button>
+    <output id="childName" hidden></output>
     <div class="modes">
       <button id="sourceMode" title="Edit the source scene" aria-pressed="true">Source</button>
       <button id="programMode" title="Play or export the full sequence" aria-pressed="false">Sequence</button>
@@ -243,6 +245,7 @@
   </div>
   <div id="strip" aria-label="Choose a shot"></div>
   <div id="plateControls" class="shot-options" hidden>
+    <button id="editChild" hidden title="Edit this composition in all of its shots">Edit composition</button>
     <output id="plateSize"></output>
     <label hidden>Text <textarea id="titleText" aria-label="Title text" maxlength="2048" rows="1" spellcheck="false"></textarea></label>
     <label hidden>Size <input id="titleSize" aria-label="Type size" type="number" min="6" max="1024" step="any">px</label>

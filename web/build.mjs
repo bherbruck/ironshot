@@ -72,6 +72,22 @@ const wasm = readFileSync(join(out, "ironshot_bg.wasm")).toString("base64");
 const template = source("index.html");
 const titles = JSON.parse(readFileSync(join(root, "examples/bloodshot/coating.json"), "utf8"));
 titles.media.hub = "coated.webm";
+// MP4 support varies by browser. The standalone studies use VP9 proxies
+// with the same canvas, cadence and frame count as their source movies.
+const motion = ["motion", "assembly", "alloy", "fan"].map((name) => {
+  const file = name + ".json";
+  const project = JSON.parse(readFileSync(join(root, "examples/bloodshot", file), "utf8"));
+  if (name === "assembly") project.media.studio = "coupling.webm";
+  if (name === "fan") project.media.studio = "airflow.webm";
+  return [file, Buffer.from(JSON.stringify(project)).toString("base64"), "application/json"];
+});
+for (const name of ["coupling.webm", "airflow.webm"])
+  motion.push([name, readFileSync(join(root, "web", name)).toString("base64"), "video/webm"]);
+motion.push([
+  "openpbr.png",
+  readFileSync(join(root, "examples/bloodshot/openpbr.png")).toString("base64"),
+  "image/png",
+]);
 // The two exported material studies share all geometry and animation bytes.
 function splitAssembly(name) {
   const glb = readFileSync(join(root, "examples", name + ".glb"));
@@ -86,6 +102,7 @@ const html = template
   .replace("/* script */", () => js.replace(/<\/script/gi, "<\\/script"))
   .replace("__WASM__", () => wasm)
   .replace("__TITLE_EDIT__", () => Buffer.from(JSON.stringify(titles)).toString("base64"))
+  .replace('"__MOTION_FILES__"', () => JSON.stringify(motion))
   .replace("__TITLE_PLATE__", () => readFileSync(join(root, "web/coated.webm")).toString("base64"))
   .replace("__FONT_LICENSE__", () =>
     readFileSync(join(root, "web/fonts/LICENSE.txt")).toString("base64"),

@@ -4,7 +4,8 @@ class FilmGraphics {
   static required(sequence) {
     return (
       !!sequence &&
-      (!!sequence.meta.groups ||
+      (!!sequence.meta.compositions ||
+        !!sequence.meta.groups ||
         !!sequence.meta.luts ||
         sequence.items.some(({ plate }) => {
           const s = plate?.settings;
@@ -21,6 +22,18 @@ class FilmGraphics {
           );
         }))
     );
+  }
+
+  static validate(sequence) {
+    if (!FilmGraphics.required(sequence)) return;
+    for (const [id, child] of Object.entries(sequence.meta.compositions ?? {})) {
+      try {
+        new FilmGraphics(child).free();
+      } catch (e) {
+        throw Error("Composition " + id + ". " + (e.message ?? e));
+      }
+    }
+    new FilmGraphics(sequence).free();
   }
 
   #indices = new Map();
@@ -88,6 +101,13 @@ class FilmGraphics {
   free() {
     this.mixer.free();
   }
+  // Render the entire child in its own pixel grid. Its parent applies the
+  // display transform after resampling and compositing every layer.
+  picture({ meta, frame, grade, layers }) {
+    const [width, height] = meta.size;
+    for (const layer of this.begin(width, height, frame, grade, layers)) this.push(layer);
+    return this.mixer.finish_linear();
+  }
   begin(width, height, frame, grade, layers) {
     this.mixer.begin(width, height, frame, grade ?? "clip");
     // Resolve matte sources before consumers regardless of track order.
@@ -125,7 +145,8 @@ class FilmGraphics {
     const clip = this.#indices.get(index);
     const info = FilmGraphics.info(layer);
     if (shot.plate.settings.generator) this.mixer.generate(clip, info);
-    else if (decode) this.mixer.linear_plate(clip, info, media);
+    else if (decode || shot.plate.asset.composition != null)
+      this.mixer.linear_plate(clip, info, media);
     else this.mixer.plate(clip, info, media, shot.plate.asset.width);
   }
 }
