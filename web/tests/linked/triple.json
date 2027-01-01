@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "size": [112, 40],
+  "rate": "30000/1001",
+  "media": {
+    "tile": {
+      "type": "comp",
+      "path": "assets/tile.json"
+    },
+    "paper": {
+      "type": "solid",
+      "color": "#102030"
+    }
+  },
+  "clips": [
+    {
+      "id": "back",
+      "src": "paper",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 13
+    },
+    {
+      "id": "forward",
+      "src": "tile",
+      "track": 1,
+      "at": 2,
+      "in": 0,
+      "duration": 10,
+      "rect": [4, 8, 32, 24],
+      "transform": {
+        "tx": 2
+      }
+    },
+    {
+      "id": "reverse",
+      "src": "tile",
+      "track": 2,
+      "at": 2,
+      "in": 9,
+      "duration": 10,
+      "rect": [40, 8, 32, 24],
+      "speed": "-1",
+      "audio": false
+    },
+    {
+      "id": "hold",
+      "src": "tile",
+      "track": 3,
+      "at": 2,
+      "in": 5,
+      "duration": 10,
+      "rect": [76, 8, 32, 24],
+      "speed": "0",
+      "audio": false
+    }
+  ]
+}

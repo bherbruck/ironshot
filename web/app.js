@@ -1354,7 +1354,7 @@
         progress.value = `PNG · ${width} × ${height} · ${count} / ${limit} spp`;
         progress.style.setProperty("--ratio", count / limit);
         if (count === limit) {
-          download();
+          download(composite);
           queueDraw();
         }
       };
@@ -1375,7 +1375,7 @@
     if (composite) composite.step();
     else if (active === "gpu") device.capture(engine, width, height);
     else paintCpu(width, height);
-    download();
+    download(composite);
     queueDraw();
   }
   async function save() {
@@ -1405,9 +1405,13 @@
       queueDraw();
     }
   }
-  function download() {
+  function download(composite) {
     const canvas = sourceTimeline ? $("program") : active === "gpu" ? gpu : cpu;
     const filename = basename() + "-" + pad(timeline.frame) + ".png";
+    if (composite?.png) {
+      downloadBlob(new Blob([composite.png()], { type: "image/png" }), filename);
+      return;
+    }
     // Request the snapshot before WebGPU presents and releases the texture.
     canvas.toBlob((blob) => {
       if (!blob) {

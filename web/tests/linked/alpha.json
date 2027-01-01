@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "size": [72, 48],
+  "rate": "30000/1001",
+  "media": {
+    "tile": {
+      "type": "comp",
+      "path": "assets/tile.json"
+    }
+  },
+  "clips": [
+    {
+      "id": "single",
+      "src": "tile",
+      "track": 0,
+      "at": 1,
+      "in": 1,
+      "duration": 9,
+      "speed": "1/2",
+      "rect": [6, 8, 48, 32],
+      "fit": "contain",
+      "opacity": 0.75,
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 8,
+            "value": 12
+          }
+        ],
+        "ty": 1
+      }
+    }
+  ]
+}

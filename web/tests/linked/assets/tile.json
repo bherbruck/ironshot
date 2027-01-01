@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "size": [32, 24],
+  "rate": "24000/1001",
+  "media": {
+    "warm": {
+      "type": "gradient",
+      "from": "#FF300040",
+      "to": "#FFDA00C0",
+      "angle": 0
+    },
+    "mint": {
+      "type": "gradient",
+      "from": "#00FF7080",
+      "to": "#00DBFFD0",
+      "angle": 90
+    },
+    "cool": {
+      "type": "gradient",
+      "from": "#6080FFC0",
+      "to": "#CE30FF50",
+      "angle": 180
+    },
+    "dot": {
+      "type": "solid",
+      "color": "#FFFFF8B0",
+      "radius": 2
+    }
+  },
+  "clips": [
+    {
+      "id": "warm",
+      "src": "warm",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 2,
+      "rect": [4, 4, 24, 16]
+    },
+    {
+      "id": "mint",
+      "src": "mint",
+      "track": 0,
+      "at": 3,
+      "in": 0,
+      "duration": 2,
+      "rect": [4, 4, 24, 16]
+    },
+    {
+      "id": "cool",
+      "src": "cool",
+      "track": 0,
+      "at": 6,
+      "in": 0,
+      "duration": 2,
+      "rect": [4, 4, 24, 16]
+    },
+    {
+      "id": "dot0",
+      "src": "dot",
+      "track": 1,
+      "at": 0,
+      "in": 0,
+      "duration": 2,
+      "rect": [2, 8, 8, 8],
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 1,
+            "value": 20
+          }
+        ]
+      }
+    },
+    {
+      "id": "dot1",
+      "src": "dot",
+      "track": 1,
+      "at": 3,
+      "in": 0,
+      "duration": 2,
+      "rect": [2, 8, 8, 8],
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 1,
+            "value": 20
+          }
+        ]
+      }
+    },
+    {
+      "id": "dot2",
+      "src": "dot",
+      "track": 1,
+      "at": 6,
+      "in": 0,
+      "duration": 2,
+      "rect": [2, 8, 8, 8],
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 1,
+            "value": 20
+          }
+        ]
+      }
+    }
+  ]
+}

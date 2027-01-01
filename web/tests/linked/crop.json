@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "size": [80, 48],
+  "rate": "30000/1001",
+  "media": {
+    "tile": {
+      "type": "comp",
+      "path": "assets/tile.json"
+    },
+    "paper": {
+      "type": "solid",
+      "color": "#102030"
+    }
+  },
+  "clips": [
+    {
+      "id": "back",
+      "src": "paper",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 8
+    },
+    {
+      "id": "cropped",
+      "src": "tile",
+      "track": 1,
+      "at": 0,
+      "in": 2,
+      "duration": 8,
+      "rect": [12, 4, 52, 36],
+      "fit": "cover",
+      "fit_align": [
+        0.5,
+        [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 7,
+            "value": 1
+          }
+        ]
+      ],
+      "transform": {
+        "tx": 4,
+        "rotation": -5,
+        "opacity": 0.8
+      },
+      "effects": [
+        {
+          "type": "invert"
+        }
+      ]
+    }
+  ]
+}

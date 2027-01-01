@@ -117,7 +117,7 @@ pub(super) struct Mixer {
     scratch: Option<Frame>,
     grade: Option<Lighting>,
     exposure: f32,
-    output: Vec<u8>,
+    pub(super) output: Vec<u8>,
 }
 
 impl Mixer {

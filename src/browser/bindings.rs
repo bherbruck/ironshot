@@ -6,6 +6,21 @@ use crate::{Camera, Frame, Rasterizer};
 use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::{HtmlCanvasElement, ImageData};
 
+/// Encode straight RGBA before a canvas premultiplies it in eight bits.
+/// At low coverage that round trip can discard most of a channel's precision.
+pub(crate) fn still_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, JsValue> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) * 4 != rgba.len() as u64 {
+        return Err("No completed frame to export".into());
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(rgba, width, height, ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(png)
+}
+
 /// A reusable, CPU or WebGPU ready animation. The device has a separate lifetime.
 #[wasm_bindgen]
 pub struct Player {
@@ -396,6 +411,10 @@ impl FrameMixer {
         self.mixer.capture(rgba, operation, amount, opacity)?;
         Ok(())
     }
+    pub fn png(&self) -> Result<Vec<u8>, JsValue> {
+        still_png(self.width, self.height, &self.mixer.output)
+    }
+
     pub fn finish(&mut self, flatten: bool) -> Result<ImageData, JsValue> {
         ImageData::new_with_u8_clamped_array_and_sh(
             Clamped(self.mixer.finish(flatten)?),

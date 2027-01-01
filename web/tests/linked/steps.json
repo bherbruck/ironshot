@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "rate": "24",
+  "size": [32, 32],
+  "media": {
+    "panel": {
+      "type": "comp",
+      "path": "assets/step.json"
+    }
+  },
+  "clips": [
+    {
+      "id": "show",
+      "src": "panel",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 4,
+      "rect": [0, 0, 32, 16],
+      "transform": {
+        "ty": [
+          {
+            "at": 0,
+            "value": 0,
+            "ease": "hold"
+          },
+          {
+            "at": 2,
+            "value": 16
+          }
+        ]
+      }
+    }
+  ]
+}

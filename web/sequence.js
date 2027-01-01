@@ -476,6 +476,7 @@ class SequenceRenderer {
     };
     return {
       step,
+      png: direct ? null : () => (graphics?.mixer ?? this.#mixer).png(),
       get pixels() {
         // Copy the Wasm view before the encoder can grow its memory.
         return image ? image.data.slice() : output.getImageData(0, 0, width, height).data;

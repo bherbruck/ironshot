@@ -375,6 +375,10 @@ impl MotionMixer {
         LinearPlate::from_frame(self.finish_frame()?)
     }
 
+    pub fn png(&self) -> Result<Vec<u8>, JsValue> {
+        crate::browser::bindings::still_png(self.size[0], self.size[1], &self.output)
+    }
+
     pub fn finish(&mut self, flatten: bool) -> Result<ImageData, JsValue> {
         let mut frame = self.finish_frame()?;
         let planes = frame.planes_mut();
