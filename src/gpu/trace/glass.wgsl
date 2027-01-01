@@ -2,6 +2,17 @@
 // visible transmitting material scatters or uses textured absorption.
 override SCATTERING:bool = false;
 
+// Glass sampling depends on the path tracer's scattering specialization.
+// The shared atlas also compiles independently for surface and matte passes.
+fn optical_maps(offset:u32,uv:vec2f)->vec2f {
+    if offset==0u {return vec2f(1.);}
+    var thickness=1.;
+    if SCATTERING {
+        thickness=sample_map(atlas[offset+1u],uv,false).y;
+    }
+    return vec2f(sample_map(atlas[offset],uv,false).x,thickness);
+}
+
 // Dielectric Fresnel reflectance for relative IOR = incident / transmitted.
 fn boundary(cos_in:f32,eta:f32)->f32 {
     if eta==1. {return 0.;}

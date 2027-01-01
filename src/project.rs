@@ -142,7 +142,7 @@ impl Edit {
             "choose either fps or rate"
         );
         let [n, d] = file.rate.unwrap_or([file.fps.unwrap_or(args.fps), 1]);
-        let project_rate = FrameRate::new(n, d)?;
+        let project_rate = FrameRate::new(n, d).context("invalid project fps or rate")?;
         let rate = if explicit_fps {
             args.rate()?
         } else {
