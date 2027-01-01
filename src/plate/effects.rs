@@ -11,7 +11,7 @@ mod tests;
 use anyhow::{Context, Result, bail, ensure};
 use ironshot::{
     Frame,
-    glam::{Vec2, Vec3, Vec4, vec2, vec3},
+    glam::{Affine2, Vec2, Vec3, Vec4, vec2, vec3},
 };
 use params::Params;
 use rayon::prelude::*;
@@ -63,6 +63,8 @@ pub(crate) fn apply(
     local_frame: f64,
     fitted: [f32; 4],
     authored: [u32; 2],
+    inverse: Affine2,
+    opacity: f32,
 ) -> Result<()> {
     if effects.is_empty() {
         return Ok(());
@@ -95,9 +97,24 @@ pub(crate) fn apply(
     }
     rgb.par_iter_mut()
         .zip(alpha.par_iter_mut())
-        .zip(image.data.par_iter())
-        .for_each(|((c, p), &v)| {
-            p[3] = (v.w.clamp(0., 1.) * 255.).round() as u8;
+        .enumerate()
+        .for_each(|(i, (c, p))| {
+            // Transform the finished layer, so masks, frames and shadows
+            // move with the source. Filter coverage and premultiplied RGB together.
+            let v = if inverse == Affine2::IDENTITY {
+                image.data[i]
+            } else {
+                let q = vec2((i % w) as f32, (i / w) as f32) + 0.5;
+                let uv = inverse.transform_point2(q / image.scale) * image.scale;
+                if uv.cmplt(Vec2::splat(-0.5)).any()
+                    || uv.cmpgt(vec2(w as f32, h as f32) + 0.5).any()
+                {
+                    Vec4::ZERO
+                } else {
+                    image.sample(uv, true)
+                }
+            };
+            p[3] = ((v.w * opacity).clamp(0., 1.) * 255.).round() as u8;
             *c = if p[3] == 0 { Vec3::ZERO } else { straight(v) };
         });
     Ok(())

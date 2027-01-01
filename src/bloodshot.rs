@@ -1,6 +1,7 @@
 //! Translate supported Bloodshot v1 edits before constructing the renderer.
 mod cli;
 mod media;
+mod span;
 use anyhow::{Context, Result, bail, ensure};
 pub(super) use cli::Command;
 use ironshot::animation::FrameRate;
@@ -359,6 +360,11 @@ impl Clip {
             rate: [clock.numerator(), clock.denominator()],
         };
         let last = mapping.time(self.duration - 1)?;
+        if !mapping.pictures
+            && let Some(span) = asset.span
+        {
+            span.check(fps, self, n, d, video)?;
+        }
         if let Some((seq, count)) = asset.sequence {
             ensure!(
                 seq.frame_at(mapping.time(0)?.max(last)) < count as u64,

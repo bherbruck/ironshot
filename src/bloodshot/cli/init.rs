@@ -1,5 +1,6 @@
 //! Build an editable Bloodshot v1 timeline from local media in argument order.
 
+use super::super::span::Span;
 use super::{ops::revision, parent, relative_base};
 use anyhow::{Context, Result, bail, ensure};
 use ironshot::animation::FrameRate;
@@ -74,81 +75,6 @@ fn canvas(size: [u32; 2]) -> Result<[u32; 2]> {
         "expected even dimensions in 16..7680 within the 32-megapixel limit"
     );
     Ok(size)
-}
-
-// Preserve stream ticks until the final project-frame rounding operation.
-#[derive(Clone, Copy, Debug)]
-struct Span {
-    ticks: u64,
-    scale: u64,
-}
-
-impl Span {
-    fn pictures(n: u32, fps: FrameRate) -> Self {
-        Self {
-            ticks: u64::from(n) * u64::from(fps.denominator()),
-            scale: u64::from(fps.numerator()),
-        }
-    }
-
-    fn frames(self, rate: FrameRate, tail: bool) -> Result<u32> {
-        let ticks = u128::from(self.ticks) * u128::from(rate.numerator());
-        let scale = u128::from(self.scale) * u128::from(rate.denominator());
-        let count = if tail {
-            ticks.div_ceil(scale)
-        } else {
-            ticks / scale
-        };
-        ensure!(count > 0, "source shorter than one project frame");
-        count
-            .try_into()
-            .context("source duration exceeds frame range")
-    }
-
-    fn decimal(text: &str) -> Option<Self> {
-        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-        let scale = 10u64.checked_pow(fraction.len().try_into().ok()?)?;
-        let ticks = format!("{whole}{fraction}").parse().ok()?;
-        (ticks > 0).then_some(Self { ticks, scale })
-    }
-
-    fn timestamp(text: &str) -> Option<Self> {
-        // Matroska frequently records durations in per-stream tags while
-        // the container time includes a longer audio track.
-        let (hours, rest) = text.split_once(':')?;
-        let (minutes, seconds) = rest.split_once(':')?;
-        let minutes = hours
-            .parse::<u64>()
-            .ok()?
-            .checked_mul(60)?
-            .checked_add(minutes.parse().ok()?)?;
-        let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
-        let seconds = minutes.checked_mul(60)?.checked_add(whole.parse().ok()?)?;
-        Self::decimal(&format!("{seconds}.{fraction}"))
-    }
-
-    fn probe(stream: &Value, container: &Value) -> Option<Self> {
-        if let Some(ticks) = stream["duration_ts"].as_u64().filter(|&n| n > 0)
-            && let Some((n, d)) = stream["time_base"].as_str().and_then(|s| s.split_once('/'))
-            && let (Ok(n), Ok(scale)) = (n.parse::<u64>(), d.parse::<u64>())
-            && n > 0
-            && scale > 0
-        {
-            return Some(Self {
-                ticks: ticks.checked_mul(n)?,
-                scale,
-            });
-        }
-        stream["duration"]
-            .as_str()
-            .and_then(Self::decimal)
-            .or_else(|| {
-                stream["tags"]["DURATION"]
-                    .as_str()
-                    .and_then(Self::timestamp)
-            })
-            .or_else(|| container["duration"].as_str().and_then(Self::decimal))
-    }
 }
 
 #[derive(Debug)]

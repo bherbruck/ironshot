@@ -45,6 +45,7 @@ pub(super) fn composition(id: &str, spec: Value, base: &Path) -> Result<(Value, 
     Ok((
         film,
         Asset {
+            span: None,
             visual: Some(json!({"composition":id,"plate_rate":[n,d]})),
             audio: None,
             sequence: Some((FrameRate::new(n, d)?, end.try_into()?)),
@@ -56,6 +57,7 @@ pub(super) fn composition(id: &str, spec: Value, base: &Path) -> Result<(Value, 
 }
 
 pub(super) struct Asset {
+    pub span: Option<span::Span>,
     pub pictures: Option<Vec<f64>>,
     pub visual: Option<Value>,
     pub audio: Option<String>,
@@ -140,6 +142,7 @@ fn color(text: &str) -> Result<Value> {
 impl Asset {
     pub fn read(mut spec: Value, base: &Path) -> Result<Self> {
         let mut asset = Self {
+            span: None,
             pictures: None,
             visual: None,
             audio: None,
@@ -170,7 +173,7 @@ impl Asset {
                             "-protocol_whitelist",
                             "file,pipe",
                             "-show_entries",
-                            "stream=codec_type:stream_disposition=attached_pic",
+                            "stream=codec_type,duration,duration_ts,time_base:stream_tags=DURATION:stream_disposition=attached_pic:format=duration",
                             "-of",
                             "json",
                             "-i",
@@ -182,12 +185,17 @@ impl Asset {
                     let probe: Value = serde_json::from_slice(&output.stdout)?;
                     for stream in probe["streams"].as_array().context("no streams")? {
                         if stream["codec_type"] == "video"
+                            && asset.visual.is_none()
                             && stream["disposition"]["attached_pic"] != 1
                         {
+                            asset.span = span::Span::probe(stream, &probe["format"]);
                             asset.visual = Some(json!({"plate":name}));
                             asset.animated = true;
                         }
                         if stream["codec_type"] == "audio" {
+                            if !asset.animated && asset.audio.is_none() {
+                                asset.span = span::Span::probe(stream, &probe["format"]);
+                            }
                             asset.audio = Some(name.to_owned());
                         }
                     }

@@ -3,7 +3,9 @@
 The native CPU compositor reads the `effects` array on a Bloodshot v1
 picture clip. It runs at most 16 effects in array order. Each effect sees
 the result of the preceding one, including changes to coverage. The same
-array works on a native plate clip.
+array works on a native plate clip. Effects run on the fitted layer before
+its [transform](plate-transform.md). A frame, key or shadow moves with
+the image. The transform's opacity multiplies the resulting coverage.
 
 For example, this stack keys a green background, contracts the edge, then
 brightens the subject over the first 24 frames and adds a shadow.

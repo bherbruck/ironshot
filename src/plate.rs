@@ -560,6 +560,13 @@ impl Pixels {
                 .transform
                 .inverse(local_frame, corner * pixels, area * pixels, canvas);
         let opacity = placement.transform.opacity(local_frame);
+        let has_effects = !placement.effects.is_empty();
+        let lookup = if has_effects {
+            Affine2::IDENTITY
+        } else {
+            inverse
+        };
+        let coverage = if has_effects { 1. } else { opacity };
         let crop = rect.is_some() || placement.canvas.is_some() || inverse != Affine2::IDENTITY;
         ensure!(
             origin.is_finite() && extent.is_finite() && extent.min_element() > 0.,
@@ -585,7 +592,7 @@ impl Pixels {
                         image.data[i]
                     } else {
                         let p = vec2((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
-                        let p = inverse.transform_point2(p * pixels) / pixels;
+                        let p = lookup.transform_point2(p * pixels) / pixels;
                         if crop && (p.cmplt(corner).any() || p.cmpge(corner + area).any()) {
                             return Vec4::ZERO;
                         }
@@ -599,7 +606,7 @@ impl Pixels {
                         color += at(layer).truncate() * delta;
                     }
                     *rgb = (color / sample.w) * gain;
-                    rgba[3] = (sample.w * opacity * 255.).round() as u8;
+                    rgba[3] = (sample.w * coverage * 255.).round() as u8;
                 }
             });
         if !placement.effects.is_empty() {
@@ -609,6 +616,8 @@ impl Pixels {
                 local_frame,
                 [origin.x, origin.y, extent.x, extent.y],
                 authored,
+                inverse,
+                opacity,
             )?;
         }
         Ok(frame)

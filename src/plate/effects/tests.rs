@@ -17,7 +17,16 @@ fn render(size: [u32; 2], pixels: &[Vec4], effects: &[Value], time: f64) -> Fram
         a[3] = (255. * v.w).round() as u8;
     }
     validate(effects, 10).unwrap();
-    apply(&mut f, effects, time, [0., 0., w as f32, h as f32], size).unwrap();
+    apply(
+        &mut f,
+        effects,
+        time,
+        [0., 0., w as f32, h as f32],
+        size,
+        Affine2::IDENTITY,
+        1.,
+    )
+    .unwrap();
     f
 }
 
@@ -33,7 +42,18 @@ fn curves_order_and_transactional_validation() {
     let original = out.linear().unwrap()[0];
     assert_eq!(original, Vec3::splat(1.5));
     let invalid = json!({"type":"mask"});
-    assert!(apply(&mut out, &[grade, invalid], 2., [0., 0., 1., 1.], [1, 1]).is_err());
+    assert!(
+        apply(
+            &mut out,
+            &[grade, invalid],
+            2.,
+            [0., 0., 1., 1.],
+            [1, 1],
+            Affine2::IDENTITY,
+            1.
+        )
+        .is_err()
+    );
     assert_eq!(original, out.linear().unwrap()[0]);
     for v in [
         json!({"type":"blur","radius":251}),
@@ -84,7 +104,16 @@ fn key_blur_and_shadow_keep_coverage_separate_from_straight_color() {
 fn geometry_and_resolution() {
     let mask = json!({"type":"mask","shape":"rounded_box","center_x":0.5,"center_y":0.5,"half_width":0.5,"half_height":0.5});
     let mut out = render([4, 2], &[Vec4::ONE; 8], &[], 0.);
-    apply(&mut out, &[mask], 0., [0., 0., 4., 2.], [2, 1]).unwrap();
+    apply(
+        &mut out,
+        &[mask],
+        0.,
+        [0., 0., 4., 2.],
+        [2, 1],
+        Affine2::IDENTITY,
+        1.,
+    )
+    .unwrap();
     let a = out
         .rgba()
         .as_chunks::<4>()

@@ -236,6 +236,14 @@ fn ntsc_streams_retain_video_cadence_and_exact_audio_boundaries() {
         true,
     );
     assert_eq!(probe("trim.wav", "stream=duration_ts"), "11211");
+    let mut cut = doc;
+    cut["clips"][0]["in"] = json!(0);
+    cut["clips"][0]["speed"] = json!("5/4");
+    for (frames, ok) in [(96, true), (97, false)] {
+        cut["clips"][0]["duration"] = json!(frames);
+        fs::write(dir.join("speed.json"), cut.to_string()).unwrap();
+        run(dir, &["project", "validate", "speed.json"], ok);
+    }
     run(
         dir,
         &["--project", "in.json", "--limit", "9", "-o", "test.mp4"],

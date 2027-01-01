@@ -39,6 +39,21 @@ fn render(dir: &Path, source: &str, frame: u32, options: &[&str]) -> RgbaImage {
 }
 
 #[test]
+fn a_frame_mask_moves_with_the_transformed_layer() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let mut film = project(json!({"type":"solid","color":"#FF0000"}));
+    let clip = &mut film["clips"][1];
+    clip["transform"] = json!({"tx":12});
+    clip["effects"] = json!([{"type":"frame","rect":[4,4,4,4]}]);
+    fs::write(dir.join("move.json"), film.to_string()).unwrap();
+    let img = render(dir, "move.json", 2, &[]);
+    assert_eq!(img.get_pixel(6, 6).0, [0, 0, 0, 255]);
+    assert_eq!(img.get_pixel(18, 6).0, [255, 0, 0, 255]);
+    assert_eq!(img.get_pixel(22, 6).0, [0, 0, 0, 255]);
+}
+
+#[test]
 fn motion_applies_after_rect_and_opacity_multiplies_in_linear_light() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
