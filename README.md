@@ -4,11 +4,19 @@
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
+**[Open the projection lens](https://bherbruck.github.io/ironshot/#lens)** · [Compare with Cycles Shadow Caustics](https://bherbruck.github.io/ironshot/compare/#lens/query) · [Photon mapping guide](docs/caustics.md)
+
+[![A rotating glass element focuses light into a five-lobed pattern on ceramic](docs/compare/lens-query.png)](https://bherbruck.github.io/ironshot/#lens)
+
+Pause the lens animation to refine the WebGPU image. Under **Camera & light paths**, turn caustics off and back on to compare the projection. In the matched shot, Ironshot and Cycles differed by 11.354 levels out of 255 on average, with a peak error of 168. The [study](docs/compare/lens.md) includes the display settings, six reference images and all 144 poses of the native backend comparison.
+
+[Browser project](https://github.com/bherbruck/ironshot/releases/download/lens-preview/lens.ironshot) · [Native film](https://github.com/bherbruck/ironshot/releases/download/lens-preview/lens.json) · [Lens GLB](examples/lens.glb) · [All 432 PNGs and measurements](https://github.com/bherbruck/ironshot/releases/download/lens-preview/lens-frames.zip)
+
 **[Try the Focus studio](https://bherbruck.github.io/ironshot/#focus)** · [Compare all 96 animation frames](https://bherbruck.github.io/ironshot/compare/focus/) · [Desktop and browser stills](https://bherbruck.github.io/ironshot/compare/#focus/query) · [Area lighting guide](docs/area-lights.md)
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/focus-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/focus-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/focus-preview/ironshot.html) · [Watch Focus](https://github.com/bherbruck/ironshot/releases/download/focus-preview/focus.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/focus-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/focus-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/lens-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/lens-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/lens-preview/ironshot.html) · [Watch Lens](https://github.com/bherbruck/ironshot/releases/download/lens-preview/lens.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/lens-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/lens-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
