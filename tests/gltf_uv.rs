@@ -600,3 +600,117 @@ fn transformed_independent_prints_render_after_collecting_applying_and_reexporti
     assert_ne!(draw(&mut default.scene).rgba(), actual.rgba());
     compare_samples(&load(&doc).unwrap(), &default.scene, 0.007);
 }
+
+fn thickness_model(uv: [[f32; 2]; 4]) -> Value {
+    let mut doc = model(uv);
+    doc["extensionsUsed"] = json!([
+        "KHR_texture_transform",
+        "KHR_materials_volume",
+        "KHR_materials_transmission"
+    ]);
+    doc["extensionsRequired"] = doc["extensionsUsed"].clone();
+    doc["materials"][0] = json!({
+        "pbrMetallicRoughness":{"metallicFactor":0.},
+        "extensions":{
+            "KHR_materials_transmission":{
+                "transmissionFactor":0.8,
+                "transmissionTexture":{"index":0,"texCoord":0}
+            },
+            "KHR_materials_volume":{
+                "thicknessFactor":3.5,"attenuationDistance":2.,"attenuationColor":[0.25,0.5,1.0],
+                "thicknessTexture":{"index":0,"texCoord":0,"extensions":{
+                    "KHR_texture_transform":{"texCoord":1,"scale":[0.8,0.7],"offset":[0.1,0.2]}
+                }}
+            }
+        }
+    });
+    doc
+}
+
+#[test]
+fn volume_uses_green_from_its_own_uv_channel_for_both_affine_and_atlas_paths() {
+    let texture = TextureMap::new(Texture::from_rgba8(16, 16, image(0).into_raw()).unwrap());
+    for (uv, vertices, tol) in [(ROTATED, 4, 1e-5), (INDEPENDENT, 6, 0.004)] {
+        let scene = load(&thickness_model(uv)).unwrap();
+        let copy = export::glb(&scene).unwrap();
+        let restored = import::gltf_scene(&copy).unwrap();
+        for asset in [&scene, &restored] {
+            let part = &asset.instances[0];
+            assert_eq!(part.mesh.positions().len(), vertices);
+            assert!(Arc::ptr_eq(
+                part.textures.as_ref().unwrap(),
+                asset.instances[1].textures.as_ref().unwrap()
+            ));
+            let maps = part.textures.as_ref().unwrap();
+            assert_eq!(maps.thickness_factor(), Some(3.5));
+            if vertices == 4 {
+                assert_eq!(
+                    maps.thickness_texture().unwrap().texture.rgba(),
+                    image(0).as_raw()
+                );
+            } else {
+                assert_eq!(
+                    maps.thickness_texture().unwrap().transform,
+                    Affine2::IDENTITY
+                );
+            }
+            let weights = Vec3::new(0.28, 0.49, 0.23);
+            for (face, ids) in [(0, [0, 1, 2]), (1, [0, 2, 3])] {
+                let sample = |stream: [[f32; 2]; 4]| {
+                    let [a, b, c] = ids.map(|i| Vec2::from_array(stream[i]));
+                    a * weights.x + b * weights.y + c * weights.z
+                };
+                let red = texture.sample_data(sample(PRIMARY)).x;
+                let green = texture
+                    .sample_data(sample(uv) * Vec2::new(0.8, 0.7) + Vec2::new(0.1, 0.2))
+                    .y;
+                let expected = Vec3::new(0.25, 0.5, 1.).map(|v| v.powf(green));
+                let material = part.surface(face, weights, Vec3::Z).0;
+                assert!((material.transmission - 0.8 * red).abs() < tol);
+                assert!(material.transmittance(2.).abs_diff_eq(expected, tol));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_variant_can_add_volume_to_a_different_uv_layout_and_reuse_an_atlas() {
+    let mut doc = alternate_finish();
+    doc["extensionsUsed"].as_array_mut().unwrap().extend([
+        json!("KHR_materials_volume"),
+        json!("KHR_materials_transmission"),
+    ]);
+    let mut volume = thickness_model(INDEPENDENT)["materials"][0].clone();
+    volume["extensions"]["KHR_materials_transmission"]
+        .as_object_mut()
+        .unwrap()
+        .remove("transmissionTexture");
+    doc["materials"][1] = volume;
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let options = GltfOptions::default();
+    let selected = options.from_slice_variant(&bytes, 0).unwrap();
+    let (model, variants) = options.from_slice_variants(&bytes).unwrap();
+    let copy = export::glb_with_variants(&model.scene, None, &variants).unwrap();
+    let restored = options.from_slice_variant(&copy, 0).unwrap();
+    let default = options.from_slice(&copy).unwrap();
+    assert!(
+        default.scene.instances[0]
+            .textures
+            .as_ref()
+            .unwrap()
+            .thickness_texture()
+            .is_none()
+    );
+    let maps = restored.scene.instances[0].textures.as_ref().unwrap();
+    assert!(maps.transmission_texture().is_none());
+    assert!(maps.thickness_texture().is_some());
+    for face in 0..2 {
+        let rgb = |scene: &Scene| {
+            scene.instances[0]
+                .surface(face, Vec3::splat(1. / 3.), Vec3::Z)
+                .0
+                .transmittance(1.7)
+        };
+        assert!(rgb(&restored.scene).abs_diff_eq(rgb(&selected.scene), 0.003));
+    }
+}

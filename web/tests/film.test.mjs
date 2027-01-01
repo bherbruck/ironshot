@@ -133,7 +133,7 @@ test("unsupported native features fail with actionable errors", async () => {
   const spec = { start: 0, end: 12 };
   for (const [partial, pattern] of [
     [{ plate: "movie.mp4" }, /Missing plate/],
-    [{ plate: "movie.exr" }, /native renderer/],
+    [{ plate: "movie.####.exr" }, /native renderer/],
     [{ opacity: 1.7 }, /opacity/],
     [{ transparent: "yes" }, /background/],
     [{ fade_in: -1 }, /fades/],

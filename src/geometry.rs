@@ -19,6 +19,7 @@
 
 mod bevel;
 mod extrusion;
+mod inspection;
 mod polygon;
 mod refine;
 mod remesh;
@@ -32,6 +33,10 @@ pub use bevel::{BevelOptions, bevel};
 pub use extrusion::{
     ExtrudeOptions, FittedExtrusion, extrude, extrude_contours, extrude_polygon,
     extrude_with_holes, rounded_rectangle,
+};
+pub use inspection::{
+    InspectionExamples, InspectionOptions, Intersection, IntersectionKind, MeshInspection,
+    ShellInfo, inspect_mesh,
 };
 pub use polygon::{Contour, Profile};
 pub use refine::{Displacement, displace, displace_height, subdivide_loop};

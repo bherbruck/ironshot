@@ -367,8 +367,9 @@ impl Solver<'_> {
         &self.display
     }
 
-    /// Seek to absolute time without varying the integration step. Fractional
-    /// ticks interpolate two solved states without changing subsequent frames.
+    /// Seek to absolute time. With moving meshes a fractional tick solves
+    /// only through the requested instant, so a late sweep cannot launch
+    /// particles early. Other scenes interpolate the adjacent tick states.
     pub fn seek(&mut self, time: Duration) -> Result<(), SimulationError> {
         const NANOS: u128 = 1_000_000_000;
         let ticks = time.as_nanos() * u128::from(self.world.ticks_per_second);
@@ -386,6 +387,7 @@ impl Solver<'_> {
                 &mut self.multipliers,
                 &mut self.contacts,
                 self.tick,
+                None,
             ) {
                 self.state.copy_from_slice(&self.world.particles);
                 self.tick = 0;
@@ -396,6 +398,7 @@ impl Solver<'_> {
         self.display.copy_from_slice(&self.state);
         let fraction = (ticks % NANOS) as f32 / NANOS as f32;
         if fraction > 0.0 {
+            let moving = self.world.meshes.iter().any(MeshCollider::animated);
             if let Err(error) = step(
                 self.world,
                 &mut self.display,
@@ -403,9 +406,13 @@ impl Solver<'_> {
                 &mut self.multipliers,
                 &mut self.contacts,
                 self.tick,
+                moving.then_some(time),
             ) {
                 self.display.copy_from_slice(&self.state);
                 return Err(error);
+            }
+            if moving {
+                return Ok(());
             }
             for (p, previous) in self.display.iter_mut().zip(&self.state) {
                 p.position = previous.position.lerp(p.position, fraction);
@@ -451,11 +458,26 @@ fn step(
     multipliers: &mut [f32],
     contacts: &mut contact::Workspace,
     tick: u64,
+    stop: Option<Duration>,
 ) -> Result<(), SimulationError> {
-    let hz = f32::from(world.ticks_per_second);
+    let slices = contacts.schedule(world, tick, stop)?;
+    for slice in 0..slices {
+        let hz = contacts.prepare(world, slice, particles)?;
+        integrate(world, particles, previous, multipliers, contacts, hz)?;
+    }
+    Ok(())
+}
+
+fn integrate(
+    world: &World,
+    particles: &mut [Particle],
+    previous: &mut [Vec3],
+    multipliers: &mut [f32],
+    contacts: &mut contact::Workspace,
+    hz: f32,
+) -> Result<(), SimulationError> {
     let dt = hz.recip();
     let decay = (-world.damping * dt).exp();
-    contacts.prepare(world, tick, particles)?;
     for (p, last) in particles.iter_mut().zip(previous.iter_mut()) {
         *last = p.position;
         if p.inverse_mass != 0.0 {

@@ -3,10 +3,7 @@
 use super::{Budget, Coordinates, ImportError, Invalid, Kind, Maps, Mesh, Sources, TextureMap};
 use crate::texture::{Filter, Texture, Wrap};
 use glam::{Mat2, Vec2, Vec3, Vec4};
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    sync::Arc,
-};
+use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(in crate::import) struct Layout {
@@ -61,9 +58,9 @@ pub(super) fn bake(
     // Plan once across every selectable material. Use the largest transformed
     // footprint and charge the image budget for unique output planes only.
     for source in sources.iter() {
-        let mut maps = source.maps.as_deref().cloned().unwrap_or_default();
-        paint |= colors.is_some() && maps.base_color.is_none();
-        for (set, map, kind) in source.channels.bindings(&mut maps) {
+        let mut layers = source.layers();
+        paint |= colors.is_some() && layers.maps.base_color.is_none();
+        for (set, map, kind) in source.channels.bindings(&mut layers) {
             let Entry::Vacant(slot) = planes.entry(Plane::new(set, map, kind)) else {
                 continue;
             };
@@ -121,8 +118,8 @@ pub(super) fn bake(
         if source.maps.is_none() && tint_only.is_none() {
             continue;
         }
-        let mut maps = source.maps.as_deref().cloned().unwrap_or_default();
-        for (set, map, kind) in source.channels.bindings(&mut maps) {
+        let mut layers = source.layers();
+        for (set, map, kind) in source.channels.bindings(&mut layers) {
             let result = planes.get_mut(&Plane::new(set, map, kind)).unwrap();
             if let Some(baked) = result {
                 *map = baked.clone();
@@ -132,10 +129,10 @@ pub(super) fn bake(
                 *result = Some(map.clone());
             }
         }
-        if maps.base_color.is_none() {
-            maps.base_color = tint_only.clone();
+        if layers.maps.base_color.is_none() {
+            layers.maps.base_color = tint_only.clone();
         }
-        source.maps = Some(Arc::new(maps));
+        source.maps = Some(layers.finish());
     }
     Ok(layout)
 }

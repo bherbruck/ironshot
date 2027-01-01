@@ -260,7 +260,7 @@ pub(super) fn run(args: &Args, matches: &ArgMatches) -> Result<()> {
                 "unexpected Blender output dimensions"
             );
             frame.replace_rgba(rgba.as_raw())?;
-            out.write(frame, u64::from(i), args.fps)?;
+            out.write(frame, u64::from(i), args.rate()?)?;
         } else if target.still() {
             publish(&image, &destination)?;
         } else if target != Target::Bench {

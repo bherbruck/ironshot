@@ -1,6 +1,8 @@
 //! Continuous collision detection for linearly moving convex features.
 use super::DVec3;
 
+pub(crate) mod curve;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Motion {
     pub start: DVec3,

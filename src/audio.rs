@@ -122,7 +122,8 @@ pub(super) fn prepare(args: &Args, encoder: &mut Command, prores: bool) -> Resul
 fn render(args: &Args) -> Result<TempDir> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("stereo.f32le");
-    let boundary = |frame: u64| (frame * u64::from(RATE)).div_ceil(u64::from(args.fps));
+    let rate = args.rate()?;
+    let boundary = |frame: u64| rate.first_sample(frame, RATE);
     let offset = boundary(u64::from(args.at));
     let end = boundary(u64::from(args.at) + u64::from(args.frames));
     let count = end - offset;

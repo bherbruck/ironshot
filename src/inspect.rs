@@ -12,10 +12,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod topology;
+
 #[derive(Debug, Clone, Subcommand)]
 pub(super) enum Command {
+    /// Validate, inspect, convert and render Ironshot and Bloodshot v1 edits.
+    #[command(subcommand)]
+    Project(crate::bloodshot::Command),
     /// Search the Rust API, controls, example call sites and guides without a checkout.
     Catalog(crate::catalog::Search),
+    /// Inspect shell orientation, boundaries, duplicate faces and intersections.
+    Topology(topology::Options),
     /// Package EXR light groups as an offline browser mixer with PNG and film JSON export.
     Relight {
         file: PathBuf,
@@ -102,10 +109,23 @@ fn numbered(path: &Path) -> Option<(u64, String)> {
     Some((id, prefix.to_owned()))
 }
 
+fn scene_at(file: &Path, clip: Option<usize>, time: Option<f32>) -> Result<ironshot::Scene> {
+    let Some(clip) = clip else {
+        return Ok(ironshot::import::load(file)?);
+    };
+    let (mut scene, motion) = ironshot::import::load_animated(file, clip)?;
+    let t = time.unwrap_or_default();
+    ensure!((0.0..=motion.duration()).contains(&t), "time outside clip");
+    motion.try_pose(&mut scene, t)?;
+    Ok(scene)
+}
+
 impl Command {
     pub fn run(self) -> Result<()> {
         match self {
             Self::Catalog(search) => return search.run(),
+            Self::Project(command) => return command.run(),
+            Self::Topology(options) => return options.run(),
             Self::Relight {
                 file,
                 output,
@@ -119,20 +139,12 @@ impl Command {
                 clip,
                 time,
             } => {
-                use ironshot::{clearance::Surface, import};
+                use ironshot::clearance::Surface;
                 ensure!(
                     a != b && minimum.is_finite() && minimum >= 0.,
                     "use distinct part IDs and a finite nonnegative minimum"
                 );
-                let scene = if let Some(clip) = clip {
-                    let (mut scene, motion) = import::load_animated(file, clip)?;
-                    let t = time.unwrap_or_default();
-                    ensure!((0.0..=motion.duration()).contains(&t), "time outside clip");
-                    motion.try_pose(&mut scene, t)?;
-                    scene
-                } else {
-                    import::load(file)?
-                };
+                let scene = scene_at(&file, clip, time)?;
                 let surface = |id| -> Result<Surface> {
                     let part = scene
                         .instances

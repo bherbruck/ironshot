@@ -69,6 +69,9 @@ test("sampling honors cadence, fractional offsets, freezes, reverse and exclusiv
     { fit: "crop" },
     { position: [0] },
     { plate_fps: 241 },
+    { plate_exposure: 32.1 },
+    { plate_exposure: Number.NaN },
+    { exr_pass: "Depth.Z" },
     { offset: -2 },
     { keys: [[0, 0.5]] },
   ]) {
@@ -77,7 +80,7 @@ test("sampling honors cadence, fractional offsets, freezes, reverse and exclusiv
   assert.throws(
     () => new ShotSequence([{ ...shot, plate: new PlateClip(video, { ...base, offset: 7 }) }]),
   );
-  assert.throws(() => new PlateAsset("invalid.exr", Uint8Array.of(1)), /EXR/);
+  assert.throws(() => new PlateAsset("invalid.tiff", Uint8Array.of(1)), /EXR/);
   assert.throws(() => new PlateAsset("large.webm", { length: (64 << 20) + 1 }), /64 MiB/);
 });
 
@@ -93,6 +96,60 @@ test("reject malformed and oversized stills before bitmap allocation", async () 
   );
 });
 
+test("float passes stay live across a cut or seek only while visible", async () => {
+  let decoded = 0,
+    released = 0;
+  const make = () => ({
+    id: ++decoded,
+    free() {
+      released++;
+    },
+  });
+  const asset = Object.assign(new PlateAsset("passes.exr", Uint8Array.of(1)), {
+    width: 1024,
+    height: 1024,
+    defaultPass: "",
+    groups: [""],
+    channels: ["Z"],
+    planes: new Map([
+      ["", make],
+      ["Z", () => make()],
+    ]),
+  });
+  const layer = (pass, ev) => new PlateClip(asset, { ...base, exr_pass: pass, plate_exposure: ev });
+  assert.throws(() => layer("Missing", 1), /No EXR pass/);
+  const sequence = new ShotSequence([
+    { ...shot, plate: layer(undefined, -32) },
+    { ...shot, plate: layer(undefined, +32) },
+    { ...shot, plate: layer("Z", -2) },
+  ]);
+  const pool = new PlatePool();
+  const frame = async (n) => (await pool.prepare(sequence.sample(n), () => true)).layers[0].media;
+  assert.equal(await frame(0), await frame(81));
+  assert.equal(decoded, 1);
+  assert.equal((await frame(96)).id, 2);
+  assert.equal(released, 1);
+  assert.equal((await frame(0)).id, 3);
+  pool.clear();
+  assert.equal(released, 3);
+  const native = JSON.parse(new TextDecoder().decode(FilmProject.write(sequence).bytes));
+  assert.equal(native.tracks[0][2].exr_pass, "Z");
+  assert.deepEqual(
+    native.tracks[0].map((s) => s.plate_exposure),
+    [-32, 32, -2],
+  );
+  asset.width = 4096;
+  asset.height = 2048;
+  assert.throws(
+    () =>
+      new ShotSequence([
+        { ...shot, plate: layer(undefined, 0) },
+        { ...shot, plate: layer("Z", 0), track: 1 },
+      ]),
+    /128 MiB/,
+  );
+});
+
 test("the decode budget counts overlapping samples but permits sequential shots", () => {
   const asset = Object.assign(new PlateAsset("large.webm", Uint8Array.of(1)), {
     duration: 2,
@@ -101,8 +158,8 @@ test("the decode budget counts overlapping samples but permits sequential shots"
   });
   const scene = { ...shot, plate: new PlateClip(asset, base) };
   assert.equal(new ShotSequence([scene, scene]).length, 96);
-  assert.throws(() => new ShotSequence([scene, { ...scene, transition: "wipe" }]), /megapixels/);
-  assert.throws(() => new ShotSequence([scene, { ...scene, track: 1, gap: 1 }]), /megapixels/);
+  assert.throws(() => new ShotSequence([scene, { ...scene, transition: "wipe" }]), /128 MiB/);
+  assert.throws(() => new ShotSequence([scene, { ...scene, track: 1, gap: 1 }]), /128 MiB/);
 });
 
 test("native timing retains sampled frames after trims and reverse at alternate rates", () => {

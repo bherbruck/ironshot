@@ -1167,6 +1167,10 @@ body[data-editor] {
 #plateControls #plateFps {
   width: 56px;
 }
+#plateControls #platePass {
+  max-width: 145px;
+  text-overflow: ellipsis;
+}
 #plateControls label {
   gap: 3px;
 }
@@ -1466,6 +1470,10 @@ body[data-program]
 }
 body[data-program] #viewport {
   pointer-events: none;
+}
+/* The studio vignette changes the apparent exposure at the edges of plates. */
+body[data-program] #viewport::after {
+  content: none;
 }
 body[data-program]:not([data-exporting]):has(#editor:not([hidden])) #program[data-place] {
   pointer-events: auto;

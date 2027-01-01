@@ -1,6 +1,7 @@
 //! Swept collision intervals, adapted from Bloodshot's sim/rigid/ccd.
 //! The broad phase sweeps both bodies. The narrow phase uses their
 //! relative velocity, so the result is independent of insertion order.
+use super::rotation::Path;
 use super::{Body, RigidError, Shape, World, collision::Bounds, convex::Posed, mesh};
 use glam::{DVec3, Vec3};
 
@@ -10,8 +11,8 @@ pub struct CcdOptions {
     /// Bound the number of advances in one clock tick, including impacts.
     /// Exceeding the bound returns [`super::RigidError::CcdBudget`].
     pub max_substeps: u16,
-    /// Angular travel at the furthest vertex and gravitational chord
-    /// error are limited to this fraction of each moving shape's inradius.
+    /// Limits free-flight angular intervals (radians) and gravitational
+    /// chord error (as a fraction of each moving shape's inradius).
     /// Range (0, 0.5]. Smaller values improve fast rotation at extra cost.
     pub motion_fraction: f32,
 }
@@ -239,9 +240,15 @@ pub(super) fn interval(
         }
         let (inner, outer) = radii(world, b.shape);
         let tolerance = inner * options.motion_fraction;
-        let turn = b.angular_velocity.length() * outer;
-        if turn > 0. {
-            horizon = horizon.min(tolerance / turn);
+        let turn = b.angular_velocity.length();
+        if outer > 0. && turn > 0. {
+            // The query follows the arc itself. Thin blades therefore do
+            // not require one integration step per fraction of thickness.
+            horizon = horizon.min(options.motion_fraction / turn);
+            let path = Path::new(world, b, world.gravity, horizon);
+            if path.speed > f64::from(options.motion_fraction) {
+                horizon *= (f64::from(options.motion_fraction) / path.speed) as f32;
+            }
         }
         // A parabolic arc deviates from its chord by at most |g| dt² / 8.
         if gravity > 0. {
@@ -255,6 +262,20 @@ pub(super) fn interval(
             Vec3::ZERO
         }
     };
+    let path = |b: Body| {
+        Path::new(
+            world,
+            b,
+            if free(world, b, tick) {
+                world.gravity
+            } else {
+                Vec3::ZERO
+            },
+            horizon,
+        )
+    };
+    let spinning =
+        |b: Body| !matches!(b.shape, Shape::Sphere { .. }) && b.angular_velocity != Vec3::ZERO;
     let mut earliest = horizon;
     bounds.clear();
     for (i, &b) in bodies.iter().enumerate() {
@@ -262,6 +283,19 @@ pub(super) fn interval(
         if free(world, b, tick) {
             let (inner, outer) = radii(world, b.shape);
             if let Some(floor) = world.floor
+                && spinning(b)
+            {
+                let trajectory = path(b);
+                if b.position.y
+                    - outer
+                    - velocity(b).y.abs() * horizon
+                    - gravity * horizon * horizon * 0.125
+                    <= floor.height
+                    && let Some(time) = cache.rotating_floor(i, &trajectory, floor.height)?
+                {
+                    earliest = earliest.min(time as f32 * horizon);
+                }
+            } else if let Some(floor) = world.floor
                 && let Some(time) =
                     floor_time(swept.min.y - floor.height, b.velocity.y, world.gravity.y)
                 && time < f64::from(earliest)
@@ -272,7 +306,13 @@ pub(super) fn interval(
             }
             let delta = velocity(b) * horizon;
             let margin = Vec3::splat(
-                outer * b.angular_velocity.length() * horizon + gravity * horizon * horizon * 0.125,
+                outer
+                    * if spinning(b) {
+                        path(b).speed as f32
+                    } else {
+                        0.
+                    }
+                    + gravity * horizon * horizon * 0.125,
             );
             swept.min += delta.min(Vec3::ZERO) - margin;
             swept.max += delta.max(Vec3::ZERO) + margin;
@@ -290,12 +330,26 @@ pub(super) fn interval(
             }
             let (i, j) = (a.index, b.index);
             let (left, right) = (bodies[i], bodies[j]);
+            // CCD finds *entry*. Once these parts share a manifold,
+            // grazing features within it can change ownership arbitrarily
+            // often. Refresh a rotating support at the next bounded
+            // angular interval, then resume sweeps after separation.
+            if (spinning(left) || spinning(right)) && cache.touching.contains(&(i.min(j), i.max(j)))
+            {
+                continue;
+            }
             let (va, vb) = (velocity(left), velocity(right));
             if !free(world, left, tick) && !free(world, right, tick) {
                 continue;
             }
-            if matches!(left.shape, Shape::Mesh(_)) || matches!(right.shape, Shape::Mesh(_)) {
-                if let Some(time) = cache.time(world, bodies, [i, j], va - vb, horizon)? {
+            if matches!(left.shape, Shape::Mesh(_))
+                || matches!(right.shape, Shape::Mesh(_))
+                || spinning(left)
+                || spinning(right)
+            {
+                if let Some(time) =
+                    cache.time(world, bodies, [i, j], [path(left), path(right)], horizon)?
+                {
                     earliest = earliest.min(time as f32);
                 }
                 continue;

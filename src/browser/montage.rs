@@ -6,6 +6,8 @@ use crate::{Camera, Frame, Rasterizer, Scene};
 use glam::{Vec2, Vec3, Vec4};
 use std::sync::OnceLock;
 
+pub(super) mod linear;
+
 struct Transfer {
     linear: [u16; 256],
     encoded: [u8; 4096],
@@ -147,12 +149,8 @@ impl Mixer {
         placement: &[f32],
         operation: &str,
     ) -> Result<(), String> {
-        let [cx, cy, scale, amount, opacity] = *placement else {
-            return Err("Expected center, scale, blend and opacity.".into());
-        };
         let (pixels, tail) = rgba.as_chunks::<4>();
-        if self.stack.output.is_empty()
-            || !tail.is_empty()
+        if !tail.is_empty()
             || !(1..=8192).contains(&width)
             || !pixels.len().is_multiple_of(width)
             || !(1..=8192).contains(&(pixels.len() / width))
@@ -160,9 +158,60 @@ impl Mixer {
         {
             return Err("Invalid plate dimensions.".into());
         }
+        static LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
+        let linear = LINEAR.get_or_init(|| std::array::from_fn(|i| srgb([i as u8; 3]).x));
+        self.sample_plate(
+            [width, pixels.len() / width],
+            fit,
+            placement,
+            operation,
+            |index| {
+                let [r, g, b, a] = pixels[index];
+                Vec3::new(linear[r as usize], linear[g as usize], linear[b as usize]).extend(1.)
+                    * (f32::from(a) / 255.)
+            },
+        )
+    }
+
+    pub fn linear_plate(
+        &mut self,
+        image: &linear::Image,
+        fit: &str,
+        placement: &[f32],
+        operation: &str,
+    ) -> Result<(), String> {
+        self.sample_plate(
+            [image.width, image.pixels.len() / image.width],
+            fit,
+            placement,
+            operation,
+            |index| Vec4::from_array(image.pixels[index]),
+        )
+    }
+
+    fn sample_plate(
+        &mut self,
+        [width, height]: [usize; 2],
+        fit: &str,
+        placement: &[f32],
+        operation: &str,
+        decode: impl Fn(usize) -> Vec4,
+    ) -> Result<(), String> {
+        let [cx, cy, scale, amount, opacity, ev] = match *placement {
+            [x, y, s, t, a] => [x, y, s, t, a, 0.],
+            [x, y, s, t, a, ev] if (-32.0..=32.0).contains(&ev) => [x, y, s, t, a, ev],
+            _ => {
+                return Err(
+                    "Expected center, scale, blend, opacity and exposure within ±32 EV.".into(),
+                );
+            }
+        };
+        if self.stack.output.is_empty() {
+            return Err("Call begin before compositing a plate.".into());
+        }
+        let gain = ev.exp2();
         let w = self.stack.width;
         let h = self.stack.output.len() / w;
-        let height = pixels.len() / width;
         let output = Vec2::new(w as f32, h as f32);
         let source = Vec2::new(width as f32, height as f32);
         let ratio = output / source;
@@ -177,13 +226,6 @@ impl Mixer {
         if !extent.is_finite() || extent.min_element() <= 0. || !origin.is_finite() {
             return Err("Invalid plate scale or position.".into());
         }
-        static LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
-        let linear = LINEAR.get_or_init(|| std::array::from_fn(|i| srgb([i as u8; 3]).x));
-        let decode = |index: usize| {
-            let [r, g, b, a] = pixels[index];
-            Vec3::new(linear[r as usize], linear[g as usize], linear[b as usize]).extend(1.)
-                * (f32::from(a) / 255.)
-        };
         self.stack.push(operation, amount, opacity, |i| {
             let center = Vec2::new((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
             let uv = (center - origin) / extent;
@@ -199,7 +241,7 @@ impl Mixer {
             };
             let sample = row(y).lerp(row((y + 1).min(height - 1)), f.y);
             if sample.w > 0. {
-                (sample.truncate() / sample.w).extend(sample.w)
+                (sample.truncate() * gain / sample.w).extend(sample.w)
             } else {
                 Vec4::ZERO
             }

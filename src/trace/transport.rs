@@ -4,7 +4,7 @@
 //! using the power heuristic.
 
 use super::{
-    CameraSegment, Phase, PreparedScene,
+    CameraSegment, OpenPbrBsdf, Phase, PreparedScene,
     bvh::Ray,
     dielectric::{self, Media},
     dispersion::Band,
@@ -35,6 +35,7 @@ struct Surface<'a> {
     diffuse_exit: bool,
     guide: Option<Proposal<'a>>,
     fiber: Option<&'a Event>,
+    layered: Option<&'a OpenPbrBsdf>,
 }
 
 /// Explicit samples of finite lights are available at both surfaces
@@ -94,6 +95,10 @@ impl Surface<'_> {
     // (1 - transmission). Suppress it to isolate GGX and clearcoat,
     // including metallic tint, anisotropy and Fresnel attenuation.
     fn glossy_share(&self, dir: Vec3) -> Vec3 {
+        if let Some(layers) = self.layered {
+            let r = layers.evaluate(dir);
+            return r.glossy / r.value().max(Vec3::splat(f32::MIN_POSITIVE));
+        }
         if self.fiber.is_some() {
             return Vec3::splat(f32::from(dir.dot(self.geometric) >= 0.));
         }
@@ -119,6 +124,11 @@ impl Surface<'_> {
         }
         let m = &self.material;
         let n = self.normal;
+        if let Some(layers) = self.layered {
+            let r = layers.evaluate(dir);
+            let pdf = self.guide.map_or(r.pdf, |g| g.mixture_pdf(dir, r.pdf));
+            return (r.value(), pdf);
+        }
         if self.diffuse_exit {
             let pdf = n.dot(dir).max(0.0) * std::f32::consts::FRAC_1_PI;
             return (Vec3::splat(pdf), pdf);
@@ -159,8 +169,13 @@ impl Surface<'_> {
             let (transfer, pdf) = self.response(dir);
             return (pdf > 0.0 && pdf.is_finite()).then(|| (dir, transfer / pdf, pdf));
         }
-        let (dir, weight, pdf) =
-            sampling::scatter(&self.material, self.normal, self.view, sample, dim)?;
+        let (dir, weight, pdf) = if let Some(layers) = self.layered {
+            let u = Vec3::new(sample.draw(dim + 2), sample.draw(dim), sample.draw(dim + 1));
+            let event = layers.sample(u)?;
+            (event.direction, event.weight, event.pdf)
+        } else {
+            sampling::scatter(&self.material, self.normal, self.view, sample, dim)?
+        };
         if let Some(guide) = self.guide {
             let mixture = guide.mixture_pdf(dir, pdf);
             return Some((dir, weight * (pdf / mixture), mixture));
@@ -255,6 +270,7 @@ impl PreparedScene<'_> {
                 && let Vertex::Surface(surface) = &vertex
                 && surface.eta.is_none()
                 && surface.fiber.is_none()
+                && surface.layered.is_none()
                 && !surface.diffuse_exit
             {
                 let n = surface.normal;
@@ -385,8 +401,10 @@ impl PreparedScene<'_> {
         // inside a glass shell. Initialize the segment before free flight.
         if let Some(hit) = &next
             && !hit.front_face
+            && self.scene.instances[hit.instance].material.transmission == 1.0
         {
-            let mut mat = self.scene.instances[hit.instance].material;
+            let (mut mat, _) =
+                self.scene.instances[hit.instance].surface(hit.face, hit.weights, hit.normal);
             if mat.transmission == 1.0 && mat.metallic == 0.0 {
                 band.tune(&mut mat, sample);
                 media.enter(&mat);
@@ -599,6 +617,11 @@ impl PreparedScene<'_> {
             let eta = glass.then(|| media.eta(&material, hit.front_face));
             let terminal = depth == self.settings.bounces;
             let fiber = self.fiber_event(&hit, view, offset);
+            let layered = if fiber.is_none() && !self.openpbr.is_empty() {
+                self.layered_bsdf(hit.instance, &material, normal, view)
+            } else {
+                None
+            };
             // The component-selection variate is free only on an opaque
             // surface with no subsurface walk. Glass keeps its own PDF.
             let eligible = (self.guide.is_some() || training.is_some())
@@ -615,6 +638,7 @@ impl PreparedScene<'_> {
                 eta,
                 diffuse_exit: false,
                 fiber: fiber.as_ref(),
+                layered: layered.as_ref(),
                 guide: self
                     .guide
                     .as_ref()
@@ -652,32 +676,22 @@ impl PreparedScene<'_> {
                         geometric: surface.geometric,
                         normal: surface.normal,
                         view: surface.view,
+                        layered: surface.layered,
                     };
-                    let value = weight
-                        * map.radiance(&receiver, &surface.material, |source, value| {
+                    let split = depth == 0 && passes.is_some() && !surface.diffuse_exit;
+                    let (total, glossy) =
+                        map.radiance(&receiver, &surface.material, split, |source, value| {
                             if let Some(out) = passes.as_deref_mut() {
                                 out.source(source, weight * value);
                             }
                         });
+                    let value = weight * total;
                     sum += value;
                     if let Some(out) = passes.as_deref_mut() {
                         // Focused photons have already crossed at least
                         // two interfaces before reaching this surface.
                         if depth == 0 {
-                            let gloss = if surface.diffuse_exit {
-                                Vec3::ZERO
-                            } else {
-                                weight
-                                    * map.radiance(
-                                        &receiver,
-                                        &Material {
-                                            transmission: 1.0,
-                                            ..surface.material
-                                        },
-                                        |_, _| {},
-                                    )
-                            };
-                            out.split(value, gloss, false);
+                            out.split(value, weight * glossy, false);
                         } else {
                             out.deposit(value, false);
                         }
@@ -719,11 +733,12 @@ impl PreparedScene<'_> {
                 }
             }
             if terminal {
-                if fiber.is_some() {
-                    // The HDRI was sampled above. The last fibre event
+                if fiber.is_some() || layered.is_some() {
+                    // The HDRI was sampled above. The last BSDF event
                     // can see the analytic dome only through a clear path.
                     if (lights.studio.is_some() || lights.ambient.max_element() > 0.)
                         && let Some((dir, factor, _)) = surface.scatter(sample, dim)
+                        && (fiber.is_some() || dir.dot(surface.geometric) > 0.)
                     {
                         let sky = surface.spawn(self, dir);
                         let visibility = self.bvh.visibility(self.scene, &sky, f32::INFINITY, None);
@@ -735,7 +750,9 @@ impl PreparedScene<'_> {
                         sum += value;
                         if let Some(out) = passes.as_deref_mut() {
                             out.source(LightSource::Environment, value);
-                            if depth == 0 {
+                            if depth == 0 && layered.is_some() {
+                                out.split(value, value * surface.glossy_share(dir), true);
+                            } else if depth == 0 {
                                 let pass = if dir.dot(surface.geometric) < 0. {
                                     LightPass::TransmissionDirect
                                 } else {

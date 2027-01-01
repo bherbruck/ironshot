@@ -31,6 +31,7 @@ pub(super) enum Fit {
 }
 
 pub(super) struct Settings {
+    pub exposure: f32,
     pub span: std::ops::Range<u32>,
     pub relight: Adjustments,
     pub matte: Option<Selection>,
@@ -38,12 +39,17 @@ pub(super) struct Settings {
     pub fit: Fit,
     pub position: [f32; 2],
     pub scale: f32,
-    pub fps: u32,
+    pub rate: FrameRate,
+    pub rect: Option<[f32; 4]>,
+    pub solid: Option<[f32; 4]>,
+    pub files: Option<Vec<PathBuf>>,
     pub first: u32,
     pub offset: f64,
 }
 
 enum Media {
+    Solid(Vec4),
+    Files(Vec<PathBuf>),
     Still(PathBuf),
     Sequence {
         path: PathBuf,
@@ -53,13 +59,19 @@ enum Media {
     Movie(video::Decoder),
 }
 
-pub(super) struct Plate {
-    relight: relight::Relight,
-    exr_pass: Option<String>,
-    media: Media,
+struct Placement {
+    gain: f32,
+    rect: Option<[f32; 4]>,
     fit: Fit,
     center: Vec2,
     scale: f32,
+}
+
+pub(super) struct Plate {
+    placement: Placement,
+    relight: relight::Relight,
+    exr_pass: Option<String>,
+    media: Media,
     rate: FrameRate,
     offset: Duration,
     duration: Duration,
@@ -70,10 +82,20 @@ impl Plate {
     pub fn new(path: PathBuf, settings: Settings, duration: Duration) -> Result<Self> {
         let center = Vec2::from_array(settings.position);
         ensure!(
+            (-32.0..=32.0).contains(&settings.exposure),
+            "plate_exposure must be in -32..32 stops"
+        );
+        ensure!(
             center.is_finite() && settings.scale.is_finite() && settings.scale > 0.,
             "plate position must be finite and scale must be positive"
         );
-        let rate = FrameRate::new(settings.fps, 1)?;
+        let rate = settings.rate;
+        if let Some([x, y, w, h]) = settings.rect {
+            ensure!(
+                [x, y, w, h].into_iter().all(f32::is_finite) && w > 0. && h > 0.,
+                "invalid plate_rect"
+            );
+        }
         let offset = Duration::try_from_secs_f64(settings.offset)
             .context("plate offset must be finite and nonnegative")?;
         ensure!(
@@ -107,7 +129,20 @@ impl Plate {
             .file_name()
             .and_then(|s| s.to_str())
             .context("expected a UTF-8 plate file name")?;
-        let media = if let Some(begin) = name.find('#') {
+        let media = if let Some([r, g, b, a]) = settings.solid {
+            ensure!(
+                [r, g, b, a].into_iter().all(|v| (0.0..=1.).contains(&v)) && settings.first == 0,
+                "invalid solid"
+            );
+            Media::Solid(vec4(r * a, g * a, b * a, a))
+        } else if let Some(files) = settings.files {
+            ensure!(image && settings.first == 0, "invalid plate_files");
+            for p in &files {
+                ensure!(extension(p) == ext, "inconsistent sequence extensions");
+                check_file(p)?;
+            }
+            Media::Files(files)
+        } else if let Some(begin) = name.find('#') {
             let width = name[begin..].bytes().take_while(|&c| c == b'#').count();
             ensure!(
                 image && width <= 12 && !name[begin + width..].contains('#'),
@@ -131,7 +166,7 @@ impl Plate {
                 ext.as_str(),
                 "mov" | "mp4" | "m4v" | "mkv" | "webm" | "avi" | "gif"
             ) {
-                Media::Movie(video::Decoder::new(path, settings.fps))
+                Media::Movie(video::Decoder::new(path, rate))
             } else {
                 bail!("unsupported plate extension {ext:?}");
             }
@@ -140,9 +175,13 @@ impl Plate {
             relight,
             exr_pass: settings.exr_pass,
             media,
-            fit: settings.fit,
-            center,
-            scale: settings.scale,
+            placement: Placement {
+                rect: settings.rect,
+                gain: settings.exposure.exp2(),
+                fit: settings.fit,
+                center,
+                scale: settings.scale,
+            },
             rate,
             offset,
             duration,
@@ -170,7 +209,7 @@ impl Plate {
         let t = position
             .saturating_add(Duration::from_nanos(1))
             .min(self.duration.saturating_sub(Duration::from_nanos(2)));
-        let index = if matches!(self.media, Media::Still(_)) {
+        let index = if matches!(self.media, Media::Still(_) | Media::Solid(_)) {
             0
         } else {
             self.rate.frame_at(
@@ -186,6 +225,17 @@ impl Plate {
         {
             self.cache = None;
             let pixels = match &mut self.media {
+                Media::Solid(c) => Pixels {
+                    width: 1,
+                    height: 1,
+                    data: vec![*c],
+                },
+                Media::Files(files) => self.relight.read(
+                    files
+                        .get(usize::try_from(index)?)
+                        .context("frame outside plate_files")?,
+                    self.exr_pass.as_deref(),
+                )?,
                 Media::Still(path) => self.relight.read(path, self.exr_pass.as_deref())?,
                 Media::Sequence {
                     path,
@@ -212,9 +262,7 @@ impl Plate {
         }
         self.cache.as_ref().unwrap().1.frame(
             size,
-            self.fit,
-            self.center,
-            self.scale,
+            &self.placement,
             &self.relight.deltas(output_frame),
         )
     }
@@ -229,8 +277,12 @@ fn extension(path: &Path) -> String {
 
 fn check_file(path: &Path) -> Result<()> {
     let name = path.to_string_lossy();
+    // Windows canonicalization returns a verbatim disk prefix for local
+    // assets. Accept that specific prefix while still rejecting UNC paths.
+    let disk = matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)));
     ensure!(
-        !name.contains("://") && !name.starts_with("//") && !name.starts_with(r"\\"),
+        !name.contains("://") && !name.starts_with("//") && (disk || !name.starts_with(r"\\")),
         "only local plate files are supported"
     );
     ensure!(path.is_file(), "missing local plate {}", path.display());
@@ -395,28 +447,36 @@ impl Pixels {
     fn frame(
         &self,
         [w, h]: [u32; 2],
-        fit: Fit,
-        center: Vec2,
-        scale: f32,
+        placement: &Placement,
         gains: &[(&Pixels, Vec3)],
     ) -> Result<Frame> {
         let mut frame = Frame::new(w, h)?;
         frame.enable_linear();
         let out = vec2(w as f32, h as f32);
         let source = vec2(self.width as f32, self.height as f32);
-        let ratio = out / source;
+        let Placement {
+            fit,
+            center,
+            scale,
+            gain,
+            rect,
+        } = *placement;
+        let [x, y, rw, rh] = rect.unwrap_or([0., 0., 1., 1.]);
+        let corner = out * vec2(x, y);
+        let area = out * vec2(rw, rh);
+        let ratio = area / source;
         let extent = scale
             * match fit {
                 Fit::Contain => source * ratio.min_element(),
                 Fit::Cover => source * ratio.max_element(),
-                Fit::Stretch => out,
+                Fit::Stretch => area,
             };
-        let origin = out * center - 0.5 * extent;
+        let origin = corner + area * center - 0.5 * extent;
         ensure!(
             origin.is_finite() && extent.is_finite() && extent.min_element() > 0.,
             "plate placement exceeds floating-point range"
         );
-        let native = extent == source && out == source && origin == Vec2::ZERO;
+        let native = rect.is_none() && extent == source && out == source && origin == Vec2::ZERO;
         let planes = frame.planes_mut();
         // Timeline grades once after blending. It only consumes linear RGB
         // and the alpha byte, so the intermediate RGB bytes need no encoding.
@@ -432,6 +492,10 @@ impl Pixels {
                         image.data[i]
                     } else {
                         let p = vec2((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
+                        if rect.is_some() && (p.cmplt(corner).any() || p.cmpge(corner + area).any())
+                        {
+                            return Vec4::ZERO;
+                        }
                         image.sample((p - origin) / extent)
                     }
                 };
@@ -441,7 +505,7 @@ impl Pixels {
                     for &(layer, delta) in gains {
                         color += at(layer).truncate() * delta;
                     }
-                    *rgb = color / sample.w;
+                    *rgb = (color / sample.w) * gain;
                     rgba[3] = (sample.w * 255.).round() as u8;
                 }
             });

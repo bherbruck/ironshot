@@ -34,7 +34,8 @@ fn cards(ray:Ray,far:f32,pdf:f32,absorption:vec3f)->vec3f {
         // @fiber pdf_distance+=fiber_travel;
         let light_pdf=pdf_distance*pdf_distance/projected;
         let weight=select(1.,mis(pdf,light_pdf),pdf>0.);
-        let value=light.radiance.rgb * weight * exp(-absorption*t);
+        var value=light.radiance.rgb * weight * exp(-absorption*t);
+        // @grid value*=grid_shadow(ray,t,grid_terminal);
         sum+=value;
         // @capture aov_light(2u+i,value);
     }
@@ -49,6 +50,7 @@ struct Surface {
 }
 
 fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32,skip:u32)->vec3f {
+    // @grid if s.triangle==MISS {return grid_transfer(s,l,t,pdf,skip);}
     // @fiber if m.medium.x<0. {return fiber_transfer(s,l,t,pdf,skip);}
     let local=transpose(b.basis)*l;
     let front=dot(s.geo,l);
@@ -57,9 +59,11 @@ fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32,skip:u32)->v
     if local.z>0. && front>0. {
         if trace_except(Ray(s.origin,l),0.,t,true,skip).index!=MISS {return vec3f(0.);}
         attenuation=exp(-s.extinction*t);
+        // @grid attenuation*=grid_shadow(Ray(s.origin,l),t,true);
         e=evaluate(m,b,local);
     } else if s.through && local.z<0. && front<0. {
         if trace_except(Ray(s.other,l),0.,t,true,skip).index!=MISS {return vec3f(0.);}
+        // @grid attenuation=grid_shadow(Ray(s.other,l),t,true);
         e=evaluate_transmission(b,local,m.medium.w);
     } else {return vec3f(0.);}
     let cosine=abs(local.z);

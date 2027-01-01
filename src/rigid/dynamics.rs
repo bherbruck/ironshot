@@ -49,7 +49,7 @@ pub(super) fn events(world: &World, state: &mut [Body], tick: u64) {
     }
 }
 
-fn inverse_inertia(world: &World, body: Body) -> Mat3 {
+pub(super) fn inverse_inertia(world: &World, body: Body) -> Mat3 {
     match body.shape {
         Shape::Convex(id) => world.hulls[id.0].inverse * body.mass.recip(),
         Shape::Mesh(id) => world.solids[id.0].inverse * body.mass.recip(),
@@ -359,6 +359,14 @@ impl Scratch {
             self.pseudo.push(Velocity::default());
         }
         self.detect(world, bodies)?;
+        if world.ccd.is_some() {
+            self.geometry.touching.clear();
+            self.geometry.touching.extend(
+                self.contacts
+                    .iter()
+                    .map(|hit| (hit.a.min(hit.b), hit.a.max(hit.b))),
+            );
+        }
         self.constraints.clear();
         self.constraints.extend(
             self.contacts

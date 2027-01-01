@@ -5,6 +5,8 @@ class PlateAsset {
     ["png", "image/png"],
     ["jpg", "image/jpeg"],
     ["jpeg", "image/jpeg"],
+    ["hdr", "image/vnd.radiance"],
+    ["exr", "image/x-exr"],
     ["webm", "video/webm"],
     ["mp4", "video/mp4"],
     ["m4v", "video/mp4"],
@@ -17,6 +19,13 @@ class PlateAsset {
 
   static async open(name, bytes) {
     const asset = new PlateAsset(name, bytes);
+    if (asset.linear) {
+      const metadata = JSON.parse(wasm_bindgen.LinearPlate.inspect(asset.linear, bytes));
+      Object.assign(asset, metadata, { duration: null });
+      asset.planes = new Map();
+      asset.defaultPass = metadata.groups[0] ?? metadata.channels[0];
+      return asset;
+    }
     if (!asset.video) asset.#inspectStill();
     const decoder = await asset.decoder();
     try {
@@ -78,13 +87,28 @@ class PlateAsset {
       !PlateAsset.accepts(name)
     )
       throw Error(
-        "Choose a PNG, JPEG, WebM, MP4, M4V or MOV plate. Numbered sequences and EXR need the native renderer.",
+        "Choose a PNG, JPEG, HDR, EXR, WebM, MP4, M4V or MOV plate. Numbered images need the native renderer.",
       );
     if (!bytes?.length || bytes.length > 64 << 20) throw Error("Choose a plate up to 64 MiB.");
     this.name = name;
     this.bytes = bytes;
-    this.type = PlateAsset.formats.get(name.split(".").at(-1).toLowerCase());
+    const format = name.split(".").at(-1).toLowerCase();
+    this.linear = format === "hdr" || format === "exr" ? format : null;
+    this.type = PlateAsset.formats.get(format);
     this.video = this.type.startsWith("video/");
+  }
+
+  // Check each selected plane once before accepting an edit or replacing a
+  // project. Keep only a lightweight decoder factory with the immutable asset.
+  plane(pass) {
+    if (!this.groups.includes(pass) && !this.channels.includes(pass))
+      throw Error("No EXR pass or channel “" + pass + "” in " + this.name + ".");
+    if (!this.planes.has(pass)) {
+      const decode = () => new wasm_bindgen.LinearPlate(this.linear, this.bytes, pass);
+      decode().free();
+      this.planes.set(pass, decode);
+    }
+    return this.planes.get(pass);
   }
 
   async decoder() {
@@ -192,6 +216,7 @@ class PlateClip {
       offset = 0,
       plate_fps = fps,
       scale = 1,
+      plate_exposure = 0,
       fit = "contain",
       position = [0.5, 0.5],
     } = settings;
@@ -211,8 +236,32 @@ class PlateClip {
     if (!Number.isFinite(offset) || offset < 0 || offset > 86400)
       throw Error("Use a plate offset from 0 to 86,400 seconds.");
     if (!["clip", "agx"].includes(grade)) throw Error("Unknown plate display transform.");
+    if (!Number.isFinite(plate_exposure) || Math.abs(plate_exposure) > 32)
+      throw Error("Use a plate exposure from −32 to +32 EV.");
+    const pass = settings.exr_pass;
+    if (
+      pass != null &&
+      (asset.linear !== "exr" || typeof pass !== "string" || !pass.length || pass.length > 255)
+    )
+      throw Error("Use a named EXR pass on an EXR plate.");
     this.asset = asset;
-    this.settings = { fps, length, grade, keys, offset, plate_fps, scale, fit, position };
+    this.settings = {
+      fps,
+      length,
+      grade,
+      keys,
+      offset,
+      plate_fps,
+      scale,
+      fit,
+      position,
+      plate_exposure,
+    };
+    if (asset.linear) {
+      const selected = pass ?? asset.defaultPass;
+      this.plane = asset.plane(selected);
+      if (selected) this.settings.exr_pass = selected;
+    }
     this.timeline = new FilmTimeline({ fps, length, grade, keys, world: false, zUp: false });
   }
 
@@ -263,6 +312,8 @@ class PlateClip {
       position,
       plate_fps,
     };
+    if (this.settings.plate_exposure) spec.plate_exposure = this.settings.plate_exposure;
+    if (this.settings.exr_pass) spec.exr_pass = this.settings.exr_pass;
     if (
       !this.asset.video ||
       (rate === 1 &&
@@ -304,10 +355,13 @@ class PlateClip {
 // work, and two simultaneous views of one movie can hold distinct samples.
 class PlatePool {
   #cache = new Map();
+  #linear = new Map();
   #pending = Promise.resolve();
   #pixels = 0;
 
   clear() {
+    for (const plane of this.#linear.values()) plane.free();
+    this.#linear.clear();
     for (const { decoder } of this.#cache.values()) decoder.close();
     this.#cache.clear();
     this.#pixels = 0;
@@ -315,10 +369,24 @@ class PlatePool {
 
   prepare(plan, current) {
     const task = this.#pending.then(async () => {
+      if (!current()) return;
+      // Linear sources stay in float storage on the Wasm side. Release each
+      // inactive pass before loading the next shot, even across hard cuts.
+      const visible = new Set(plan.layers.map((layer) => layer.shot.plate?.plane));
+      for (const [decode, plane] of this.#linear) {
+        if (visible.has(decode)) continue;
+        plane.free();
+        this.#linear.delete(decode);
+      }
       for (const layer of plan.layers) {
         const plate = layer.shot.plate;
         if (!plate) continue;
         if (!current()) return;
+        if (plate.plane) {
+          if (!this.#linear.has(plate.plane)) this.#linear.set(plate.plane, plate.plane());
+          layer.media = this.#linear.get(plate.plane);
+          continue;
+        }
         const { asset } = plate;
         layer.media = await this.#frame(asset, plate.frameTime(layer.frame), current);
       }

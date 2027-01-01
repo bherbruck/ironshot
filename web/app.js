@@ -164,6 +164,7 @@
   }
   function syncTracingControls() {
     const enabled = !quality.disabled && Number(quality.value) > 0;
+    lightSize();
     $("animationSamples").disabled = !enabled;
     if (!enabled) $("animationSamples").value = "0";
     $("bounces").disabled = !enabled;
@@ -1034,6 +1035,7 @@
     return movie ? dimensions.map((x) => x + (x % 2)) : dimensions;
   }
   function exportOptions() {
+    lightSize();
     const format = $("format").value;
     const movie = format === "webm";
     $("pngOptions").hidden = format !== "png";
@@ -1056,6 +1058,7 @@
   }
   function exportState(running) {
     busy = running;
+    $("exportPasses").disabled = busy;
     $("saveProject").disabled = busy;
     $("saveFilm").disabled = $("saveBundle").disabled = busy;
     document.body.toggleAttribute("data-exporting", busy);
@@ -1192,6 +1195,48 @@
     }
     report(0);
     job.raf = requestAnimationFrame(tick);
+  }
+  function lightSize() {
+    const hidden = !!sourceTimeline || quality.disabled || !Number(quality.value);
+    $("lightOptions").hidden = hidden;
+    if (hidden) return;
+    const size = outputSize(
+      Math.max(1, viewport.clientWidth),
+      Math.max(1, viewport.clientHeight),
+      Number($("passSize").value),
+    );
+    const mb = Math.ceil((size[0] * size[1] * 136 + 16 * size[1] + 2048) / 1e6);
+    $("passInfo").textContent =
+      `Beauty + 10 linear passes · ${size.join(" × ")} px · about ${mb} MB`;
+    return size;
+  }
+  async function renderPasses(event) {
+    event.preventDefault();
+    const size = lightSize();
+    if (busy || !size) return;
+    const [width, height] = size;
+    const samples = Number(quality.value);
+    $("notice").hidden = true;
+    toggle(false);
+    cancelAnimationFrame(raf);
+    raf = 0;
+    const ticket = revision;
+    exportState(true);
+    try {
+      pose(width / height);
+      const job = device.light_passes(engine, width, height, samples, $("passAlpha").checked);
+      const blob = await lightPassFile(job, height, () => ticket === revision, (row) => {
+        progress.hidden = false;
+        progress.value = `EXR · ${samples} spp · ${row} / ${height} rows`;
+        progress.style.setProperty("--ratio", row / height);
+      });
+      if (blob && ticket === revision)
+        downloadBlob(blob, basename() + "-" + pad(timeline.frame) + ".exr");
+    } catch (error) {
+      if (ticket === revision) notify("Could not export lighting passes. " + error);
+    } finally {
+      if (ticket === revision) queueDraw();
+    }
   }
   async function renderStill() {
     $("notice").hidden = true;
@@ -1335,6 +1380,11 @@
     $("projectFile").onchange = (event) => openProject(event.target.files[0]);
     $("saveProject").onclick = saveProject;
     $("export").onclick = save;
+    $("lightOptions").onsubmit = renderPasses;
+    $("lightOptions").onchange = () => {
+      if (busy) queueDraw();
+      lightSize();
+    };
     $("play").onclick = () => toggle(!timeline.playing);
     $("prev").onclick = () => jump(timeline.frame - 1);
     $("nextFrame").onclick = () => jump(timeline.frame + 1);

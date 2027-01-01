@@ -29,6 +29,7 @@ export function notices(root) {
     texts.get(key).push(label);
   };
   const read = (path) => readFileSync(path, "utf8");
+  add("OpenPBR sheen · LTC data", read(join(root, "src/trace/openpbr/LTC-LICENSE.txt")));
   const apache = packages.find((p) => p.name === "wgpu");
   for (const pkg of packages) {
     const dir = dirname(pkg.manifest_path);

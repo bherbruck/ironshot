@@ -37,6 +37,8 @@
 //! [PreparedScene::with_fiber] to replace its surface scattering.
 //! Add overlapping [VolumeGrid]s with [PreparedScene::with_volume] for
 //! participating media independent of surface geometry.
+//! For layered opaque finishes with thin film and fuzz see
+//! [OpenPbr] and [PreparedScene::with_openpbr].
 
 mod bvh;
 mod caustics;
@@ -45,6 +47,7 @@ mod dispersion;
 mod emitters;
 pub(crate) mod fiber;
 mod guiding;
+mod openpbr;
 pub mod passes;
 mod sampling;
 mod subsurface;
@@ -59,6 +62,7 @@ pub use caustics::Caustics;
 use emitters::Emitters;
 use glam::{Vec2, Vec3, Vec4};
 pub use guiding::Guiding;
+pub use openpbr::{OpenPbr, OpenPbrBsdf, OpenPbrError, OpenPbrResponse, OpenPbrSample, ThinFilm};
 use rayon::{iter::Either, prelude::*};
 #[cfg(feature = "gpu")]
 pub(crate) use sampling::NET;
@@ -142,6 +146,7 @@ impl PathTracer {
             caustics: None,
             guide: None,
             fibers: Vec::new(),
+            openpbr: Vec::new(),
             volumes: Vec::new(),
             transparent: false,
             settings: *self,
@@ -158,6 +163,7 @@ impl PathTracer {
             caustics: None,
             guide: None,
             fibers: Vec::new(),
+            openpbr: Vec::new(),
             volumes: Vec::new(),
             transparent: false,
             settings: *self,
@@ -189,6 +195,7 @@ pub struct PreparedScene<'s> {
     caustics: Option<Box<caustics::PhotonMap>>,
     guide: Option<Box<guiding::Guide>>,
     fibers: Vec<fiber::Binding>,
+    openpbr: Vec<openpbr::Binding>,
     volumes: Vec<VolumeGrid>,
     transparent: bool,
     settings: PathTracer,

@@ -6,6 +6,50 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readFile } from "node:fs/promises";
 
+// One uncompressed FLOAT scanline. Distinct channels let us verify group
+// selection, associated alpha and values above display white independently.
+function floatExr(values) {
+  const u32 = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(n);
+    return b;
+  };
+  const f32 = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeFloatLE(n);
+    return b;
+  };
+  const text = (s) => Buffer.from(s + "\0");
+  const attr = (name, type, bytes) =>
+    Buffer.concat([text(name), text(type), u32(bytes.length), bytes]);
+  const names = Object.keys(values).sort();
+  const channels = Buffer.concat([
+    ...names.flatMap((name) => [text(name), u32(2), u32(0), u32(1), u32(1)]),
+    Buffer.alloc(1),
+  ]);
+  const header = Buffer.concat([
+    u32(20000630),
+    u32(2),
+    attr("channels", "chlist", channels),
+    attr("compression", "compression", Buffer.alloc(1)),
+    attr("dataWindow", "box2i", Buffer.alloc(16)),
+    attr("displayWindow", "box2i", Buffer.alloc(16)),
+    attr("lineOrder", "lineOrder", Buffer.alloc(1)),
+    attr("pixelAspectRatio", "float", f32(1)),
+    attr("screenWindowCenter", "v2f", Buffer.alloc(8)),
+    attr("screenWindowWidth", "float", f32(1)),
+    Buffer.alloc(1),
+  ]);
+  return Buffer.concat([
+    header,
+    u32(header.length + 8),
+    u32(0),
+    u32(0),
+    u32(names.length * 4),
+    ...names.map((name) => f32(values[name])),
+  ]);
+}
+
 const input = process.argv[2] ?? "target/viewer/index.html";
 const source = /^https?:/.test(input) ? new URL(input).href : pathToFileURL(resolve(input)).href;
 const browser = await chromium.launch({
@@ -190,34 +234,36 @@ try {
   await page.selectOption("#format", "webm");
   await page.selectOption("#movieSize", "320");
   const bytes = await download("#export");
-  const frames = await page.evaluate(async (text) => {
-    const url = URL.createObjectURL(
-      new Blob([Uint8Array.from(atob(text), (c) => c.charCodeAt(0))], { type: "video/webm" }),
-    );
-    const movie = document.createElement("video");
-    const canvas = new OffscreenCanvas(80, 40);
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    const frame = () =>
-      new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(Error("Video decode timed out")), 6000);
-        movie.onerror = () => reject(Error(movie.error.message));
-        movie.requestVideoFrameCallback(() => {
-          clearTimeout(timer);
-          ctx.drawImage(movie, 0, 0, 80, 40);
-          resolve([...ctx.getImageData(20, 10, 1, 1).data]);
+  const readFrames = (bytes) =>
+    page.evaluate(async (text) => {
+      const url = URL.createObjectURL(
+        new Blob([Uint8Array.from(atob(text), (c) => c.charCodeAt(0))], { type: "video/webm" }),
+      );
+      const movie = document.createElement("video");
+      const canvas = new OffscreenCanvas(80, 40);
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const frame = () =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(Error("Video decode timed out")), 6000);
+          movie.onerror = () => reject(Error(movie.error.message));
+          movie.requestVideoFrameCallback(() => {
+            clearTimeout(timer);
+            ctx.drawImage(movie, 0, 0, 80, 40);
+            resolve([...ctx.getImageData(20, 10, 1, 1).data]);
+          });
         });
-      });
-    try {
-      const first = frame();
-      movie.src = url;
-      const start = await first;
-      const next = frame();
-      movie.currentTime = 0.55;
-      return { duration: movie.duration, start, end: await next };
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-  }, bytes.toString("base64"));
+      try {
+        const first = frame();
+        movie.src = url;
+        const start = await first;
+        const next = frame();
+        movie.currentTime = 0.55;
+        return { duration: movie.duration, start, end: await next };
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }, bytes.toString("base64"));
+  const frames = await readFrames(bytes);
   assert.ok(Math.abs(frames.duration - 0.75) < 0.001);
   assert.ok(frames.start.slice(0, 3).every((v) => Math.abs(v - 188) < 15));
   assert.ok(frames.end[0] < 20 && frames.end[1] > 170 && frames.end[2] > 170);
@@ -258,14 +304,106 @@ try {
   await color(0, 255, 0, 255);
   await page.click("#undoShot");
   await color(0, 0, 255, 255);
+  const hdr = {
+    name: "base.hdr",
+    mimeType: "image/vnd.radiance",
+    buffer: Buffer.concat([
+      Buffer.from("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n"),
+      Buffer.from([128, 64, 0, 131]),
+    ]),
+  };
+  const exr = {
+    name: "pass.exr",
+    mimeType: "image/x-exr",
+    buffer: floatExr({
+      "View.Combined.R": 0,
+      "View.Combined.G": 0,
+      "View.Combined.B": 1,
+      "View.Combined.A": 0.5,
+      "Normal.X": 0.25,
+      "Normal.Y": 0.5,
+      "Normal.Z": 1,
+      "Depth.Z": 8,
+    }),
+  };
+  const high = {
+    fps: 4,
+    tracks: [
+      [{ start: 0, end: 4, plate: hdr.name, plate_exposure: -2, fit: "stretch" }],
+      [{ start: 1, end: 3, plate: exr.name, fit: "stretch" }],
+    ],
+  };
+  await upload(high, [hdr, exr]);
+  await color(255, 188, 0, 255);
+  await seek(1);
+  await color(188, 137, 255, 255);
+  await seek(3);
+  await color(255, 188, 0, 255);
+  await seek(2);
+  await color(188, 137, 255, 255);
+  await page.click("#studio summary");
+  await page.selectOption("#format", "webm");
+  await page.selectOption("#movieSize", "320");
+  await page.selectOption("#frameStep", "1");
+  const linearFrames = await readFrames(await download("#export"));
+  assert.ok(Math.abs(linearFrames.duration - 1) < 0.001);
+  assert.ok(
+    linearFrames.start[0] > 230 && linearFrames.start[1] > 155 && linearFrames.start[2] < 30,
+  );
+  assert.ok(linearFrames.end[0] > 155 && linearFrames.end[1] > 104 && linearFrames.end[2] > 225);
+  await page.locator("#strip button[data-plate]").last().click();
+  await page.selectOption("#platePass", "Normal");
+  await color(137, 188, 255, 255);
+  await page.selectOption("#platePass", "Depth.Z");
+  await set("#plateExposure", -4);
+  await color(188, 188, 188, 255);
+  await page.selectOption("#plateGrade", "agx");
+  const sample = () =>
+    page.evaluate(() => {
+      const c = document.getElementById("program");
+      return [...c.getContext("2d").getImageData(c.width / 2, c.height / 2, 1, 1).data];
+    });
+  await page.waitForFunction(() => {
+    const c = document.getElementById("program");
+    return c.getContext("2d").getImageData(c.width / 2, c.height / 2, 1, 1).data[0] !== 188;
+  });
+  const graded = await sample();
+  await page.click("#studio summary");
+  const edit = await download("#saveProject");
+  if (!(await page.isVisible("#saveFilm"))) await page.click("#filmToggle");
+  const native = JSON.parse(await download("#saveFilm"));
+  assert.equal(native.tone_map, "agx");
+  assert.equal(native.tracks[1][0].exr_pass, "Depth.Z");
+  assert.equal(native.tracks[1][0].plate_exposure, -4);
+  await page.click("#deleteShot");
+  await page.setInputFiles("#projectFile", {
+    name: "high.ironshot",
+    mimeType: "application/octet-stream",
+    buffer: edit,
+  });
+  await page.waitForFunction(() => document.getElementById("platePass").value === "Depth.Z");
+  await color(...graded);
+  assert.deepEqual(await sample(), graded);
+  await upload(native, [hdr, exr]);
+  await page.waitForFunction(() => document.getElementById("frame").value === "000");
+  await seek(1);
+  assert.deepEqual(await sample(), graded);
+  native.tracks[1][0].exr_pass = "Missing.Layer";
+  await upload(native, [hdr, exr]);
+  await page.waitForFunction(() =>
+    document.getElementById("notice").textContent.includes("Missing.Layer"),
+  );
+  assert.deepEqual(await sample(), graded);
+  await page.locator("#strip button[data-plate]").last().click();
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.evaluate(() => document.body.scrollWidth), 390);
   assert.deepEqual(errors, []);
   console.log(
-    "Frame-accurate WebM plate and PNG overlay",
+    "Frame-accurate video, PNG, Radiance HDR, EXR passes and AgX",
     project.length,
     "portable bytes",
     frames,
+    linearFrames,
   );
 } finally {
   await browser.close();

@@ -237,7 +237,8 @@ fn fiber_transfer(s:Surface,l:vec3f,t:f32,pdf:f32,skip:u32)->vec3f {
     if trace_except(ray,0.,far,true,skip).index!=MISS {return vec3f(0.);}
     // @capture if aov_indirect==0u {aov_family=select(2u,4u,dot(l,s.geo)<0.);}
     let e=fiber_evaluate(l);
-    let value=e.value*exp(-s.extinction*t);
+    var value=e.value*exp(-s.extinction*t);
+    // @grid value*=grid_shadow(ray,far,true);
     // The kernel is already measured per steradian. No additional cosine.
     if pdf==0. {return value;}
     return value*(mis(pdf,e.pdf)/pdf);

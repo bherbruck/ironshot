@@ -256,13 +256,6 @@ fn decode(
             }
             Ok(Some(ext))
         };
-    if required.contains(VOLUME)
-        && mat
-            .volume()
-            .is_some_and(|v| v.thickness_texture().is_some())
-    {
-        return Err(UnsupportedExtension(format!("{VOLUME}.thicknessTexture")));
-    }
     if let Some(coat) = extension(
         COAT,
         &[
@@ -345,7 +338,7 @@ fn read_extras(m: &mut Material, raw: &str, read_axis: bool) -> Result<(), Impor
 // KHR_materials_volume attenuation distance is in world units. For a closed
 // volume the tracer measures the path length directly, so it needs no
 // screen-space thickness approximation. A thickness of zero is thin-walled.
-fn absorption(material: &gltf::Material<'_>) -> Result<Vec3, ImportError> {
+pub(super) fn absorption(material: &gltf::Material<'_>) -> Result<Vec3, ImportError> {
     let Some(volume) = material.volume() else {
         return Ok(Vec3::ZERO);
     };

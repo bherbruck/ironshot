@@ -1,5 +1,6 @@
 //! Furnace plume, simulated once and traced in two overlapping grids.
 //! cargo run --release --example volume -- plume.png 48 480 1520
+//! cargo run --release --features gpu --example volume -- plume.png 48 480 1520 ray-query
 
 use ironshot::{
     Camera, DirectionalLight, Frame, Instance, Material, PathTracer, Projection, Scene,
@@ -152,13 +153,45 @@ fn main() -> Result<(), Box<dyn Error>> {
         bounces: 2,
         seed: 73,
     };
-    let shot = tracer
-        .prepare(&scene)
-        .with_volume(plume(Duration::from_millis(millis))?)
-        .with_volume(mist);
+    let hot = plume(Duration::from_millis(millis))?;
     let mut frame = Frame::new(width, width * 5 / 4)?;
     frame.enable_linear();
-    shot.render(&camera, &mut frame);
+    let backend = args.next().unwrap_or_else(|| "cpu".into());
+    let start = std::time::Instant::now();
+    match backend.as_str() {
+        "cpu" => tracer
+            .prepare(&scene)
+            .with_volume(hot)
+            .with_volume(mist)
+            .render(&camera, &mut frame),
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        "gpu" | "ray-query" => {
+            use ironshot::{Renderer, gpu::trace::GpuPathTracer};
+            let mut shot = if backend == "gpu" {
+                GpuPathTracer::headless(tracer.samples, tracer.bounces)?
+            } else {
+                GpuPathTracer::headless_with_ray_query(tracer.samples, tracer.bounces)?
+            };
+            println!(
+                "Adapter {:?}, hardware queries {}",
+                shot.adapter_name(),
+                shot.uses_ray_query()
+            );
+            shot.seed = tracer.seed;
+            shot.set_volumes(&[hot, mist])?;
+            shot.render_frame(&scene, &camera, &mut frame)?;
+        }
+        _ => {
+            return Err(
+                "expected cpu, gpu or ray-query (GPU modes require --features gpu on native)"
+                    .into(),
+            );
+        }
+    }
+    println!(
+        "{backend} render took {:.3}s",
+        start.elapsed().as_secs_f64()
+    );
     Denoiser::new(1).spatial(&mut frame, &scene, &camera)?;
     PostProcess {
         bloom: 0.18,

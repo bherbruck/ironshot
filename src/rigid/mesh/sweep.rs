@@ -1,29 +1,51 @@
-use super::{
-    Body, Cache, DVec3, RigidError, Shape, Vec3, World,
-    boundary::Region,
-    ccd::{self, Motion},
-    margin,
-};
+//! Sweep vertices against triangles and pairs of sharp edges on their
+//! actual rotating trajectories. Only the BVH query uses a padded chord.
+use super::{Cache, DVec3, RigidError, Shape, World, boundary::Region, ccd, margin};
+use crate::rigid::{Body, rotation::Path};
+use ccd::curve::{self, Crossing};
 
-fn stationary(point: DVec3) -> Motion {
-    Motion {
-        start: point,
-        end: point,
-    }
+struct Query<'a> {
+    a: &'a Path,
+    b: &'a Path,
+    skin: f64,
+    epsilon: f64,
+    overstep: f64,
+    first: f64,
+    unresolved: bool,
 }
 
-/// Approximate curved trajectories with chords in the target's local
-/// frame. Both rotations contribute, even at zero relative translation.
-fn relative(left: Body, right: Body, velocity: Vec3, dt: f32) -> impl Fn(DVec3) -> Motion {
-    let a = left.rotation.as_dquat().normalize();
-    let b = right.rotation.as_dquat().normalize().conjugate();
-    let at = glam::DQuat::from_scaled_axis(left.angular_velocity.as_dvec3() * f64::from(dt)) * a;
-    let bt = b * glam::DQuat::from_scaled_axis(-right.angular_velocity.as_dvec3() * f64::from(dt));
-    let start = left.position.as_dvec3() - right.position.as_dvec3();
-    let end = start + velocity.as_dvec3() * f64::from(dt);
-    move |p| Motion {
-        start: b * (a * p + start),
-        end: bt * (at * p + end),
+impl Query<'_> {
+    fn test<const A: usize, const B: usize>(
+        &mut self,
+        x: [DVec3; A],
+        y: [DVec3; B],
+        radius: f64,
+        witness: impl Fn([DVec3; A], [DVec3; B]) -> (DVec3, DVec3),
+    ) {
+        let reach = |p: &[DVec3]| p.iter().map(|v| v.length()).fold(0., f64::max);
+        let (rx, ry) = (reach(&x), reach(&y));
+        let acceleration = |n| self.a.acceleration(rx, n) + self.b.acceleration(ry, n);
+        let sampled = |t| {
+            let (a, b) = (self.a.at(t), self.b.at(t));
+            (x.map(|p| a.point(p)), y.map(|p| b.point(p)))
+        };
+        match curve::sweep(
+            sampled,
+            acceleration,
+            self.skin + radius,
+            self.epsilon,
+            witness,
+        ) {
+            Ok(Some(Crossing { time, closing, .. })) if time > 0. && closing > 0. => {
+                // Analytic box/hull contacts require a small overlap.
+                // Triangle manifolds already have a rounding envelope.
+                let pad = (self.overstep / closing).min(1e-3);
+                self.first = self.first.min(time + pad);
+            }
+            Err(safe) if safe > 0. => self.first = self.first.min(safe),
+            Err(_) => self.unresolved = true,
+            _ => {}
+        }
     }
 }
 
@@ -32,74 +54,132 @@ impl Cache {
         &mut self,
         world: &World,
         bodies: &[Body],
-        ids: [usize; 2],
-        relative_velocity: Vec3,
+        [i, j]: [usize; 2],
+        paths: [Path; 2],
         horizon: f32,
     ) -> Result<Option<f64>, RigidError> {
-        let mut best = f64::INFINITY;
-        let [i, j] = ids;
-        let tolerance = 0.25 * f64::from(margin(world, bodies[i]).max(margin(world, bodies[j])));
-        // Stop in the outer half of the manifold tolerance. If two
-        // aligned corners enter before resolution, the closest point
-        // switches to the adjacent side wall, losing the impact axis.
-        let skin = f64::from(world.mesh_margin) + tolerance * 2.;
-        let mut record = |hit: Option<ccd::Hit>| {
-            // The manifold solver already processed contacts at time zero.
-            if let Some(hit) = hit
-                && hit.time > 0.
-            {
-                best = best.min(hit.time);
-            }
+        let [left, right] = &paths;
+        let slop = f64::from(margin(world, bodies[i]).max(margin(world, bodies[j])));
+        let scale = left
+            .start
+            .center
+            .abs()
+            .max(right.start.center.abs())
+            .max_element()
+            .max(1e-3);
+        let mesh =
+            matches!(bodies[i].shape, Shape::Mesh(_)) || matches!(bodies[j].shape, Shape::Mesh(_));
+        let (skin, epsilon, overstep) = if mesh {
+            // Stop before aligned vertices can switch to a lateral face.
+            (f64::from(world.mesh_margin) + slop * 0.5, slop * 0.25, 0.)
+        } else {
+            (0., scale * 1e-10, scale * 4. * f64::from(f32::EPSILON))
         };
-        for (a, b, velocity) in [(i, j, relative_velocity), (j, i, -relative_velocity)] {
+        let mut query = Query {
+            a: left,
+            b: right,
+            skin,
+            epsilon,
+            overstep,
+            first: f64::INFINITY,
+            unresolved: false,
+        };
+        for (a, b) in [(i, j), (j, i)] {
+            if a == j {
+                query.a = right;
+                query.b = left;
+            }
             let Some(target) = &self.surfaces[b] else {
                 continue;
             };
-            let motion = relative(bodies[a], bodies[b], velocity, horizon);
-            let mut vertex = |p: DVec3, radius: f64| -> Result<(), RigidError> {
-                let m = motion(p);
-                let query = Region::around([m.start, m.end], radius + tolerance);
-                target.visit(query, &mut self.remaining, |_, tri| {
-                    record(ccd::sweep(
-                        [m],
-                        tri.map(stationary),
-                        radius,
-                        tolerance,
-                        ccd::point_face,
-                    ));
+            let (p, q) = (query.a, query.b);
+            let end = p.at(1.);
+            let other = q.at(1.);
+            let chord = |x| {
+                [
+                    q.start.local(p.start.point(x).position),
+                    other.local(end.point(x).position),
+                ]
+            };
+            let mut vertex = |x: DVec3, radius: f64| {
+                let region = Region::around(
+                    chord(x),
+                    radius + skin + epsilon + p.deviation(q, x.length()),
+                );
+                target.visit(region, &mut self.remaining, |_, tri| {
+                    query.test([x], tri, radius, ccd::point_face)
                 })
             };
             if let Shape::Sphere { radius } = bodies[a].shape {
-                vertex(DVec3::ZERO, skin + f64::from(radius))?;
+                vertex(DVec3::ZERO, f64::from(radius))?;
                 continue;
             }
             let Some(source) = &self.surfaces[a] else {
                 continue;
             };
-            for &p in &source.points {
-                vertex(p, skin)?;
+            for &x in &source.points {
+                vertex(x, 0.)?;
             }
-            // Only one directed query is needed for edge pairs.
             if a != i {
                 continue;
             }
             for &(ids, _) in &source.edges {
-                let edge = ids.map(|k| motion(source.points[k]));
-                let query = Region::around(
-                    [edge[0].start, edge[0].end, edge[1].start, edge[1].end],
-                    skin + tolerance,
+                let x = ids.map(|k| source.points[k]);
+                let [r, s] = x.map(chord);
+                let reach = x[0].length().max(x[1].length());
+                let region = Region::around(
+                    [r[0], r[1], s[0], s[1]],
+                    skin + epsilon + p.deviation(q, reach),
                 );
-                target.visit(query, &mut self.remaining, |face, tri| {
+                target.visit(region, &mut self.remaining, |face, tri| {
                     for k in 0..3 {
-                        if !face.ridges[k] {
-                            continue;
+                        if face.ridges[k] {
+                            query.test(x, [tri[k], tri[(k + 1) % 3]], 0., ccd::edge_edge);
                         }
-                        let side = [tri[k], tri[(k + 1) % 3]].map(stationary);
-                        record(ccd::sweep(edge, side, skin, tolerance, ccd::edge_edge));
                     }
                 })?;
             }
         }
-        Ok(best.is_finite().then_some(best * f64::from(horizon)))
+        if query.unresolved {
+            return Err(RigidError::CcdBudget);
+        }
+        Ok(query
+            .first
+            .is_finite()
+            .then_some(query.first * f64::from(horizon)))
+    }
+
+    pub fn rotating_floor(
+        &self,
+        index: usize,
+        path: &Path,
+        y: f32,
+    ) -> Result<Option<f64>, RigidError> {
+        let surface = self.surfaces[index].as_ref().expect("rotating boundary");
+        let mut first = f64::INFINITY;
+        for &p in &surface.points {
+            let acceleration = path.acceleration(p.length(), DVec3::Y);
+            let mut t = 0.;
+            let mut steps = 0;
+            while t < first.min(1.) {
+                let point = path.at(t).point(p);
+                let height = point.position.y - f64::from(y);
+                let speed = -point.velocity.y;
+                if height <= 1e-10 {
+                    if t > 0. && speed > 0. {
+                        let margin =
+                            (path.start.center.y.abs() + p.length()) * 4. * f64::from(f32::EPSILON);
+                        first = first.min(t + (margin / speed).min(1e-3));
+                    }
+                    break;
+                }
+                steps += 1;
+                if steps > 64 {
+                    return Err(RigidError::CcdBudget);
+                }
+                t += curve::lower_root(height, speed, acceleration);
+            }
+        }
+        Ok(first.is_finite().then_some(first))
     }
 }

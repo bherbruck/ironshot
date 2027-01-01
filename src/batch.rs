@@ -173,7 +173,7 @@ fn key(args: &Args, matches: &ArgMatches) -> Result<String> {
         model(&mut files, path)?;
     }
     if let Some(path) = &args.project {
-        let doc = project(path, &args.overrides)?;
+        let doc = super::bloodshot::prepare(path, &args.overrides)?.film;
         let root = path.parent().unwrap_or(Path::new("."));
         for clips in doc["tracks"].as_array().context("expected tracks")? {
             for spec in clips.as_array().context("expected shot list")? {
@@ -182,6 +182,11 @@ fn key(args: &Args, matches: &ArgMatches) -> Result<String> {
                 }
                 if let Some(s) = spec["plate"].as_str() {
                     plate(&mut files, root.join(s))?;
+                }
+                if let Some(paths) = spec["plate_files"].as_array() {
+                    for name in paths {
+                        files.insert(root.join(name.as_str().context("invalid plate file")?));
+                    }
                 }
             }
         }

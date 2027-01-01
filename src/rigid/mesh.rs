@@ -170,6 +170,7 @@ impl Solid {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    pub touching: std::collections::HashSet<(usize, usize)>,
     pub poses: Vec<Option<convex::Posed>>,
     surfaces: Vec<Option<Arc<Boundary>>>,
     pub remaining: usize,
@@ -181,10 +182,11 @@ impl Cache {
         if !self.poses.is_empty() {
             return Ok(());
         }
-        let include_meshes = world
-            .bodies
-            .iter()
-            .any(|b| matches!(b.shape, Shape::Mesh(_)));
+        let include_meshes = world.ccd.is_some()
+            || world
+                .bodies
+                .iter()
+                .any(|b| matches!(b.shape, Shape::Mesh(_)));
         let mut surfaces = Vec::new();
         let mut poses = Vec::new();
         let mut converted = HashMap::new();

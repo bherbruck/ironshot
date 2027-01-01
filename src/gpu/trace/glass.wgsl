@@ -1,5 +1,5 @@
 // Compile the initial medium lookup and volume lighting only when a
-// visible transmitting material has a nonzero scattering coefficient.
+// visible transmitting material scatters or uses textured absorption.
 override SCATTERING:bool = false;
 
 // Dielectric Fresnel reflectance for relative IOR = incident / transmitted.
@@ -18,6 +18,7 @@ fn boundary(cos_in:f32,eta:f32)->f32 {
 fn phase(forward:vec3f,g:f32)->vec3f {
     let u=random();
     var cosine=2.*u-1.;
+    // @grid if g==2. {cosine=clamp(2.*sinh(asinh(4.*u-2.)/3.),-1.,1.);} else
     if abs(g)>1e-4 {
         let ratio=(1.-g*g)/(1.-g+2.*g*u);
         cosine=clamp((1.+g*g-ratio*ratio)/(2.*g),-1.,1.);
@@ -32,6 +33,7 @@ fn phase(forward:vec3f,g:f32)->vec3f {
 fn phase_density(forward:vec3f,dir:vec3f,g:f32)->f32 {
     if abs(g)<=1e-4 {return 0.25*INV_PI;}
     let projected=clamp(dot(forward,dir),-1.,1.);
+    // @grid if g==2. {return (3./16.)*INV_PI*(1.+projected*projected);}
     let a=abs(g);
     let d=(1.-a)*(1.-a)+2.*a*(1.-sign(g)*projected);
     return 0.25*INV_PI*(1.-g*g)/(d*sqrt(d));

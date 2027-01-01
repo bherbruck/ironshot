@@ -26,8 +26,10 @@
 //! recorder. Group assignments and output storage are allocated on demand.
 
 mod atlas;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
 mod capture;
+#[cfg(all(target_arch = "wasm32", feature = "browser"))]
+pub(crate) use capture::LightExport;
 mod emitters;
 mod fiber;
 #[cfg(not(target_arch = "wasm32"))]
@@ -36,6 +38,7 @@ mod importance;
 mod pipeline;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+mod volume;
 mod world;
 
 use super::{Attachments, COLOR, GpuError};
@@ -111,6 +114,7 @@ pub struct GpuPathTracer {
     adapter_name: Option<String>,
     pipelines: Pipelines,
     fibers: fiber::Models,
+    volumes: volume::Grids,
     world: Option<World>,
     image: Option<Image>,
     settings: Option<Settings>,
@@ -255,6 +259,7 @@ impl GpuPathTracer {
             queue,
             pipelines,
             fibers: Default::default(),
+            volumes: Default::default(),
             transparent: false,
             samples,
             bounces,
@@ -378,18 +383,17 @@ impl GpuPathTracer {
             self.settings = Some(settings);
             self.reset();
         }
-        if self
-            .world
-            .as_ref()
-            .is_none_or(|w| !w.matches(scene) || w.fibers != self.fibers)
-        {
-            self.world = Some(World::with_fibers(
+        if self.world.as_ref().is_none_or(|w| {
+            w.fibers != self.fibers || !volume::same(&w.volumes, &self.volumes) || !w.matches(scene)
+        }) {
+            self.world = Some(World::with_media(
                 &self.device,
                 &self.queue,
                 scene,
                 self.world.as_ref(),
                 self.uses_ray_query(),
                 &self.fibers,
+                &self.volumes,
             )?);
             self.reset();
         }

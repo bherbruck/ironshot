@@ -1,4 +1,4 @@
-// Native lighting capture. The host enables the marked recorder calls only
+// Lighting capture. The host enables the marked recorder calls only
 // in this shader variant. Every invocation owns one pixel in the row band.
 // The first ten entries match LightPass::ALL. Up to 32 groups follow.
 var<private> aov_path: array<vec3f,42>;
@@ -82,9 +82,9 @@ fn aov_accumulate(value:vec3f) {
     }
 }
 
-fn aov_store(beauty:vec3f,denominator:u32) {
+fn aov_store(beauty:vec3f,denominator:f32) {
     picks[aov_base]=bitcast<vec2u>(beauty.xy);
-    picks[aov_base+1u]=bitcast<vec2u>(vec2f(beauty.z,f32(denominator)));
+    picks[aov_base+1u]=bitcast<vec2u>(vec2f(beauty.z,denominator));
     for (var k=0u;k<aov_count;k++) {
         let offset=aov_base+2u*(1u+k);
         picks[offset]=bitcast<vec2u>(aov_sum[k].xy);

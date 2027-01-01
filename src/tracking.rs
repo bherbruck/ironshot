@@ -10,6 +10,8 @@
 //! For a rigid 3D scene filmed with a moving camera, [Reconstructor]
 //! recovers both camera poses and landmarks from pixel [FeatureTrack]s.
 //! [RollingShutter] models the time of each sensor line on moving cameras.
+//! For cloth or flexible labels, [SurfaceTracker] keeps a reference grid
+//! attached to the same material points as they deform and reappear.
 
 use crate::Frame;
 use glam::{DMat3, Vec2};
@@ -21,6 +23,7 @@ mod fit;
 mod lens_map;
 mod pose;
 mod reconstruction;
+mod surface;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +36,7 @@ pub use reconstruction::{
     RollingCamera, RollingError, RollingReconstruction, RollingShutter, RollingSolution,
     RollingSurface, ScanDirection,
 };
+pub use surface::{SurfaceError, SurfaceMatch, SurfaceMesh, SurfaceTrack, SurfaceTracker};
 
 /// Boundary points corresponding to the overlay's TL, TR, BR, BL, in order.
 pub type Quad = [Vec2; 4];

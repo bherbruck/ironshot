@@ -249,6 +249,27 @@ impl Player {
 #[wasm_bindgen]
 pub struct WebGpu(SurfaceRenderer);
 
+/// A decoded, scene-linear RGB(A) plane. Reuse for repeated frames and call
+/// free() when the last visible shot using this source leaves the edit.
+#[wasm_bindgen]
+pub struct LinearPlate {
+    image: super::montage::linear::Image,
+}
+
+#[wasm_bindgen]
+impl LinearPlate {
+    pub fn inspect(kind: &str, bytes: &[u8]) -> Result<String, JsValue> {
+        Ok(super::montage::linear::Image::inspect(kind, bytes)?)
+    }
+
+    #[wasm_bindgen(constructor)]
+    pub fn new(kind: &str, bytes: &[u8], pass: &str) -> Result<Self, JsValue> {
+        Ok(Self {
+            image: super::montage::linear::Image::decode(kind, bytes, pass)?,
+        })
+    }
+}
+
 /// Reusable storage for one output frame and an optional overlapping pair.
 #[wasm_bindgen]
 #[derive(Default)]
@@ -292,7 +313,7 @@ impl FrameMixer {
         self.mixer.grade(name)?;
         Ok(())
     }
-    /// Placement is [center_x, center_y, scale, transition_fraction, opacity].
+    /// Placement is [center_x, center_y, scale, transition_fraction, opacity, exposure_ev].
     pub fn plate(
         &mut self,
         rgba: &[u8],
@@ -302,6 +323,17 @@ impl FrameMixer {
         operation: &str,
     ) -> Result<(), JsValue> {
         self.mixer.plate(rgba, width, fit, placement, operation)?;
+        Ok(())
+    }
+    pub fn linear_plate(
+        &mut self,
+        source: &LinearPlate,
+        fit: &str,
+        placement: &[f32],
+        operation: &str,
+    ) -> Result<(), JsValue> {
+        self.mixer
+            .linear_plate(&source.image, fit, placement, operation)?;
         Ok(())
     }
     pub fn capture(
@@ -323,6 +355,21 @@ impl FrameMixer {
     }
 }
 
+/// An isolated still. Append the returned chunks in order until all rows
+/// have been written, or drop the job after an awaited chunk to cancel.
+#[wasm_bindgen]
+pub struct LightPassExport(crate::gpu::trace::LightExport);
+
+#[wasm_bindgen]
+impl LightPassExport {
+    pub async fn next_band(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.0.next().await
+    }
+    pub fn rows_written(&self) -> u32 {
+        self.0.rows_written
+    }
+}
+
 #[wasm_bindgen]
 impl WebGpu {
     pub async fn attach(canvas: HtmlCanvasElement) -> Result<WebGpu, JsValue> {
@@ -340,6 +387,22 @@ impl WebGpu {
     }
     pub fn trace_error(&self) -> Option<String> {
         self.0.trace_error()
+    }
+    pub fn light_passes(
+        &self,
+        player: &Player,
+        width: u32,
+        height: u32,
+        samples: u32,
+        transparent: bool,
+    ) -> Result<LightPassExport, JsValue> {
+        Ok(LightPassExport(self.0.light_export(
+            &player.shot.scene,
+            &player.camera,
+            [width, height],
+            samples,
+            transparent,
+        )?))
     }
     pub fn transparent(&mut self, enabled: bool) {
         self.0.transparent(enabled);

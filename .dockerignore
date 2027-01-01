@@ -13,6 +13,8 @@ docs/*
 !docs/*.md
 !examples/showreel.json
 !examples/coupling.glb
+!examples/bloodshot/
+!examples/bloodshot/**
 !container/
 !dist/
 dist/*

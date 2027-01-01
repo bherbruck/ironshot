@@ -42,7 +42,7 @@ import = ["dep:gltf", "dep:base64", "dep:image", "dep:serde_json"]
 
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
 
-browser = ["dep:gif", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+browser = ["dep:gif", "dep:exr", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { version = "=0.2.129", optional = true }
@@ -50,6 +50,7 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", features = ["HtmlCanvasElement","CanvasRenderingContext2d","ImageData"], optional = true }
 
 [dependencies]
+robust = "1.2.0"
 flate2 = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 spade = "2.15.1"

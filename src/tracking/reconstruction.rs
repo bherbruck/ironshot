@@ -4,7 +4,7 @@
 //! recovers a two-view baseline, adds views by resection and jointly
 //! optimizes the poses and unknown landmarks. No initial poses are needed.
 
-mod algebra;
+pub(super) mod algebra;
 mod bundle;
 mod calibration;
 mod rolling;

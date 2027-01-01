@@ -1,27 +1,45 @@
+const GRID_ENABLED=false;
 fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
     // @fiber fiber_travel=0.;
+    // @capture if GRID_ENABLED {aov_family=6u;}
     var ray = start;
     var hit = first;
     var result = vec3f(0.);
     var weight = vec3f(1.);
     // At most one entry per bounce. The host enforces a 32-bounce limit.
     var media: array<u32,32>;
+    // Preserve the entry sample across reflections and nested dielectrics.
+    // Specialization removes this stack for the ordinary RGB shader.
+    var thickness: array<f32,32>;
     var count = 0u;
     var dispersed=false;
     var delta=0.;
-    if (DISPERSION || SCATTERING) && first.index!=MISS {
+    if (DISPERSION || SCATTERING || GRID_ENABLED) && first.index!=MISS {
         // A back face on a fully transmitting first hit means the camera
         // starts inside this shell. Reflections must stay in that medium.
         let tri=triangles[first.index];
         let obj=objects[tri.object];
-        if (obj.material.medium.w>0. || obj.material.medium.y>0.) &&
-           obj.glass.w==1. && obj.material.albedo.w==0. &&
+        let mapped=SCATTERING && tri.attributes!=0u && obj.maps.w!=0u && atlas[obj.maps.w+1u]!=0u;
+        if (GRID_ENABLED || mapped || obj.material.medium.w>0. || obj.material.medium.y>0.) &&
+           obj.glass.w==1. &&
            dot(cross(tri.e,tri.f),ray.d)>0. {
-            media[0]=tri.object;
-            count=1u;
-            if DISPERSION && obj.material.medium.w>0. {
-                delta=sensor_delta(band);
-                dispersed=true;
+            var optics=vec2f(1.);
+            var metallic=obj.material.albedo.w;
+            if tri.attributes!=0u {
+                let a=tri.attributes;
+                let w=vec3f(1.-first.uv.x-first.uv.y,first.uv);
+                let uv=pair(a)*w.x+pair(a+2u)*w.y+pair(a+4u)*w.z;
+                optics=optical_maps(obj.maps.w,uv);
+                metallic*=sample_map(obj.maps.y,uv,false).z;
+            }
+            if optics.x==1. && metallic==0. {
+                media[0]=tri.object;
+                if SCATTERING {thickness[0]=optics.y;}
+                count=1u;
+                if DISPERSION && obj.material.medium.w>0. {
+                    delta=sensor_delta(band);
+                    dispersed=true;
+                }
             }
         }
     }
@@ -41,6 +59,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         if count>0u {
             let medium = objects[media[count-1u]];
             absorption = medium.glass.rgb;
+            if SCATTERING {absorption*=thickness[count-1u];}
             incident_ior = index_at(medium.material,delta);
             let sigma = medium.material.medium.y;
             extinction=absorption+sigma;
@@ -52,10 +71,17 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         // A light reached by the first continuation is still direct.
         // @capture aov_weight=weight;
         // @capture aov_indirect=select(0u,1u,depth>1u);
+        // @grid let leg=grid_leg(ray,min(hit.t,flight),absorption,depth==0u,count>0u);
+        // @grid if leg.distance<flight {flight=leg.distance;g=leg.phase;}
+        // @grid result+=weight*leg.emission;
+        // @grid // @capture if depth==0u {aov_primary(8u,0u,weight*leg.emission);}
+        // @grid // @capture else {aov_light(0u,leg.emission);}
         if depth>0u {
             result += weight * cards(ray,min(hit.t,flight),pdf,absorption);
         }
-        if SCATTERING && flight<hit.t {
+        // @grid weight*=leg.trans;
+        // @grid // @capture aov_weight=weight;
+        if !GRID_ENABLED && SCATTERING && flight<hit.t {
             // @fiber fiber_travel=0.;
             if depth==globals.counts.z {break;}
             pdf=0.;
@@ -73,10 +99,24 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             hit = intersect(ray,0.,FAR,false);
             continue;
         }
+        // @grid if flight<hit.t {
+        // @grid     weight*=exp(-absorption*flight);
+        // @grid     // @capture aov_weight=weight;
+        // @grid     // @capture aov_indirect=select(0u,1u,depth>0u);
+        // @grid     // @fiber fiber_travel=0.;
+        // @grid     let point=ray.o+flight*ray.d;
+        // @grid     let medium=Surface(point,point,ray.d,false,extinction,MISS);
+        // @grid     grid_g=g;
+        // @grid     result+=weight*direct(medium,Material(),Lobe());
+        // @grid     let outgoing=phase(ray.d,g);
+        // @grid     pdf=phase_density(ray.d,outgoing,g);
+        // @grid     ray=Ray(point,outgoing);
+        // @grid } else {
         if hit.index == MISS {
             if depth == 0u {
-                // @capture aov_primary(9u,1u,globals.background.rgb);
-                return BandResult(globals.background.rgb,false);
+                let backdrop=weight*globals.background.rgb*globals.background.w;
+                // @capture aov_primary(9u,1u,backdrop);
+                return BandResult(result+backdrop,false);
             }
             let sky=environment(ray.d)+dome_escape(ray.d,pdf);
             result+=weight*sky;
@@ -92,6 +132,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         // on a rough dielectric event. The stored medium stays immutable.
         m.medium.w=0.;
         var transmission = obj.glass.w;
+        var density = 1.;
         let v = -ray.d;
         let outside = normalize(cross(tri.e,tri.f));
         let entering = dot(outside,v) >= 0.;
@@ -109,7 +150,9 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             let data=sample_map(obj.maps.y,uv,false);
             m.albedo *= vec4f(sample_map(obj.maps.x,uv,true),data.z);
             m.emission.w *= data.y;
-            transmission *= sample_map(obj.maps.w,uv,false).x;
+            let optics=optical_maps(obj.maps.w,uv);
+            transmission *= optics.x;
+            density=optics.y;
             if obj.keys.y!=0u {
                 let mapped=mapped_normal(tri,obj,w,uv,n);
                 if dot(mapped,geo)>0. && dot(mapped,v)>0. { n=mapped; }
@@ -147,7 +190,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
                 if count>1u {eta /= index_at(objects[media[count-2u]].material,delta);}
                 if count==0u {
                     eta = m.surface.x;
-                    weight *= exp(-obj.glass.rgb*hit.t);
+                    weight *= exp(-obj.glass.rgb*density*hit.t);
                 }
             }
             let b = lobe(m,n,v,vec3f(0.),min_slope);
@@ -161,7 +204,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
                 m.medium.w = eta;
                 result += weight * direct(Surface(origin,p-geo*bias,geo,through,extinction,hit.index),m,b);
             }
-            let event = cross_boundary(b,eta,rough,origin,geo,depth==0u && entering);
+            let event = cross_boundary(b,eta,rough,origin,geo,!GRID_ENABLED && depth==0u && entering);
             result += weight * event.reflection;
             // @capture if depth==0u && event.transmitted {aov_family=4u;}
             let side = dot(geo,event.direction);
@@ -173,6 +216,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
                 if entering {
                     if count>=32u {break;}
                     media[count] = tri.object;
+                    if SCATTERING {thickness[count]=density;}
                     count++;
                 } else if count>0u {
                     count--;
@@ -208,6 +252,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             weight *= event.weight;
             ray = Ray(origin,event.direction);
         }
+        // @grid }
         // Trace one final visibility ray for direct illumination. In particular,
         // a path trapped by total internal reflection cannot see the sky.
         if depth==globals.counts.z {
@@ -215,10 +260,18 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             var outgoing_extinction=vec3f(0.);
             if count>0u {
                 let medium=objects[media[count-1u]];
-                outgoing_extinction=medium.glass.rgb+medium.material.medium.y;
+                outgoing_extinction=medium.glass.rgb;
+                if SCATTERING {outgoing_extinction*=thickness[count-1u];}
+                outgoing_extinction+=vec3f(medium.material.medium.y);
             }
             // @capture aov_weight=weight;
+            // @grid grid_terminal=true;
             result+=weight*cards(ray,blocker.t,pdf,outgoing_extinction);
+            // @grid let last=grid_march(ray,0.,blocker.t,outgoing_extinction,BALLISTIC,FAR,0.);
+            // @grid result+=weight*last.emission;
+            // @grid // @capture aov_light(0u,last.emission);
+            // @grid weight*=last.trans;
+            // @grid // @capture aov_weight=weight;
             if blocker.index==MISS {
                 let sky=environment(ray.d)+dome_escape(ray.d,pdf);
                 result+=weight*sky;
@@ -262,7 +315,7 @@ fn integrate(@builtin(global_invocation_id) local_id: vec3u) {
     let transparent=globals.background.w==0.;
     // @capture aov_begin(i);
     let matte=i+globals.image.x*globals.image.y;
-    var count=0u;
+    var count=0.;
     var accum = vec4f(0.,0.,0.,1.);
     if globals.image.z == 0u {
         // Center-ray picks stay stable under lens sampling and pixel jitter.
@@ -280,7 +333,7 @@ fn integrate(@builtin(global_invocation_id) local_id: vec3u) {
         picks[i] = keys;
     } else {
         accum = sums[i];
-        if transparent {count=picks[matte].x;}
+        if transparent {count=bitcast<f32>(picks[matte].x);}
     }
     pixel_seed = scramble(i+globals.counts.w*0x9e3779b9u);
     for (var s=0u; s<globals.image.w; s++) {
@@ -290,17 +343,18 @@ fn integrate(@builtin(global_invocation_id) local_id: vec3u) {
         if ALPHA {ray_number=0u;}
         let start=primary(pixel,sample_disk());
         let first=primary_hit(start);
-        if transparent {
-            if first.index==MISS {continue;}
-            count++;
-        }
+        if transparent && first.index==MISS && !GRID_ENABLED {continue;}
         let value = path(start,first);
+        if transparent {
+            if first.index!=MISS {count+=1.;}
+            // @grid else {count+=grid_alpha;}
+        }
         // @capture aov_accumulate(value);
         accum = vec4f(accum.rgb + clamp(value,vec3f(0.),vec3f(65504.)),accum.w);
     }
     sums[i] = accum;
-    // @capture aov_store(accum.rgb,select(globals.image.z+globals.image.w,count,transparent));
-    if transparent {picks[matte]=vec2u(count,0u);}
+    // @capture aov_store(accum.rgb,select(f32(globals.image.z+globals.image.w),count,transparent));
+    if transparent {picks[matte]=vec2u(bitcast<u32>(count),0u);}
 }
 
 // Resolve through the same grade, color space, depth and CAD ID attachments
@@ -321,10 +375,15 @@ struct Fragment {
     let index = u32(pos.x) + u32(pos.y)*globals.image.x;
     let value = colors[index];
     if globals.background.w==0. {
-        let count=keys_in[index+globals.image.x*globals.image.y].x;
-        if count==0u {return Fragment(vec4f(0.),vec4f(0.),keys_in[index],value.w);}
-        let rgb=value.rgb/f32(count);
-        let alpha=f32(count)/f32(globals.image.z+globals.image.w);
+        let count=bitcast<f32>(keys_in[index+globals.image.x*globals.image.y].x);
+        let samples=f32(globals.image.z+globals.image.w);
+        if count==0. && all(value.rgb==vec3f(0.)) {
+            return Fragment(vec4f(0.),vec4f(0.),keys_in[index],value.w);
+        }
+        // A purely emissive transparent field carries additive RGB at
+        // zero opacity. Retain its average without dividing by zero.
+        let rgb=value.rgb/select(samples,count,count>0.);
+        let alpha=count/samples;
         return Fragment(vec4f(grade(rgb),alpha),vec4f(rgb,alpha),keys_in[index],value.w);
     }
     let rgb = value.rgb / f32(globals.image.z + globals.image.w);

@@ -136,107 +136,84 @@ impl TriangleTree {
     }
 }
 
-pub(super) fn check_intersections(mesh: &Mesh) -> Result<(), GeometryError> {
-    let points = |index: usize| mesh.indices()[index].map(|i| mesh.positions()[i as usize]);
-    let TriangleTree { tris, nodes } =
-        TriangleTree::new((0..mesh.indices().len()).map(|i| (i, points(i))));
-    for (i, tri) in tris.iter().enumerate() {
-        let a = points(tri.index).map(|p| p.as_dvec3());
+impl TriangleTree {
+    /// Visit each overlapping AABB pair once, with an explicit work limit
+    /// for scenes containing many long straddling bounds.
+    pub fn pairs(
+        &self,
+        mut nodes_left: usize,
+        mut visit: impl FnMut(usize, usize) -> Result<(), GeometryError>,
+    ) -> Result<(), GeometryError> {
+        for (i, tri) in self.tris.iter().enumerate() {
+            let mut j = 0;
+            while j < self.nodes.len() {
+                nodes_left = nodes_left
+                    .checked_sub(1)
+                    .ok_or(Invalid("triangle hierarchy traversal budget exceeded"))?;
+                let node = &self.nodes[j];
+                let end = node.start + node.count;
+                if end <= i + 1 || !tri.bounds.overlaps(node.bounds) {
+                    j = node.skip;
+                    continue;
+                }
+                if node.count <= LEAF {
+                    for other in &self.tris[node.start.max(i + 1)..end] {
+                        if tri.bounds.overlaps(other.bounds) {
+                            visit(tri.index, other.index)?;
+                        }
+                    }
+                }
+                j += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn query(
+        &self,
+        nodes_left: &mut usize,
+        mut overlaps: impl FnMut(Vec3, Vec3) -> bool,
+        mut visit: impl FnMut(usize) -> Result<(), GeometryError>,
+    ) -> Result<(), GeometryError> {
         let mut j = 0;
-        while j < nodes.len() {
-            let node = &nodes[j];
-            let end = node.start + node.count;
-            if end <= i + 1 || !tri.bounds.overlaps(node.bounds) {
+        while j < self.nodes.len() {
+            *nodes_left = nodes_left
+                .checked_sub(1)
+                .ok_or(Invalid("containment hierarchy traversal budget exceeded"))?;
+            let node = &self.nodes[j];
+            if !overlaps(node.bounds.min, node.bounds.max) {
                 j = node.skip;
                 continue;
             }
             if node.count <= LEAF {
-                for other in &tris[node.start.max(i + 1)..end] {
-                    if tri.bounds.overlaps(other.bounds)
-                        && intersects(a, points(other.index).map(|p| p.as_dvec3()))
-                    {
-                        return Err(Invalid("nonadjacent triangles touch or intersect"));
+                for t in &self.tris[node.start..node.start + node.count] {
+                    if overlaps(t.bounds.min, t.bounds.max) {
+                        visit(t.index)?;
                     }
                 }
             }
             j += 1;
         }
+        Ok(())
     }
-    Ok(())
 }
 
-/// A genuine shared edge or vertex is legal. When only one vertex is
-/// shared, any further overlap must reach one of the two opposite edges.
+pub(super) fn check_intersections(mesh: &Mesh) -> Result<(), GeometryError> {
+    let points = |index: usize| mesh.indices()[index].map(|i| mesh.positions()[i as usize]);
+    let tree = TriangleTree::new((0..mesh.indices().len()).map(|i| (i, points(i))));
+    tree.pairs(usize::MAX, |i, j| {
+        if intersects(
+            points(i).map(|p| p.as_dvec3()),
+            points(j).map(|p| p.as_dvec3()),
+        ) {
+            return Err(Invalid("nonadjacent triangles touch or intersect"));
+        }
+        Ok(())
+    })
+}
+
 fn intersects(a: [DVec3; 3], b: [DVec3; 3]) -> bool {
-    let mut shared = [DVec3::ZERO; 3];
-    let mut n = 0;
-    for p in a {
-        if b.contains(&p) {
-            shared[n] = p;
-            n += 1;
-        }
-    }
-    match n {
-        0 => overlap(a, b),
-        1 => {
-            let opposite = |mut p: [DVec3; 3]| {
-                let i = p.iter().position(|&q| q == shared[0]).unwrap();
-                p[i] = p[(i + 1) % 3];
-                p
-            };
-            overlap(opposite(a), b) || overlap(opposite(b), a)
-        }
-        2 => {
-            let [p, q, _] = shared;
-            let third = |t: [DVec3; 3]| t.into_iter().find(|&v| v != p && v != q).unwrap() - p;
-            let u = third(a);
-            let v = third(b);
-            let normal = (q - p).cross(u);
-            // Coplanar triangles must lie on opposite sides of their edge.
-            normal.dot((q - p).cross(v)) > 0.
-                && normal.dot(v).abs() <= 64. * f64::EPSILON * normal.length() * v.length()
-        }
-        _ => true,
-    }
-}
-
-// Separating-axis test for two triangles, or one segment and a triangle.
-// In-plane edge normals cover the coplanar case. Centering the projections
-// keeps translation out of the tolerance.
-fn overlap(a: [DVec3; 3], b: [DVec3; 3]) -> bool {
-    let origin = a[0];
-    let a = a.map(|p| p - origin);
-    let b = b.map(|p| p - origin);
-    let scale = a.iter().chain(&b).fold(DVec3::ZERO, |s, p| s.max(p.abs()));
-    let separated = |axis: DVec3| {
-        let bounds = |t: [DVec3; 3]| {
-            let [x, y, z] = t.map(|p| p.dot(axis));
-            (x.min(y).min(z), x.max(y).max(z))
-        };
-        let (lo, hi) = bounds(a);
-        let (p, q) = bounds(b);
-        let eps = 64. * f64::EPSILON * axis.abs().dot(scale);
-        hi + eps < p || q + eps < lo
-    };
-    let edges = |[p, q, r]: [DVec3; 3]| [q - p, r - q, p - r];
-    let ea = edges(a);
-    let eb = edges(b);
-    let na = ea[0].cross(ea[1]);
-    let nb = eb[0].cross(eb[1]);
-    if separated(na) || separated(nb) {
-        return false;
-    }
-    for v in ea {
-        if separated(v.cross(nb)) {
-            return false;
-        }
-        for w in eb {
-            if separated(v.cross(w)) {
-                return false;
-            }
-        }
-    }
-    !eb.iter().any(|&w| separated(w.cross(nb)))
+    super::inspection::predicates::intersection(a, b).is_some()
 }
 
 #[cfg(test)]

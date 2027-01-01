@@ -116,6 +116,7 @@ impl Materials {
             );
         }
         let mut transmission = json!({"transmissionFactor":m.transmission});
+        let thickness = textures.and_then(TextureSet::thickness);
         if let Some(maps) = textures {
             if let Some(map) = &maps.base_color {
                 value["pbrMetallicRoughness"]["baseColorTexture"] = self.texture(map, data)?;
@@ -132,12 +133,13 @@ impl Materials {
                 normal["scale"] = json!(maps.normal_scale);
                 value["normalTexture"] = normal;
             }
-            if let Some(map) = &maps.transmission {
+            if let Some(map) = maps.transmission_texture() {
                 transmission["transmissionTexture"] = self.texture(map, data)?;
             }
         }
         if m.transmission > 0.0
             || transmission.get("transmissionTexture").is_some()
+            || thickness.is_some()
             || m.absorption != Vec3::ZERO
         {
             extensions.insert("KHR_materials_transmission".into(), transmission);
@@ -149,22 +151,29 @@ impl Materials {
                 json!({"dispersion":20. / m.abbe}),
             );
         }
-        if m.absorption != Vec3::ZERO {
-            // Use approximately one optical depth to keep exp() well conditioned.
-            let d = m
-                .absorption
-                .max_element()
-                .recip()
-                .clamp(f32::MIN_POSITIVE, f32::MAX);
-            extensions.insert("KHR_materials_volume".into(),json!({
-                "thicknessFactor":1.0,"attenuationDistance":d,"attenuationColor":m.transmittance(d).to_array()
-            }));
-        } else if dispersive {
-            // Dispersion operates on a volume even when the glass is clear.
-            extensions.insert(
-                "KHR_materials_volume".into(),
-                json!({"thicknessFactor":1.0}),
-            );
+        if thickness.is_some() || m.absorption != Vec3::ZERO || dispersive {
+            let mut volume = json!({"thicknessFactor":thickness.map_or(1.,|t|t.factor)});
+            if let Some(t) = thickness {
+                volume["thicknessTexture"] = self.texture(&t.map, data)?;
+            }
+            if let Some(authored) = thickness.and_then(|t| t.source)
+                && authored.absorption == m.absorption
+            {
+                if authored.distance.is_finite() {
+                    volume["attenuationDistance"] = json!(authored.distance);
+                }
+                volume["attenuationColor"] = json!(authored.color);
+            } else if m.absorption != Vec3::ZERO {
+                // Use approximately one optical depth to keep exp() well conditioned.
+                let d = m
+                    .absorption
+                    .max_element()
+                    .recip()
+                    .clamp(f32::MIN_POSITIVE, f32::MAX);
+                volume["attenuationDistance"] = json!(d);
+                volume["attenuationColor"] = json!(m.transmittance(d).to_array());
+            }
+            extensions.insert("KHR_materials_volume".into(), volume);
         }
         if !extensions.is_empty() {
             for key in extensions.keys() {

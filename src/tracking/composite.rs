@@ -71,20 +71,24 @@ pub fn corner_pin(
                 continue;
             };
             let value = sample(overlay, p) * (count * 0.25 * opacity);
-            if value.w <= 0. {
-                continue;
-            }
             let i = y * plate.width + x;
-            let base_alpha = plate.rgba[4 * i + 3] as f32 / 255. * (1. - value.w);
-            let alpha = value.w + base_alpha;
-            let rgb = (value.truncate() + linear(plate, i) * base_alpha) / alpha;
-            if let Some(px) = plate.linear.get_mut(i) {
-                *px = rgb;
-            }
-            let mut bytes = lighting.rgba(rgb);
-            bytes[3] = (alpha * 255.).round() as u8;
-            plate.rgba[4 * i..4 * i + 4].copy_from_slice(&bytes);
+            blend(plate, i, value, lighting);
         }
     }
     Ok(())
+}
+
+pub(super) fn blend(plate: &mut Frame, i: usize, value: Vec4, lighting: &Lighting) {
+    if value.w <= 0. {
+        return;
+    }
+    let base_alpha = plate.rgba[4 * i + 3] as f32 / 255. * (1. - value.w);
+    let alpha = value.w + base_alpha;
+    let rgb = (value.truncate() + linear(plate, i) * base_alpha) / alpha;
+    if let Some(px) = plate.linear.get_mut(i) {
+        *px = rgb;
+    }
+    let mut bytes = lighting.rgba(rgb);
+    bytes[3] = (alpha * 255.).round() as u8;
+    plate.rgba[4 * i..4 * i + 4].copy_from_slice(&bytes);
 }

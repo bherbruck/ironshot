@@ -15,6 +15,7 @@ The viewer starts paused at the first frame. Choose a scene and press Space to p
 | Studio → Model scene or Model camera | Choose a glTF scene or view through an authored camera when available |
 | Sequence | Arrange shots on picture tracks, trim, change speed and add transitions |
 | Sequence → + Plate | Add a local still image or movie to the timeline |
+| Plate → Pass, EV and Film | View an EXR pass, adjust plate exposure and choose a tone map for the film |
 | Sequence → Layers | Overlay a scene, reorder tracks, adjust opacity and add gaps or fades |
 | Sequence → Audio | Place WAV files, trim and mix clips, preview sound or include it in a WebM |
 | Clip time | Enter seconds and press Enter to inspect an exact pose |
@@ -90,14 +91,23 @@ Transitions mix within each track before the result covers lower tracks. CPU ren
 
 ### Add images and video
 
-1. Choose **Sequence → + Plate** or drop a PNG, JPEG or movie into the viewer. This appends the file to the selected track. To start a new track at the current frame instead, use **Layers → Overlay plate**. A still defaults to four seconds when appended and fills the remainder of the edit as an overlay.
+1. Choose **Sequence → + Plate** or drop a PNG, JPEG, Radiance HDR, OpenEXR or movie into the viewer. This appends the file to the selected track. To start a new track at the current frame instead, use **Layers → Overlay plate**. A still defaults to four seconds when appended and fills the remainder of the edit as an overlay.
 2. Select the shot and set **In**, **Out** and **Speed** as for a model. **Offset** advances the source in seconds before trimming. Moving the offset forward can shorten the available range. **Plate fps** samples the movie at a fixed cadence from 1 to 240 fps. It defaults to the sequence rate at insertion. A movie's embedded audio stays muted. Import a WAV separately for sound.
 3. **Contain** shows the whole image. **Cover** fills the frame and crops the excess. **Stretch** matches the output aspect ratio. After fitting, adjust **Scale** and set the center with **X** and **Y** as percentages from the upper left. Pause and drag in the preview to move the selected plate. Release to apply the outlined placement. **Reset fit** restores the centered, contained image.
 4. Use **Layers** to adjust opacity, gaps, fades or track order. To put a 3D model over a movie, position the model on the upper track and check **Transparent** on that shot. PNG alpha and space outside the image let lower layers show through. Preview, stills and movies use the same placement and source timing.
 
-The viewer accepts local WebM, MP4, M4V and MOV files when the browser can decode and seek the video. Use SDR footage. Limits are 64 MiB per file, 128 MiB of plate assets per sequence, 8,192 pixels per side and 33,554,432 source pixels across active plate layers. The viewer caches up to four decoders and seeks on demand. Long intervals between video keyframes can slow preview. Export waits for each requested sample.
+The viewer accepts local WebM, MP4, M4V and MOV files when the browser can decode and seek the video. Use SDR footage. The viewer caches up to four browser decoders and seeks on demand. Long intervals between video keyframes can slow preview. Export waits for each requested sample.
 
-The browser decodes media as 8-bit sRGB. The Rust compositor converts to linear light before premultiplied bilinear sampling, transitions and blending. Films with plates use a shared display transform after compositing, defaulting to `clip`. GPU layers pass through an 8-bit intermediate, so highlights may clip earlier than in CPU rendering. Color profiles, video frame timestamps and decoder rounding can differ from native output.
+### Grade an HDR plate
+
+1. Add an `.hdr` or `.exr` still as a plate. To light a model with a panorama instead, use **Studio → Load HDR lighting**.
+2. For EXR, choose **Pass**. The default reads root RGB or the first `Combined` group. Named RGB and XYZ groups display in color. Choose an individual channel such as `Depth.Z` to see it in grayscale. The viewer assumes scene-linear RGB with premultiplied alpha, with opaque coverage when alpha is absent. It uses the largest resolution of flat, equally sized parts and the first matching layer for repeated names. It does not transform color primaries or normalize data channels.
+3. Change **EV** on the selected shot. Each stop doubles or halves linear RGB before compositing and leaves alpha unchanged. For example, setting −3 EV takes a value of 4 to 0.5. The range is −32 to +32 stops. This control also works on SDR plates.
+4. Choose **Film → Clip** for direct display or **AgX** to roll off highlights. This setting applies once to the entire film after filtering, fades, transitions and layer blending. The default for a new plate sequence is **Clip**. Save a portable project to keep the original source files and edit different channels later.
+
+Rust decodes HDR and EXR directly into floating-point pixels in Wasm. Samples above white survive exposure, placement and compositing. PNG, JPEG and video use 8-bit sRGB converted to linear light before filtering. GPU model layers pass through an 8-bit intermediate, so highlights can clip earlier than in CPU rendering. The preview and PNG, GIF and WebM exports show the graded result. Video timestamps, color profiles and decoder rounding can differ from native output.
+
+The limits are 64 MiB per file, 128 MiB of plate assets per sequence and 8,192 pixels per side. Active shots share a 128 MiB decoded pixel budget. Each HDR or EXR pixel costs 16 bytes, other source pixels cost four bytes and both sides of a transition count. One float plate can therefore reach 8,388,608 pixels. The EXR reader supports up to 32 equal-sized flat parts with up to 512 channels each, 1,024 selectable ASCII groups or channels in total, and finite values with alpha between zero and one.
 
 ### Edit sequence audio
 
@@ -134,7 +144,7 @@ MP4 rendering requires FFmpeg. The JSON records the sequence frame rate multipli
 - The viewer supports image-relative and world-relative camera angles, orthographic projection, zoom from 0.35 to 4.5, shifts up to 75% of the frame, roll up to 180°, aperture ratios through 0.12 and focus ratios from 0.1 to 2. Each shot supports 2,048 camera keys and 8,192 motion keys. A film can have up to 4 MiB of JSON and 64 MiB of model data.
 - Assembly finishes, ground planes, clip or AgX tone mapping and native strip, softbox and catalog studios transfer. Choose the **Native film** group in the lighting menu for the CLI rigs. Viewer strip lights map to the native strip rig. Viewer softbox and warm presets map to native softbox. Differences in lighting, display transforms and the stage at which layers are blended can change pixel values.
 
-Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots carry `plate`, `plate_fps`, `offset`, `fit`, `scale`, `position` and source-time `keys`. Position and scale use fractions in JSON. Unedited remaps retain their timing. Export bakes retimed video to normalized keys. If the requested source span exceeds the output duration or requires more than 8,192 keys, save the portable project or reduce the speed. Numbered image sequences, EXR and tracking pins require native rendering.
+Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots carry `plate`, `plate_fps`, `offset`, `fit`, `scale`, `position` and source-time `keys`. Position and scale use fractions in JSON. Optional `plate_exposure` is in stops. Optional `exr_pass` selects a group or single channel by name. The film's `tone_map` can be `clip` or `agx`. Unedited remaps retain their timing. Export bakes retimed video to normalized keys. If the requested source span exceeds the output duration or requires more than 8,192 keys, save the portable project or reduce the speed. Numbered image sequences, EXR relighting and matte selection, and tracking pins require native rendering.
 
 Local WAV strips in `sound` retain their track, `start`, `end`, `offset`, `gain_db`, `fade_in`, `fade_out`, `pan`, `gain_keys`, `pan_keys` and time remapping `keys`. Each curve accepts up to 8,192 keys. A remap spans the entire strip. Use **Clear remap** to return to normal playback before changing its duration. Advanced audio routing, triggers and effects need the native renderer.
 
@@ -186,7 +196,7 @@ Choose **Fast preview** for rasterization on either backend. With WebGPU path tr
 
 Press **Export WebM** or **Export GIF** to render from frame zero. The exporter evaluates every requested frame in order, even on slower devices. At normal playback speed it writes 24 frames per second. **Every other frame** halves the frame rate and preserves the loop duration. The playback speed menu scales the output rate. WebM timestamps use microseconds. GIF stores time in hundredths of a second, so the encoder rounds each frame boundary to keep the loop in sync.
 
-Keep the tab visible while rendering. Progress appears over the preview. Press Escape or **Cancel render** to discard the partial file. The viewer returns to the previous pose and stays paused. Each encoder holds up to 128 MiB of compressed frames in memory. Reduce the size or use every other frame if a long animation exceeds this limit. For EXR or frame sequence export use the [native CLI](studio.md).
+Keep the tab visible while rendering. Progress appears over the preview. Press Escape or **Cancel render** to discard the partial file. The viewer returns to the previous pose and stays paused. Each encoder holds up to 128 MiB of compressed frames in memory. Reduce the size or use every other frame if a long animation exceeds this limit. For a single traced shot use [WebGPU lighting EXR export](browser-passes.md). For image sequences and additional passes use the [native CLI](studio.md).
 
 ## Local models
 
@@ -250,6 +260,24 @@ For glTF, pass an optional zero-based scene index as the third argument to `play
 
 For GIF export create `new wasm_bindgen.GifEncoder(width, height, fps)` with dimensions from 1 to 1280 and a frame rate from 1 to 50. Call `encoder.push(image.data)` once per full RGBA frame. Yield to the browser between frames for cancellation and progress. Call `encoder.finish()` to consume the encoder and return a `Uint8Array` or `encoder.free()` to cancel.
 
+For a linear still, `JSON.parse(wasm_bindgen.LinearPlate.inspect(kind, bytes))` returns the width, height, color groups and individual channels. Use `"hdr"` or `"exr"` for `kind`. The empty group name selects the default RGB plane. Keep a decoded pass for as many frames as needed. This example composites an EXR at −2 EV.
+
+```js
+const source = new wasm_bindgen.LinearPlate("exr", bytes, "View.Combined");
+const mixer = new wasm_bindgen.FrameMixer();
+try {
+  mixer.begin(1280, 720);
+  mixer.grade("agx");
+  // Center x and y, scale, transition fraction, opacity and exposure in stops.
+  const place = Float32Array.of(0.5, 0.5, 1, 0, 1, -2);
+  mixer.linear_plate(source, "contain", place, "over");
+  context.putImageData(mixer.finish(false), 0, 0);
+} finally {
+  mixer.free();
+  source.free();
+}
+```
+
 For video export load [movie.js](../web/movie.js) as a classic script and check `await WebMovie.supported()`. Create `new WebMovie(width, height, fps)` with even dimensions. When `movie.busy` is true, wait for another animation frame. Otherwise call `movie.push(canvas, index)` with a zero-based sequential index for each rendered frame. Use `await movie.finish(frameCount)` to get a WebM blob. Call `movie.free()` on completion or cancellation.
 
 ## Verify
@@ -268,7 +296,7 @@ The suite checks the unavailable-encoder fallback, then exercises CPU rendering 
 
 The separate audio test runs on CPU, schedules and inspects actual Web Audio buffers, reopens the local film and portable project, then decodes the exported WebM to verify stereo sample count, active interval and silence.
 
-The CPU plate test uses Chromium's VP8 encoder and decoder. It builds local fixtures, seeks forward and backward, checks placement, translucent linear compositing and a transparent model overlay, reopens both project formats and inspects the exported movie.
+The CPU plate test uses Chromium's VP8 encoder and decoder. It builds local fixtures, seeks forward and backward, checks placement, translucent linear compositing and a transparent model overlay, reopens both project formats and inspects exported movies. A separate float composite combines Radiance pixels with a partially transparent EXR pass, switches to XYZ and depth, changes exposure and checks the restored AgX pixels.
 
 The sequence test edits three shots, reverses a clip, reorders shots, scrubs a dissolve, restores the edit from a portable project and decodes the exported GIF. The CPU run verifies pixel equality after reopening both a single scene with an HDR panorama and a sequence paused during a transition. It also compares a decoded GIF frame to the keyed preview.
 

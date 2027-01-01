@@ -2,6 +2,7 @@
 mod audio;
 mod batch;
 mod blend;
+mod bloodshot;
 mod capture;
 mod catalog;
 mod composite;
@@ -145,6 +146,8 @@ struct Args {
     at: u32,
     #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u32).range(1..=240))]
     fps: u32,
+    #[arg(skip)]
+    edit_rate: Option<FrameRate>,
     /// Encode an MP4 with HEVC instead of H.264 (requires FFmpeg with libx265).
     #[arg(long)]
     hevc: bool,
@@ -763,8 +766,17 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
     })
 }
 
+impl Args {
+    fn rate(&self) -> Result<FrameRate> {
+        Ok(self.edit_rate.unwrap_or(FrameRate::new(self.fps, 1)?))
+    }
+}
+
 fn main() -> Result<()> {
-    let matches = Args::command().get_matches();
+    execute(Args::command().get_matches())
+}
+
+fn execute(matches: clap::ArgMatches) -> Result<()> {
     let mut args = Args::from_arg_matches(&matches)?;
     if let Some(command) = args.command.take() {
         return command.run();
@@ -866,6 +878,33 @@ fn main() -> Result<()> {
             || (!save_glb && !save_blend && args.qa_report.as_ref() != Some(&args.output)),
         "QA needs a separate report file and rendered output"
     );
+    let document = args
+        .project
+        .as_deref()
+        .map(|path| bloodshot::prepare(path, &args.overrides))
+        .transpose()?;
+    if let Some(doc) = &document {
+        let explicit = |field: &str| {
+            matches.value_source(field) == Some(clap::parser::ValueSource::CommandLine)
+        };
+        if let Some([width, height]) = doc.size {
+            if !explicit("width") {
+                args.width = width;
+            }
+            if !explicit("height") {
+                args.height = height;
+            }
+        }
+        if !explicit("shutter")
+            && let Some((samples, _)) = doc.shutter
+        {
+            args.shutter = samples;
+        }
+    }
+    let shutter_degrees = document
+        .as_ref()
+        .and_then(|d| d.shutter)
+        .map_or(180, |s| s.1);
     let mut frame = Frame::new(args.width, args.height)?;
     let mut project = args
         .project
@@ -876,11 +915,12 @@ fn main() -> Result<()> {
                 &args,
                 frame.aspect(),
                 matches.value_source("fps") == Some(clap::parser::ValueSource::CommandLine),
+                document.context("missing project document")?.film,
             )
         })
         .transpose()?;
     if let Some(edit) = &mut project {
-        args.fps = edit.fps;
+        args.edit_rate = Some(edit.rate);
         args.frames = (edit.end - args.at).min(args.limit.unwrap_or(u32::MAX));
         args.sound = std::mem::take(&mut edit.sound);
         args.sound_mix = edit.mix.take();
@@ -938,9 +978,9 @@ fn main() -> Result<()> {
             "pick outside viewport"
         );
     }
-    let rate = FrameRate::new(args.fps, 1)?;
-    let period = f64::from(args.frames) / f64::from(args.fps);
-    let shutter = Shutter::new(args.shutter, 180, ShutterKernel::Box)?;
+    let rate = args.rate()?;
+    let period = f64::from(args.frames) / rate.as_f64();
+    let shutter = Shutter::new(args.shutter, shutter_degrees, ShutterKernel::Box)?;
     let Shot {
         mut rig,
         mut scene,
@@ -1268,7 +1308,7 @@ fn main() -> Result<()> {
             )?;
             out.layers(&frame, index, &passes, lights.as_ref())?;
         } else {
-            out.write(&frame, index, args.fps)?;
+            out.write(&frame, index, rate)?;
         }
         if let Some(job) = &batch {
             job.record(index)?;

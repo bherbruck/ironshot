@@ -61,6 +61,7 @@ const js = [
     "plate.js",
     "sequence.js",
     "film.js",
+    "passes.js",
     "app.js",
   ].map(source),
 ].join("\n");

@@ -45,7 +45,7 @@ impl Sidechain {
         Ok(Self {
             track: spec.track,
             detector: Ducker::new(settings)?,
-            next: boundary(start.max(first.start), args.fps),
+            next: boundary(start.max(first.start), args.rate()?),
         })
     }
 

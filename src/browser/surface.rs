@@ -98,6 +98,24 @@ impl SurfaceRenderer {
         self.tracer.as_ref().err().cloned()
     }
 
+    pub(super) fn light_export(
+        &self,
+        scene: &Scene,
+        camera: &Camera,
+        size: [u32; 2],
+        samples: u32,
+        transparent: bool,
+    ) -> Result<crate::gpu::trace::LightExport, String> {
+        if let Some(error) = self.lost.get() {
+            return Err(error.clone());
+        }
+        self.tracer
+            .as_ref()
+            .map_err(Clone::clone)?
+            .light_export(scene, camera, size, samples, transparent)
+            .map_err(|e| e.to_string())
+    }
+
     pub(super) fn transparent(&mut self, enabled: bool) {
         self.renderer.transparent = enabled;
         if let Ok(tracer) = &mut self.tracer

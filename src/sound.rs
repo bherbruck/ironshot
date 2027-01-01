@@ -23,8 +23,8 @@ use std::{
 };
 pub const RATE: u32 = 48_000;
 
-fn boundary(frame: u32, fps: u32) -> u64 {
-    (u64::from(frame) * u64::from(RATE)).div_ceil(u64::from(fps))
+fn boundary(frame: u32, fps: FrameRate) -> u64 {
+    fps.first_sample(u64::from(frame), RATE)
 }
 
 fn gain(db: f32) -> Result<f32> {
@@ -159,7 +159,7 @@ impl Mixer {
 }
 
 pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> Result<()> {
-    let rate = FrameRate::new(args.fps, 1)?;
+    let rate = args.rate()?;
     let direct;
     let (root, tracks) = if args.sound.is_empty() {
         let end = args
@@ -188,8 +188,8 @@ pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> 
     };
     let passthrough = Mix::default();
     let spec = args.sound_mix.as_ref().unwrap_or(&passthrough);
-    let begin = spec.begin(start, tracks, args.fps);
-    let mut routing = spec.compile(args.fps, tracks.len(), begin)?;
+    let begin = spec.begin(start, tracks, rate);
+    let mut routing = spec.compile(rate, tracks.len(), begin)?;
     let mut buffers = Vec::new();
     let mut destinations = Vec::new();
     let mut timeline = Timeline::default();
@@ -242,7 +242,7 @@ pub fn compose(args: &Args, dir: &Path, dest: &Path, start: u64, count: u64) -> 
                 id
             };
             voices.push(
-                Voice::compile(strip, source, &buffers[source], args.fps)
+                Voice::compile(strip, source, &buffers[source], rate)
                     .with_context(|| format!("preparing {}", path.display()))?,
             );
             duck.push(

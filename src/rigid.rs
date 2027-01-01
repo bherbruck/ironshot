@@ -33,6 +33,7 @@ mod convex;
 pub use convex::HullId;
 mod dynamics;
 mod mesh;
+mod rotation;
 pub use mesh::{MeshId, MeshProperties};
 #[cfg(test)]
 mod tests;

@@ -77,7 +77,7 @@ class FilmFiles {
   async plate(input) {
     if (typeof input !== "string" || input.includes("#") || !PlateAsset.accepts(input))
       throw Error(
-        "Use PNG, JPEG, WebM, MP4, M4V or MOV plates. Numbered images and EXR need the native renderer.",
+        "Use PNG, JPEG, HDR, EXR, WebM, MP4, M4V or MOV plates. Numbered images need the native renderer.",
       );
     const { name, bytes } = await this.model(input, false, true);
     if (!this.#plates.has(bytes)) this.#plates.set(bytes, await PlateAsset.open(name, bytes));
@@ -204,6 +204,8 @@ class FilmProject {
             "position",
             "scale",
             "plate_fps",
+            "plate_exposure",
+            "exr_pass",
             "fit",
             "first",
             "transition",
@@ -519,7 +521,7 @@ class FilmProject {
           if (film?.zUp) spec.z_up = true;
         } else if (state.scene === "planetary") spec.demo = "planetary";
         if (film?.world) spec.camera_space = "world";
-        if (film?.grade) grades.add(film.grade);
+        if (film?.grade && !sequence.plateGrade) grades.add(film.grade);
         if (studio.floor) spec.ground = true;
         if (studio.finish !== "original") spec.material = studio.finish;
         if (studio.parts.some(([, value]) => value !== "inherit"))

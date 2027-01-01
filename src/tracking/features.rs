@@ -5,19 +5,19 @@ use super::{
 use crate::Frame;
 use glam::{Vec2, Vec3, vec2, vec3};
 
-const R: usize = 5;
-const SIZE: usize = (2 * R + 1) * (2 * R + 1);
+pub(super) const R: usize = 5;
+pub(super) const SIZE: usize = (2 * R + 1) * (2 * R + 1);
 type Patch = [f32; SIZE];
 
-struct Gray {
-    width: usize,
-    height: usize,
-    pixels: Vec<f32>,
+pub(super) struct Gray {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<f32>,
 }
 
-struct Feature {
-    center: Vec2,
-    descriptor: Patch,
+pub(super) struct Feature {
+    pub center: Vec2,
+    pub descriptor: Patch,
 }
 
 fn normalize(mut patch: Patch) -> Option<Patch> {
@@ -43,7 +43,7 @@ fn correlation(a: &Patch, b: &Patch) -> f32 {
 }
 
 impl Gray {
-    fn new(frame: &Frame) -> Self {
+    pub fn new(frame: &Frame) -> Self {
         let pixels = frame
             .rgba()
             .as_chunks::<4>()
@@ -73,7 +73,7 @@ impl Gray {
         Some(row(i) * (1. - f.y) + row(i + self.width) * f.y)
     }
 
-    fn corners(&self, quad: Quad, limit: usize) -> Vec<Feature> {
+    pub fn corners(&self, quad: Quad, limit: usize) -> Vec<Feature> {
         let w = self.width;
         let h = self.height;
         if w <= 2 * R || h <= 2 * R {
@@ -231,7 +231,7 @@ pub(super) fn estimate(
     search(settings, &features, &gray, quad, bounds)
 }
 
-fn mutual_matches(features: &[Feature], target: &[Feature]) -> Vec<(usize, usize)> {
+pub(super) fn mutual_matches(features: &[Feature], target: &[Feature]) -> Vec<(usize, usize)> {
     let mut reverse = vec![(0., usize::MAX); target.len()];
     let mut candidates = Vec::new();
     for (i, f) in features.iter().enumerate() {

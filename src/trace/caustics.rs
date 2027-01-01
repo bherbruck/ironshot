@@ -45,7 +45,8 @@ struct Photon {
     axis: usize,
 }
 
-pub(super) struct Receiver {
+pub(super) struct Receiver<'a> {
+    pub layered: Option<&'a super::OpenPbrBsdf>,
     pub instance: usize,
     pub position: Vec3,
     pub geometric: Vec3,
@@ -227,13 +228,16 @@ impl PhotonMap {
 
     /// Normalized Epanechnikov disk kernel. Photon density already accounts
     /// for the receiver cosine. Multiplying by it again would darken slopes.
+    /// Accumulate the requested glossy subset in the same neighbourhood.
     pub fn radiance(
         &self,
-        receiver: &Receiver,
+        receiver: &Receiver<'_>,
         mat: &Material,
+        split: bool,
         mut record: impl FnMut(LightSource, Vec3),
-    ) -> Vec3 {
+    ) -> (Vec3, Vec3) {
         let Receiver {
+            layered,
             instance,
             position: p,
             geometric,
@@ -241,11 +245,12 @@ impl PhotonMap {
             view,
         } = *receiver;
         if p.cmplt(self.lo).any() || p.cmpgt(self.hi).any() {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         }
         let r2 = self.radius * self.radius;
         let normalization = 2.0 / (PI * r2);
         let mut sum = Vec3::ZERO;
+        let mut gloss = Vec3::ZERO;
         visit(&self.points, p, self.radius, &mut |point| {
             if point.instance != instance {
                 return;
@@ -258,12 +263,32 @@ impl PhotonMap {
             {
                 return;
             }
-            let response = mat.brdf(normal, view, point.incoming);
-            let value = point.flux * response * (1.0 - d2 / r2);
+            let falloff = 1.0 - d2 / r2;
+            let response = if let Some(layers) = layered {
+                let cosine = normal.dot(point.incoming);
+                if cosine <= 0. {
+                    return;
+                }
+                let r = layers.evaluate(point.incoming);
+                if split {
+                    gloss += point.flux * (r.glossy / cosine) * falloff;
+                }
+                r.value() / cosine
+            } else {
+                if split {
+                    let glossy = Material {
+                        transmission: 1.,
+                        ..*mat
+                    };
+                    gloss += point.flux * glossy.brdf(normal, view, point.incoming) * falloff;
+                }
+                mat.brdf(normal, view, point.incoming)
+            };
+            let value = point.flux * response * falloff;
             sum += value;
             record(point.source, value * normalization);
         });
-        sum * normalization
+        (sum * normalization, gloss * normalization)
     }
 }
 

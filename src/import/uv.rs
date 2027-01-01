@@ -11,7 +11,7 @@ use super::{
     images::Maps,
     scene,
 };
-use crate::texture::{TextureMap, TextureSet};
+use crate::texture::{TextureMap, TextureSet, Thickness};
 use glam::{Affine2, DMat2, Mat2, Mat4, Vec2, Vec4};
 use gltf::{Primitive, Semantic, accessor::Dimensions};
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
@@ -31,6 +31,7 @@ pub(super) struct Channels {
     pub metal: Option<u32>,
     pub emission: Option<u32>,
     pub transmission: Option<u32>,
+    pub thickness: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,20 +50,51 @@ impl Channels {
             self.metal,
             self.emission,
             self.transmission,
+            self.thickness,
         ]
         .into_iter()
         .flatten()
     }
-    fn bindings(self, maps: &mut TextureSet) -> impl Iterator<Item = (u32, &mut TextureMap, Kind)> {
+    fn bindings(self, layers: &mut Layers) -> impl Iterator<Item = (u32, &mut TextureMap, Kind)> {
+        let maps = &mut layers.maps;
         [
-            (self.normal, &mut maps.normal, Kind::Normal),
-            (self.base, &mut maps.base_color, Kind::Base),
-            (self.metal, &mut maps.metallic_roughness, Kind::Data),
-            (self.emission, &mut maps.emission, Kind::Color),
-            (self.transmission, &mut maps.transmission, Kind::Data),
+            (self.normal, maps.normal.as_mut(), Kind::Normal),
+            (self.base, maps.base_color.as_mut(), Kind::Base),
+            (self.metal, maps.metallic_roughness.as_mut(), Kind::Data),
+            (self.emission, maps.emission.as_mut(), Kind::Color),
+            (self.transmission, maps.transmission.as_mut(), Kind::Data),
+            (
+                self.thickness,
+                layers.thickness.as_mut().map(|t| &mut t.map),
+                Kind::Data,
+            ),
         ]
         .into_iter()
-        .filter_map(|(set, map, kind)| Some((set?, map.as_mut()?, kind)))
+        .filter_map(|(set, map, kind)| Some((set?, map?, kind)))
+    }
+}
+
+// Resolve transmission and thickness independently. Each may select a
+// different UV stream, sampler, image or KHR_texture_transform.
+struct Layers {
+    maps: TextureSet,
+    thickness: Option<Thickness>,
+}
+
+impl SourceMaps {
+    fn layers(&self) -> Layers {
+        let mut maps = self.maps.as_deref().cloned().unwrap_or_default();
+        let thickness = maps.take_thickness();
+        Layers { maps, thickness }
+    }
+}
+
+impl Layers {
+    fn finish(mut self) -> Arc<TextureSet> {
+        if let Some(thickness) = self.thickness {
+            self.maps.attach_thickness(thickness);
+        }
+        Arc::new(self.maps)
     }
 }
 
@@ -232,8 +264,8 @@ fn remap(
         if source.channels.indices().all(|set| set == primary) {
             continue;
         }
-        let maps = Arc::make_mut(source.maps.as_mut()?);
-        for (set, map, kind) in source.channels.bindings(maps) {
+        let mut layers = source.layers();
+        for (set, map, kind) in source.channels.bindings(&mut layers) {
             if set == primary {
                 continue;
             }
@@ -261,6 +293,7 @@ fn remap(
                 return None;
             }
         }
+        source.maps = Some(layers.finish());
     }
     Some(result)
 }

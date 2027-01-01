@@ -66,15 +66,45 @@ cargo run --release --no-default-features --features import --example gltf_scene
 | Metallic-roughness PBR | Base color, roughness, metallic and emission factors. PNG and JPEG color textures are decoded from sRGB before filtering. Scalar and normal data stay linear. |
 | Alpha and vertex color | `OPAQUE`, `MASK` and `BLEND` with linear coverage, textured cutouts and `COLOR_0` modulation. |
 | Material variants | Select a `KHR_materials_variants` finish, or keep the full set for still and animated GLB export. |
-| [Texture transform](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_texture_transform) | Scale, rotation, offset and UV set override on base color, metallic-roughness, emission, transmission and normal maps. Each map selects its own `TEXCOORD_n`. |
+| [Texture transform](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_texture_transform) | Scale, rotation, offset and UV set override on base color, metallic-roughness, emission, transmission, thickness and normal maps. Each map selects its own `TEXCOORD_n`. |
 | [Clearcoat](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_clearcoat) | The coat factor and roughness drive the second reflection lobe. The coat index defaults to 1.5. |
 | [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy) | Strength controls the GGX stretch. Rotation acts in the first usable triangle’s tangent frame. The loader accounts for tangent handedness, mirrored nodes and animation. Each primitive has one world-space axis, so curved UV islands are approximate. |
 | [Specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular) | On opaque materials, select a dielectric index that matches the normal-incidence reflection strength. Optional colored reflections use linear luminance. This approximation changes the angular response. Transmitting materials retain their physical index of refraction. |
-| Transmission, IOR, volume | Transmission factor and red channel, refractive index, and Beer–Lambert absorption. Positive thickness enables attenuation along the traced path inside a closed object. |
+| Transmission, IOR, volume | Transmission factor and red channel, refractive index, thickness factor and green channel, and Beer–Lambert absorption. |
 | [Dispersion](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_dispersion) | For transmitting glass with IOR above one, both path tracers use Abbe number `20 / dispersion`. Zero disables separation. Strengths beyond the tracer’s stable Cauchy range return an error. Rasterization uses the reference index. |
 | Emissive strength | Multiplies linear emission before applying the emissive map. |
 
 The GLB exporter writes clearcoat and dispersive glass using the standard extensions. Ironshot-specific `extras.ironshot` preserve the world-space tangent, signed anisotropy, coat index, subsurface fraction, scattering and phase asymmetry. Standard anisotropy takes precedence when present.
+
+## Textured glass
+
+`KHR_materials_transmission` reads red and `KHR_materials_volume` reads green.
+The two maps may share an image or use independent images, samplers, UV sets
+and transforms. Both channels are linear. `TextureSet::sample_thickness(uv)`
+returns the authored maximum thickness in mesh units times the sampled green
+value. GLB export retains the textured volume's factor, attenuation color and
+distance. Editing the absorption coefficient exports equivalent attenuation.
+
+Both path tracers measure the actual distance `d` a ray travels in a closed
+solid, including instance scale. For a positive thickness factor, Ironshot
+uses the texture as a relative attenuation mask. With attenuation color `C`,
+distance `D` and green value `g`, each channel transmits
+`exp(ln(C) × g × d / D)`. The geometry already supplies the absolute path
+length. Without a map, `g = 1`. A zero factor or infinite attenuation distance
+disables absorption. Pure black is clamped to the smallest positive normal
+`f32` before taking the logarithm.
+
+This approximation samples once at entry and holds that value through
+internal reflections. A camera inside fully transmitting glass uses its first
+exit face. A nested dielectric restores the outer sample on exit. The map
+doesn't change the surface, refraction or scattering. Raster previews skip
+volume integration.
+
+For procedural materials, set `TextureSet::transmission` first and then call
+`with_thickness_texture(map, factor)`. Replacing the transmission field
+replaces the combined binding. Use `transmission_texture()` and
+`thickness_texture()` to inspect the two authored maps. A thickness-only
+binding uses a neutral transmission placeholder internally, omitted on export.
 
 ## Cutouts and translucent layers
 
@@ -162,7 +192,7 @@ This conversion is approximate. Sharp edges and fine detail may soften, especial
 
 ## Compatibility and limits
 
-- Unknown optional extensions fall back to the core material. Unknown required extensions produce `ImportError::UnsupportedExtension`. Required clearcoat, anisotropy, specular and thickness textures are unsupported. Optional versions of these textures retain their scalar factors. Required colored specular reflection or an independent reflection adjustment on refractive glass also returns an error.
+- Unknown optional extensions fall back to the core material. Unknown required extensions produce `ImportError::UnsupportedExtension`. Required clearcoat, anisotropy and specular textures are unsupported. Optional versions of these textures retain their scalar factors. Required colored specular reflection or an independent reflection adjustment on refractive glass also returns an error.
 - Mesh primitives must be triangle lists. Occlusion maps and color sets beyond `COLOR_0` are ignored. RGBA8 textures support nearest or bilinear sampling at level zero, with repeat, mirror and clamp wrapping.
 - The importer accepts dense accessors and sparse morph deltas. Each primitive can have up to 1024 morph targets and eight sets of joint influences. The combined geometry and decoded animation budget is 512 MiB on native platforms and 128 MiB in WebAssembly. The separate RGBA8 image budget is 512 MiB on native platforms and 64 MiB in WebAssembly.
 - OBJ and STL supply geometry with a default material. External OBJ material libraries are ignored.

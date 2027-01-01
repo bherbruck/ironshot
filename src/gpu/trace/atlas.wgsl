@@ -6,6 +6,14 @@ fn dome_value(cell:vec2u)->vec3f {
     let rgbe=dome[cell.y*u32(p.x)+cell.x];
     return unpack4x8unorm(rgbe).rgb * (p.w * exp2(f32(rgbe>>24u)-128.));
 }
+fn optical_maps(offset:u32,uv:vec2f)->vec2f {
+    if offset==0u {return vec2f(1.);}
+    var thickness=1.;
+    if SCATTERING {
+        thickness=sample_map(atlas[offset+1u],uv,false).y;
+    }
+    return vec2f(sample_map(atlas[offset],uv,false).x,thickness);
+}
 fn mapped_normal(tri:Triangle, obj:Object, weights:vec3f, uv:vec2f, n:vec3f)->vec3f {
     let a=tri.attributes;
     var t:vec3f;

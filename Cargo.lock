@@ -639,6 +639,7 @@ dependencies = [
  "pollster",
  "quote",
  "rayon",
+ "robust",
  "rustybuzz",
  "serde",
  "serde_json",

@@ -40,6 +40,9 @@ pub struct Texture {
     width: u32,
     height: u32,
     bytes: Arc<Vec<u8>>,
+    // Transmission and thickness form one optical binding. Keeping its
+    // optional second sampler here preserves existing TextureSet literals.
+    thickness: Option<Arc<Thickness>>,
 }
 
 impl fmt::Debug for Texture {
@@ -63,6 +66,7 @@ impl Texture {
             width,
             height,
             bytes: Arc::new(bytes),
+            thickness: None,
         })
     }
     pub fn width(&self) -> u32 {
@@ -204,6 +208,26 @@ impl TextureMap {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct Thickness {
+    pub map: TextureMap,
+    pub factor: f32,
+    // A missing transmission map uses a neutral red multiplier internally.
+    pub implicit_transmission: bool,
+    #[cfg(feature = "import")]
+    pub source: Option<Attenuation>,
+}
+
+// Preserve authored distance and color (including exact black) across a GLB
+// round trip unless the caller has edited the material's absorption.
+#[cfg(feature = "import")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Attenuation {
+    pub distance: f32,
+    pub color: [f32; 3],
+    pub absorption: Vec3,
+}
+
 /// Bind textures to an instance. Factors in [Material] multiply map values.
 #[derive(Debug, Clone)]
 pub struct TextureSet {
@@ -211,7 +235,9 @@ pub struct TextureSet {
     /// Roughness in the green channel and metallic in blue.
     pub metallic_roughness: Option<TextureMap>,
     pub emission: Option<TextureMap>,
-    /// Red-channel strength for dielectric transmission.
+    /// Red-channel strength for dielectric transmission. When using a thickness
+    /// map, set this first. [Self::transmission_texture] excludes the neutral
+    /// placeholder used by thickness-only materials.
     pub transmission: Option<TextureMap>,
     /// Tangent-space normal in the glTF (+Y) convention.
     pub normal: Option<TextureMap>,
@@ -233,6 +259,75 @@ impl Default for TextureSet {
 }
 
 impl TextureSet {
+    /// Attach a linear green-channel volume thickness map. The nonnegative
+    /// factor is the source maximum thickness in mesh units. Zero disables
+    /// attenuation. For positive factors both path tracers use the actual
+    /// segment length and modulate absorption by the sampled green value.
+    /// Set any transmission map first, as replacing it resets both samplers.
+    #[must_use]
+    pub fn with_thickness_texture(mut self, mut map: TextureMap, factor: f32) -> Self {
+        // Never propagate a nested optical binding from a reused image.
+        map.texture.thickness = None;
+        let implicit_transmission = self.transmission_texture().is_none();
+        self.attach_thickness(Thickness {
+            map,
+            factor,
+            implicit_transmission,
+            #[cfg(feature = "import")]
+            source: None,
+        });
+        self
+    }
+
+    pub(crate) fn attach_thickness(&mut self, thickness: Thickness) {
+        static WHITE: LazyLock<Texture> =
+            LazyLock::new(|| Texture::from_rgba8(1, 1, vec![255; 4]).unwrap());
+        self.transmission
+            .get_or_insert_with(|| TextureMap::new(WHITE.clone()))
+            .texture
+            .thickness = Some(Arc::new(thickness));
+    }
+
+    pub(crate) fn thickness(&self) -> Option<&Thickness> {
+        self.transmission.as_ref()?.texture.thickness.as_deref()
+    }
+
+    #[cfg(feature = "import")]
+    pub(crate) fn take_thickness(&mut self) -> Option<Thickness> {
+        self.transmission
+            .as_mut()?
+            .texture
+            .thickness
+            .take()
+            .map(Arc::unwrap_or_clone)
+    }
+
+    /// The authored dielectric transmission sampler, when present.
+    pub fn transmission_texture(&self) -> Option<&TextureMap> {
+        self.transmission.as_ref().filter(|m| {
+            !m.texture
+                .thickness
+                .as_ref()
+                .is_some_and(|t| t.implicit_transmission)
+        })
+    }
+
+    /// The volume thickness sampler, independent of the transmission sampler.
+    pub fn thickness_texture(&self) -> Option<&TextureMap> {
+        self.thickness().map(|t| &t.map)
+    }
+
+    /// Maximum authored thickness in mesh units for a textured volume.
+    pub fn thickness_factor(&self) -> Option<f32> {
+        self.thickness().map(|t| t.factor)
+    }
+
+    /// Sample the authored thickness in mesh units, including its factor.
+    /// This value is useful for a preview without an actual exit intersection.
+    pub fn sample_thickness(&self, uv: Vec2) -> Option<f32> {
+        self.thickness().map(|t| t.factor * t.map.sample_data(uv).y)
+    }
+
     #[inline]
     pub fn alpha(&self, uv: Vec2) -> f32 {
         self.base_color.as_ref().map_or(1., |m| m.sample_alpha(uv))
@@ -248,12 +343,17 @@ impl TextureSet {
         ]
         .into_iter()
         .flatten()
+        .chain(self.thickness_texture())
     }
     pub fn is_empty(&self) -> bool {
         self.maps().next().is_none()
     }
     pub(crate) fn is_valid(&self) -> bool {
-        self.normal_scale.is_finite() && self.maps().all(|m| m.transform.is_finite())
+        self.normal_scale.is_finite()
+            && self
+                .thickness_factor()
+                .is_none_or(|f| f.is_finite() && f >= 0.)
+            && self.maps().all(|m| m.transform.is_finite())
     }
 }
 
@@ -305,8 +405,17 @@ impl Instance {
             m.roughness *= data.y;
             m.metallic *= data.z;
         }
-        if let Some(map) = &maps.transmission {
+        if let Some(map) = maps.transmission_texture() {
             m.transmission *= map.sample_data(uv).x
+        }
+        if let Some(thickness) = maps.thickness() {
+            // Evaluate at the entry UV. Media::enter retains this coefficient
+            // until the ray exits, including internal reflections.
+            m.absorption *= if thickness.factor == 0. {
+                0.
+            } else {
+                thickness.map.sample_data(uv).y
+            };
         }
         let Some(map) = &maps.normal else {
             return (m, n);

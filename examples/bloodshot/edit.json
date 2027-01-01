@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "size": [
+    960,
+    540
+  ],
+  "rate": "30000/1001",
+  "media": {
+    "background": {
+      "type": "solid",
+      "color": "#091225"
+    },
+    "coupling": "coupling.mp4",
+    "finish": "openpbr.png",
+    "fan": "airflow.mp4"
+  },
+  "markers": {
+    "assembly": 0,
+    "finish": {
+      "clip": "rings",
+      "offset": 14
+    },
+    "fan": {
+      "clip": "blades",
+      "offset": 12
+    },
+    "last": {
+      "clip": "blades",
+      "edge": "end",
+      "offset": -1
+    }
+  },
+  "clips": [
+    {
+      "id": "studio",
+      "src": "background",
+      "at": 0,
+      "in": 0,
+      "duration": 216,
+      "track": 0
+    },
+    {
+      "id": "explode",
+      "src": "coupling",
+      "at": 0,
+      "in": 9,
+      "duration": 96,
+      "track": 1,
+      "speed": "3/2",
+      "fit": "cover",
+      "fade_in": 5
+    },
+    {
+      "id": "rings",
+      "src": "finish",
+      "at": 84,
+      "in": 0,
+      "duration": 60,
+      "track": 2,
+      "fade_in": 12,
+      "fade_out": 0
+    },
+    {
+      "id": "blades",
+      "src": "fan",
+      "at": 132,
+      "in": 10,
+      "duration": 84,
+      "track": 3,
+      "fit": "cover",
+      "fade_out": 9,
+      "fade_in": 12
+    }
+  ]
+}

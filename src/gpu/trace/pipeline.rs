@@ -95,20 +95,27 @@ const SPECTRAL: usize = 1;
 const CUTOUTS: usize = 2;
 const SCATTERING: usize = 4;
 const FIBERS: usize = 8;
-const VARIANTS: usize = 16;
+const GRIDS: usize = 16;
+const VARIANTS: usize = 3 * GRIDS;
 
 fn variant(world: &World) -> usize {
     usize::from(world.dispersive) * SPECTRAL
         + usize::from(world.alpha) * CUTOUTS
         + usize::from(world.scattering) * SCATTERING
         + usize::from(!world.fibers.is_empty()) * FIBERS
+        + match world.volumes.len() {
+            0 => 0,
+            1 | 2 => GRIDS,
+            _ => 2 * GRIDS,
+        }
 }
 
+#[cfg_attr(all(target_arch = "wasm32", feature = "browser"), derive(Clone))]
 pub(super) struct Pipelines {
     pub ray_query: bool,
     module: wgpu::ShaderModule,
     integrate: [OnceLock<wgpu::ComputePipeline>; VARIANTS],
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
     capture: [OnceLock<wgpu::ComputePipeline>; VARIANTS],
     resolve: wgpu::RenderPipeline,
     sobol: wgpu::TextureView,
@@ -141,13 +148,13 @@ impl Pipelines {
         })
     }
 
-    fn source(ray_query: bool, fibers: bool) -> String {
+    fn source(ray_query: bool, index: usize) -> String {
         let traversal = match ray_query {
             #[cfg(not(target_arch = "wasm32"))]
             true => include_str!("query.wgsl"),
             _ => include_str!("bvh.wgsl"),
         };
-        let source = [
+        let mut source = [
             traversal,
             concat!(
                 include_str!("geometry.wgsl"),
@@ -180,20 +187,30 @@ impl Pipelines {
         .concat();
         // Fibre state includes four distributions per invocation. Keep
         // it out of the ordinary shader, including its private storage.
-        if fibers {
-            let mut source = source.replace("// @fiber ", "");
+        if index & FIBERS != 0 {
+            source = source.replace("// @fiber ", "");
             source.push('\n');
             source.push_str(include_str!("fiber.wgsl"));
-            source
-        } else {
-            source
         }
+        if index >= GRIDS {
+            source = source
+                .replace("// @grid ", "")
+                .replace("const GRID_ENABLED=false;", "const GRID_ENABLED=true;");
+            // Keep the common single and dual-grid cases small.
+            source.push_str(if index >= 2 * GRIDS {
+                "\nconst GRID_CAPACITY=8u;\n"
+            } else {
+                "\nconst GRID_CAPACITY=2u;\n"
+            });
+            source.push_str(include_str!("volume.wgsl"));
+        }
+        source
     }
 
-    // A separate native module keeps the browser and ordinary beauty shaders
+    // A separate module keeps ordinary beauty shaders
     // entirely free of capture storage, private arrays and recorder calls.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn lighting(
+    #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
+    pub async fn lighting(
         &self,
         device: &Device,
         world: &World,
@@ -203,8 +220,7 @@ impl Pipelines {
         if let Some(pipeline) = slot.get() {
             return Ok(pipeline);
         }
-        let mut source =
-            Self::source(self.ray_query, index & FIBERS != 0).replace("// @capture ", "");
+        let mut source = Self::source(self.ray_query, index).replace("// @capture ", "");
         source.push('\n');
         source.push_str(include_str!("capture.wgsl"));
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -214,8 +230,11 @@ impl Pipelines {
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let pipeline = Self::compute(device, &module, index);
-        let validation = pollster::block_on(scope.pop());
-        if let Some(error) = validation.or(pollster::block_on(internal.pop())) {
+        // Pop both scopes before yielding. An interactive host may start
+        // another export on the same device while compilation is pending.
+        let validation = scope.pop();
+        let internal = internal.pop();
+        if let Some(error) = validation.await.or(internal.await) {
             return Err(super::GpuError::Validation(error.to_string()));
         }
         Ok(slot.get_or_init(|| pipeline))
@@ -224,7 +243,7 @@ impl Pipelines {
     pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot path tracing"),
-            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, false).into()),
+            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, 0).into()),
         });
         let mut integrate = [const { OnceLock::new() }; VARIANTS];
         integrate[0] = OnceLock::from(Self::compute(device, &module, 0));
@@ -289,8 +308,8 @@ impl Pipelines {
             ray_query,
             module,
             integrate,
-            #[cfg(not(target_arch = "wasm32"))]
-            capture: Default::default(),
+            #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
+            capture: [const { OnceLock::new() }; VARIANTS],
             resolve,
             sobol,
         }
@@ -311,12 +330,12 @@ impl Pipelines {
         let mut globals = Globals::new(scene, settings, world, image);
         let index = variant(world);
         let integrate = self.integrate[index].get_or_init(|| {
-            if index & FIBERS == 0 {
+            if index & FIBERS == 0 && index < GRIDS {
                 return Self::compute(device, &self.module, index);
             }
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Ironshot fibre paths"),
-                source: wgpu::ShaderSource::Wgsl(Self::source(self.ray_query, true).into()),
+                label: Some("Ironshot fibre and volume paths"),
+                source: wgpu::ShaderSource::Wgsl(Self::source(self.ray_query, index).into()),
             });
             Self::compute(device, &module, index)
         });
@@ -326,16 +345,20 @@ impl Pipelines {
         // Keep a pixel's sample sequence in one invocation for typical final
         // frames. Limit dispatch work by row bands instead of repeatedly
         // resolving the same pixels. Start on whole 8-row workgroups.
-        const CHUNK: u32 = 128;
-        for start in (first..end).step_by(CHUNK as usize) {
+        let (chunk, budget) = if world.volumes.is_empty() {
+            (128, 8_388_608)
+        } else {
+            (16, 524_288)
+        };
+        for start in (first..end).step_by(chunk as usize) {
             globals.image[2] = start;
-            globals.image[3] = (end - start).min(CHUNK);
-            let rows = (8_388_608 / paths_per_pixel / globals.image[3] / width / 8).max(1) * 8;
+            globals.image[3] = (end - start).min(chunk);
+            let rows = (budget / paths_per_pixel / globals.image[3] / width / 8).max(1) * 8;
             for y in (0..height).step_by(rows as usize) {
                 globals.sampling[1] = y;
                 let band = rows.min(height - y);
                 let uniform = self.dispatch(encoder, &pass, integrate, &globals, band);
-                if end - start <= CHUNK && y + band == height {
+                if end - start <= chunk && y + band == height {
                     self.display(encoder, device, &uniform, image, target);
                 } else if let Some(queue) = submit {
                     // Native export owns its encoder. Submit bounded units so

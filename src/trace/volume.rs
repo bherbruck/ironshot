@@ -119,6 +119,30 @@ pub struct VolumeGrid {
 }
 
 impl VolumeGrid {
+    /// Outer corners of the grid in world space.
+    #[must_use]
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        (self.domain.lower.as_vec3(), self.domain.upper.as_vec3())
+    }
+
+    /// Cell counts along the world x, y and z axes.
+    #[must_use]
+    pub fn dimensions(&self) -> [u32; 3] {
+        self.domain.size.map(|n| n as u32)
+    }
+
+    /// Uniform coefficients applied to this grid's density field.
+    #[must_use]
+    pub fn medium(&self) -> VolumeMedium {
+        self.medium
+    }
+
+    /// Voxel samples in the order accepted by [Self::new].
+    #[must_use]
+    pub fn voxels(&self) -> &[Voxel] {
+        &self.voxels
+    }
+
     /// Supply one voxel per cell, x changing fastest, then y, then z.
     /// The two corners specify outer bounds, independent of resolution.
     pub fn new(

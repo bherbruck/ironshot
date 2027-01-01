@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use ironshot::shading::srgb;
+use ironshot::{animation::FrameRate, shading::srgb};
 
 use super::{Pixels, check_size};
 use color::Color;
@@ -19,13 +19,13 @@ const FORMATS: &str = "mov,matroska,avi,gif";
 
 pub(super) struct Decoder {
     path: PathBuf,
-    fps: u32,
+    fps: FrameRate,
     color: Option<Arc<Color>>,
     stream: Option<Stream>,
 }
 
 impl Decoder {
-    pub fn new(path: PathBuf, fps: u32) -> Self {
+    pub fn new(path: PathBuf, fps: FrameRate) -> Self {
         Self {
             path,
             fps,
@@ -82,11 +82,17 @@ impl Decoder {
                 Arc::clone(self.color.insert(Arc::new(profile)))
             }
         };
-        // Seek to whole seconds with preroll, then trim in integer output
+        // Seek to an output boundary with preroll, then trim in integer output
         // frames. Keeping timestamps avoids drifting onto a different cadence.
         let fps = self.fps;
-        let start = (index / u64::from(fps)).saturating_sub(2);
-        let skip = index - start * u64::from(fps);
+        let step = u64::from(fps.numerator());
+        let start_index = if fps.denominator() == 1 {
+            (index / step).saturating_sub(2) * step
+        } else {
+            index.saturating_sub((fps.as_f64() * 2.).ceil() as u64)
+        };
+        let skip = index - start_index;
+        let start = fps.time(start_index).as_secs_f64();
         let mut filter =
             format!("fps=fps={fps}:start_time={start}:round=near,trim=start_frame={skip}");
         let format = match color.as_ref() {
@@ -108,7 +114,7 @@ impl Decoder {
             "-copyts",
             "-start_at_zero",
         ]);
-        if start > 0 {
+        if start > 0. {
             cmd.arg("-ss").arg(start.to_string());
         }
         let mut child = cmd

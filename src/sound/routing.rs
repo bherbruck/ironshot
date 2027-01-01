@@ -67,7 +67,7 @@ fn automate(
     keys: &[(u32, f32)],
     origin: u32,
     span: u32,
-    fps: u32,
+    fps: FrameRate,
     curve: Curve,
 ) -> Result<Automation> {
     ensure!(
@@ -86,7 +86,7 @@ fn automate(
 }
 
 impl Control {
-    fn compile(&self, fps: u32) -> Result<Automation> {
+    fn compile(&self, fps: FrameRate) -> Result<Automation> {
         let (keys, shape) = match self {
             Self::Value(v) => return Ok(Automation::constant(*v)?),
             Self::Keys(keys) => (keys, Curve::Linear),
@@ -103,7 +103,7 @@ impl Control {
     }
 }
 
-pub(super) fn strip_fader(strip: &Strip, fps: u32) -> Result<Fader> {
+pub(super) fn strip_fader(strip: &Strip, fps: FrameRate) -> Result<Fader> {
     let local = |keys: &[(u32, f32)]| {
         if keys.is_empty() {
             Ok(Automation::default())
@@ -229,7 +229,7 @@ impl Mix {
     }
 
     /// Only stateful inserts need audio history before the selected range.
-    pub(super) fn begin(&self, at: u64, tracks: &[Vec<Strip>], fps: u32) -> u64 {
+    pub(super) fn begin(&self, at: u64, tracks: &[Vec<Strip>], fps: FrameRate) -> u64 {
         if self.buses.iter().any(|b| !b.effects.is_empty()) {
             tracks
                 .iter()
@@ -243,7 +243,7 @@ impl Mix {
         }
     }
 
-    pub(super) fn compile(&self, fps: u32, count: usize, begin: u64) -> Result<Routing> {
+    pub(super) fn compile(&self, fps: FrameRate, count: usize, begin: u64) -> Result<Routing> {
         ensure!(
             self.routes.is_empty() || self.routes.len() == count,
             "mix.routes must have one bus per sound track or --audio input"

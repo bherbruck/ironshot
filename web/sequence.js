@@ -94,11 +94,13 @@ class ShotSequence {
     for (const { start } of media) {
       const pixels = media.reduce((n, entry) => {
         if (start < entry.start || start >= entry.end) return n;
-        const { width, height } = entry.shot.plate.asset;
-        return n + width * height;
+        const { width, height, linear } = entry.shot.plate.asset;
+        return n + width * height * (linear ? 4 : 1);
       }, 0);
       if (pixels > 33554432)
-        throw Error("Simultaneous plates exceed 32 megapixels. Reduce their source dimensions.");
+        throw Error(
+          "Simultaneous plates exceed 128 MiB of decoded pixels. Reduce their source dimensions.",
+        );
     }
   }
 
@@ -203,6 +205,7 @@ class SequenceRenderer {
 
   job({ layers, grade }, width, height, device, limit, flatten = false) {
     if (this.#grade !== grade) {
+      if (!grade) this.#plates.clear();
       for (const { player } of this.#players.values()) player.free();
       this.#players.clear();
       this.#grade = grade;
@@ -238,14 +241,11 @@ class SequenceRenderer {
       while (layer < layers.length) {
         const { shot, operation, amount, opacity } = layers[layer];
         if (shot.plate) {
-          const { position, scale, fit } = shot.plate.settings;
-          this.#mixer.plate(
-            layers[layer].media,
-            shot.plate.asset.width,
-            fit,
-            Float32Array.of(...position, scale, amount, opacity),
-            operation,
-          );
+          const { position, scale, fit, plate_exposure } = shot.plate.settings;
+          const placement = Float32Array.of(...position, scale, amount, opacity, plate_exposure);
+          const media = layers[layer].media;
+          if (shot.plate.plane) this.#mixer.linear_plate(media, fit, placement, operation);
+          else this.#mixer.plate(media, shot.plate.asset.width, fit, placement, operation);
           layer++;
           continue;
         }
@@ -337,7 +337,16 @@ class SequenceEditor {
       event.target.value = "";
       if (file) this.addPlate(file, event.target.dataset.mode);
     };
-    for (const id of ["plateScale", "plateX", "plateY", "plateFit", "plateOffset", "plateFps"]) {
+    for (const id of [
+      "plateScale",
+      "plateX",
+      "plateY",
+      "plateFit",
+      "plateOffset",
+      "plateFps",
+      "platePass",
+      "plateExposure",
+    ]) {
       $(id).onchange = () => this.#editPlate();
       if ($(id).type === "number")
         $(id).onkeydown = (e) => {
@@ -345,6 +354,18 @@ class SequenceEditor {
         };
     }
     $("plateReset").onclick = () => this.#editPlate(true);
+    $("plateGrade").onchange = () => {
+      const grade = $("plateGrade").value;
+      const items = this.sequence.items.map((shot) =>
+        shot.plate
+          ? {
+              ...shot,
+              plate: new PlateClip(shot.plate.asset, { ...shot.plate.settings, grade }),
+            }
+          : shot,
+      );
+      this.#commit(items, this.selected, this.sequence.fps, this.frame);
+    };
     this.#placement();
     $("filmFps").onchange = () => {
       this.#commit(this.sequence.items, this.selected, $("filmFps").valueAsNumber, this.frame);
@@ -502,6 +523,7 @@ class SequenceEditor {
         fit: old.fit,
         position: old.position,
         scale: old.scale,
+        plate_exposure: old.plate_exposure,
       });
       const shot = {
         rate: 1,
@@ -586,6 +608,8 @@ class SequenceEditor {
       const prev = shot.plate;
       const plate = new PlateClip(prev.asset, {
         ...prev.settings,
+        exr_pass: $("platePass").value || undefined,
+        plate_exposure: $("plateExposure").valueAsNumber,
         fit: reset ? "contain" : $("plateFit").value,
         position: reset
           ? [0.5, 0.5]
@@ -729,6 +753,25 @@ class SequenceEditor {
       this.sequence.tracks.length >= 8 || this.sequence.items.length >= 32;
     if (plate) {
       const { fit, position, scale, plate_fps, offset } = plate.settings;
+      $("plateExposure").value = plate.settings.plate_exposure;
+      $("plateGrade").value = plate.settings.grade;
+      const pass = $("platePass");
+      pass.parentElement.hidden = plate.asset.linear !== "exr";
+      pass.replaceChildren();
+      if (plate.asset.linear === "exr") {
+        for (const [label, names] of [
+          ["Color passes", plate.asset.groups],
+          ["Single channels", plate.asset.channels],
+        ]) {
+          if (!names.length) continue;
+          const group = document.createElement("optgroup");
+          group.label = label;
+          for (const name of names) group.append(new Option(name || "Default RGB", name));
+          pass.append(group);
+        }
+        pass.value = plate.settings.exr_pass ?? "";
+        pass.title = pass.selectedOptions[0]?.textContent ?? "";
+      }
       $("plateFit").value = fit;
       $("plateX").value = Number((position[0] * 100).toFixed(6));
       $("plateY").value = Number((position[1] * 100).toFixed(6));
@@ -741,6 +784,7 @@ class SequenceEditor {
         plate.asset.width +
         "×" +
         plate.asset.height +
+        (plate.asset.linear ? " · " + plate.asset.linear.toUpperCase() : "") +
         (plate.asset.video ? " · " + plate.asset.duration.toFixed(2) + " s" : "");
     }
     $("undoShot").disabled =

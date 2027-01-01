@@ -127,7 +127,7 @@ pub(super) fn forward(a: &[f64], rhs: &mut [f64], start: usize) {
 }
 
 /// Solve an SPD system in place by Cholesky factorization.
-pub(super) fn solve(a: &mut [f64], rhs: &mut [f64]) -> bool {
+pub(in super::super) fn solve(a: &mut [f64], rhs: &mut [f64]) -> bool {
     let n = rhs.len();
     if !cholesky(a, n) {
         return false;

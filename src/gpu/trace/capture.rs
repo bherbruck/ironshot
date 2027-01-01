@@ -1,17 +1,32 @@
-//! Single-integration native lighting capture. Keep the picking plane resident
+//! Single-integration lighting capture. Keep the picking plane resident
 //! for the full film, but reuse one bounded row band for all extra channels.
 use super::{GpuError, GpuPathTracer, Image, Pass, pipeline::Globals};
 use crate::{
-    Camera, Frame, RenderError, Scene,
-    trace::passes::{LightGroups, LightPass, LightPasses, LightSource},
+    Camera, RenderError, Scene,
+    trace::passes::{LightGroups, LightPass, LightSource},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{Frame, trace::passes::LightPasses};
+#[cfg(not(target_arch = "wasm32"))]
 use glam::Vec3;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 use wgpu::{Buffer, BufferUsages, Device, Queue};
 
 const INTERACTIONS: usize = LightPass::ALL.len();
 const MAX_GROUPS: usize = 32;
-const MAX_STAGING: u64 = 64 << 20;
+const MAX_STAGING: u64 = if cfg!(target_arch = "wasm32") {
+    8 << 20
+} else {
+    64 << 20
+};
+
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use browser::LightExport;
+#[cfg(any(target_arch = "wasm32", all(test, feature = "cycles")))]
+mod scanlines;
 
 struct Capture {
     offset: u64,
@@ -20,6 +35,7 @@ struct Capture {
     staging: Buffer,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl GpuPathTracer {
     /// Render an independent native frame and its ten additive light passes.
     /// Optional source groups form a second additive decomposition. All
@@ -41,7 +57,7 @@ impl GpuPathTracer {
             groups.validate(scene).map_err(error)?;
         }
         let target = self.export_target(frame)?;
-        let settings = self.prepare(scene, camera, &target)?;
+        self.prepare(scene, camera, &target)?;
         let mut layers = match groups {
             Some(config) => LightPasses::new_grouped(size, config),
             None => LightPasses::new(size),
@@ -50,7 +66,7 @@ impl GpuPathTracer {
         self.reset();
         let image = self.image.as_mut().unwrap();
         let world = self.world.as_ref().unwrap();
-        let pipeline = self.pipelines.lighting(&self.device, world)?;
+        let pipeline = pollster::block_on(self.pipelines.lighting(&self.device, world))?;
         let capture = Capture::new(
             &self.device,
             &self.queue,
@@ -59,59 +75,15 @@ impl GpuPathTracer {
             groups,
             self.transparent,
         )?;
-        let pass = Pass {
-            device: &self.device,
-            scene,
-            settings,
-            world,
-            image,
-            target: &target,
-            submit: Some(&self.queue),
-            first: 0,
-            count: self.samples,
-        };
-        let mut globals = Globals::new(scene, settings, world, image);
         let [width, height] = size;
-        let paths = if world.dispersive { 3 } else { 1 };
         frame.enable_linear();
         for y in (0..height).step_by(capture.rows as usize) {
-            let rows = capture.rows.min(height - y);
-            let bytes = u64::from(rows) * capture.row_bytes;
-            // Finish the entire sample range before reusing a row band.
-            // Split expensive shots into separately schedulable submissions.
-            let chunk = (8_388_608 / paths / width / rows).clamp(1, 128);
-            globals.sampling[1] = y;
-            for first in (0..self.samples).step_by(chunk as usize) {
-                globals.image[2] = first;
-                globals.image[3] = chunk.min(self.samples - first);
-                let mut encoder = self.device.create_command_encoder(&Default::default());
-                let uniform =
-                    self.pipelines
-                        .dispatch(&mut encoder, &pass, pipeline, &globals, rows);
-                if self.samples - first <= chunk {
-                    encoder.copy_buffer_to_buffer(
-                        &image.picks,
-                        capture.offset,
-                        &capture.staging,
-                        0,
-                        bytes,
-                    );
-                    if y + rows == height {
-                        self.pipelines.display(
-                            &mut encoder,
-                            &self.device,
-                            &uniform,
-                            image,
-                            &target,
-                        );
-                    }
-                }
-                self.queue.submit([encoder.finish()]);
-            }
+            let bytes = capture.submit(self, scene, &target, pipeline, y);
             capture.read(
                 &self.device,
                 bytes,
                 (width * y) as usize,
+                self.samples,
                 &mut frame.linear,
                 &mut layers,
             )?;
@@ -213,11 +185,68 @@ impl Capture {
         })
     }
 
+    // Each row band completes its entire sample range before readback.
+    // Native clients also resolve viewport attachments after the final band.
+    fn submit(
+        &self,
+        tracer: &GpuPathTracer,
+        scene: &Scene,
+        target: &wgpu::Texture,
+        pipeline: &wgpu::ComputePipeline,
+        y: u32,
+    ) -> u64 {
+        let world = tracer.world.as_ref().unwrap();
+        let image = tracer.image.as_ref().unwrap();
+        let settings = tracer.settings.unwrap();
+        let pass = Pass {
+            device: &tracer.device,
+            scene,
+            settings,
+            world,
+            image,
+            target,
+            submit: Some(&tracer.queue),
+            first: 0,
+            count: tracer.samples,
+        };
+        let mut globals = Globals::new(scene, settings, world, image);
+        let [width, height, ..] = globals.image;
+        let rows = self.rows.min(height - y);
+        let bytes = u64::from(rows) * self.row_bytes;
+        let paths = if world.dispersive { 3 } else { 1 };
+        let chunk = if !world.volumes.is_empty() {
+            (524_288 / paths / width / rows).clamp(1, 16)
+        } else {
+            (8_388_608 / paths / width / rows).clamp(1, 128)
+        };
+        globals.sampling[1] = y;
+        for first in (0..tracer.samples).step_by(chunk as usize) {
+            globals.image[2] = first;
+            globals.image[3] = chunk.min(tracer.samples - first);
+            let mut encoder = tracer.device.create_command_encoder(&Default::default());
+            let uniform = tracer
+                .pipelines
+                .dispatch(&mut encoder, &pass, pipeline, &globals, rows);
+            if tracer.samples - first <= chunk {
+                encoder.copy_buffer_to_buffer(&image.picks, self.offset, &self.staging, 0, bytes);
+                if cfg!(not(target_arch = "wasm32")) && y + rows == height {
+                    tracer
+                        .pipelines
+                        .display(&mut encoder, &tracer.device, &uniform, image, target);
+                }
+            }
+            tracer.queue.submit([encoder.finish()]);
+        }
+        bytes
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn read(
         &self,
         device: &Device,
         bytes: u64,
         start: usize,
+        samples: u32,
         beauty: &mut [Vec3],
         layers: &mut LightPasses,
     ) -> Result<(), GpuError> {
@@ -242,7 +271,11 @@ impl Capture {
             let mut source = [Vec3::ZERO; MAX_GROUPS];
             for (i, pixel) in data.chunks_exact(stride).enumerate() {
                 let records = pixel.as_chunks::<4>().0;
-                let divisor = f32::from_le_bytes(records[3]).max(1.);
+                let weight = f32::from_le_bytes(records[3]);
+                // A thin volume can contribute less than one covered sample.
+                // At zero opacity a purely emissive medium can still add
+                // radiance. Average that contribution over all paths.
+                let divisor = if weight > 0. { weight } else { samples as f32 };
                 let value = |slot: usize| {
                     let rgb = &records[slot * 4..];
                     Vec3::new(

@@ -20,6 +20,7 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Project {
     fps: Option<u32>,
+    rate: Option<[u32; 2]>,
     #[serde(default)]
     sound: Vec<Vec<super::sound::Strip>>,
     mix: Option<super::sound::Mix>,
@@ -66,6 +67,12 @@ struct Spec {
     matte: Option<plate::Selection>,
     exr_pass: Option<String>,
     plate_fps: Option<u32>,
+    plate_rate: Option<[u32; 2]>,
+    plate_keys: Option<Vec<(u32, f64)>>,
+    plate_rect: Option<[f32; 4]>,
+    plate_files: Option<Vec<PathBuf>>,
+    solid: Option<[f32; 4]>,
+    plate_exposure: Option<f32>,
     first: Option<u32>,
     offset: Option<f64>,
     fit: Option<plate::Fit>,
@@ -109,7 +116,7 @@ struct SceneSource {
 }
 
 pub(super) struct Edit {
-    pub fps: u32,
+    pub rate: FrameRate,
     pub sound: Vec<Vec<super::sound::Strip>>,
     pub mix: Option<super::sound::Mix>,
     timeline: Timeline,
@@ -121,25 +128,28 @@ pub(super) struct Edit {
 }
 
 impl Edit {
-    pub fn load(path: &Path, args: &Args, aspect: f32, explicit_fps: bool) -> Result<Self> {
-        let file: Project = if args.overrides.is_empty() {
-            serde_json::from_slice(&std::fs::read(path)?)
-        } else {
-            serde_json::from_value(super::batch::project(path, &args.overrides)?)
-        }
-        .with_context(|| format!("parsing project {}", path.display()))?;
+    pub fn load(
+        path: &Path,
+        args: &Args,
+        aspect: f32,
+        explicit_fps: bool,
+        film: serde_json::Value,
+    ) -> Result<Self> {
+        let file: Project = serde_json::from_value(film)
+            .with_context(|| format!("parsing project {}", path.display()))?;
         ensure!(
-            file.fps.is_none_or(|fps| (1..=240).contains(&fps)),
-            "project fps must be between 1 and 240"
+            file.fps.is_none() || file.rate.is_none(),
+            "choose either fps or rate"
         );
-        let fps = if explicit_fps {
-            args.fps
+        let [n, d] = file.rate.unwrap_or([file.fps.unwrap_or(args.fps), 1]);
+        let project_rate = FrameRate::new(n, d)?;
+        let rate = if explicit_fps {
+            args.rate()?
         } else {
-            file.fps.unwrap_or(args.fps)
+            project_rate
         };
-        let rate = FrameRate::new(fps, 1)?;
         let mut settings = args.clone();
-        settings.fps = fps;
+        settings.edit_rate = Some(rate);
         let args = &settings;
         let mut timeline = Timeline::default();
         let mut sources = Vec::new();
@@ -177,6 +187,21 @@ impl Edit {
                     let offset = rate.time((s.start + i).into()) - clip.span.start;
                     clip.remap.push((offset, duration.mul_f64(phase)));
                 }
+                let mut source_span = duration;
+                if let Some(keys) = &s.plate_keys {
+                    ensure!(s.keys.is_empty() && keys.len() >= 2, "invalid plate_keys");
+                    for &(i, secs) in keys {
+                        ensure!(
+                            i <= s.end - s.start && (0.0..=1_000_000.).contains(&secs),
+                            "invalid source key in shot {}",
+                            sources.len()
+                        );
+                        let time = Duration::from_secs_f64(secs);
+                        source_span = source_span.max(time + rate.time(1));
+                        clip.remap
+                            .push((rate.time((s.start + i).into()) - clip.span.start, time));
+                    }
+                }
                 if let Some(effect) = s.transition {
                     ensure!(
                         matches!(effect, Transition::Cut) == (s.start >= previous_end),
@@ -190,7 +215,7 @@ impl Edit {
                 previous_end = s.end;
                 let base = path.parent().unwrap_or(Path::new("."));
                 sources.push(
-                    Source::new(s, base, args, aspect, duration)
+                    Source::new(s, base, args, aspect, source_span)
                         .with_context(|| format!("preparing shot {}", sources.len()))?,
                 );
             }
@@ -217,7 +242,7 @@ impl Edit {
         };
         ensure!(args.at < end, "requested frame is outside the project");
         Ok(Self {
-            fps,
+            rate,
             sound: file.sound,
             mix: file.mix,
             timeline,
@@ -246,7 +271,7 @@ impl Edit {
                     Source::Scene(scene) => scene.render(
                         renderer,
                         position,
-                        time.as_secs_f64() * f64::from(self.fps),
+                        time.as_secs_f64() * self.rate.as_f64(),
                         [width, height],
                         seed,
                         self.denoiser.as_mut(),
@@ -255,7 +280,7 @@ impl Edit {
                         self.active_plates.push(idx);
                         plate.render(
                             position,
-                            time.as_secs_f64() * f64::from(self.fps),
+                            time.as_secs_f64() * self.rate.as_f64(),
                             [width, height],
                         )
                     }
@@ -286,7 +311,30 @@ impl Edit {
 
 impl Source {
     fn new(mut s: Spec, base: &Path, args: &Args, aspect: f32, duration: Duration) -> Result<Self> {
-        if let Some(path) = &s.plate {
+        if s.plate.is_some() || s.solid.is_some() || s.plate_files.is_some() {
+            ensure!(
+                [
+                    s.plate.is_some(),
+                    s.solid.is_some(),
+                    s.plate_files.is_some()
+                ]
+                .into_iter()
+                .filter(|&x| x)
+                .count()
+                    == 1,
+                "choose one plate source"
+            );
+            let files = s
+                .plate_files
+                .map(|paths| paths.iter().map(|p| base.join(p)).collect::<Vec<_>>());
+            let path = match &files {
+                Some(files) => files.first().context("empty plate_files")?.clone(),
+                None => base.join(s.plate.as_deref().unwrap_or(Path::new("solid.png"))),
+            };
+            ensure!(
+                s.plate_rate.is_none() || s.plate_fps.is_none(),
+                "choose plate_rate or plate_fps"
+            );
             ensure!(
                 s.input.is_none()
                     && s.camera_keys.is_empty()
@@ -311,7 +359,14 @@ impl Source {
                 relight: s.relight,
                 matte: s.matte,
                 exr_pass: s.exr_pass,
-                fps: s.plate_fps.unwrap_or(args.fps),
+                rate: match s.plate_rate.or(s.plate_fps.map(|x| [x, 1])) {
+                    Some([n, d]) => FrameRate::new(n, d)?,
+                    None => args.rate()?,
+                },
+                rect: s.plate_rect,
+                files,
+                solid: s.solid,
+                exposure: s.plate_exposure.unwrap_or(0.),
                 first: s.first.unwrap_or(0),
                 offset: s.offset.unwrap_or(0.),
                 fit: s.fit.unwrap_or_default(),
@@ -319,13 +374,15 @@ impl Source {
                 position: s.position.unwrap_or([0.5; 2]),
             };
             return Ok(Self::Plate(Box::new(plate::Plate::new(
-                base.join(path),
-                settings,
-                duration,
+                path, settings, duration,
             )?)));
         }
         ensure!(
             s.plate_fps.is_none()
+                && s.plate_rate.is_none()
+                && s.plate_keys.is_none()
+                && s.plate_rect.is_none()
+                && s.plate_exposure.is_none()
                 && s.relight.is_empty()
                 && s.matte.is_none()
                 && s.exr_pass.is_none()

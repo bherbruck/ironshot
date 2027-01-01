@@ -4,7 +4,10 @@ use super::{
     ccd::{self, Hit},
 };
 
+mod trajectory;
+
 pub(super) struct Surface {
+    trajectory: trajectory::Trajectory,
     vertices: Vec<Motion>,
     tree: Tree,
     responses: Vec<Response>,
@@ -31,6 +34,7 @@ impl Surface {
             .collect();
         let tree = Tree::new(&model.mesh, &vertices);
         Ok(Self {
+            trajectory: Default::default(),
             vertices,
             tree,
             responses: Vec::new(),
@@ -46,7 +50,8 @@ impl Surface {
     ) -> Result<(), SimulationError> {
         self.responses.clear();
         self.slots.fill([usize::MAX; 3]);
-        if model.motion.is_none() && model.shapes.is_empty() {
+        if model.motion.is_none() && model.shapes.is_empty() && model.angular_velocity == Vec3::ZERO
+        {
             return Ok(());
         }
         let from = model.sample(start);
@@ -55,6 +60,7 @@ impl Surface {
             vertex.start = from.position(i)?.as_dvec3();
             vertex.end = to.position(i)?.as_dvec3();
         }
+        self.trajectory.update(model, &from, &to, &self.vertices);
         self.tree.refit(&self.vertices);
         Ok(())
     }
@@ -70,11 +76,12 @@ impl Surface {
         model: &MeshCollider,
         world: &World,
         stats: &'a mut ContactStats,
+        hz: f64,
     ) -> Pass<'a> {
         Pass {
             surface: self,
             radius: f64::from(model.thickness),
-            hz: f64::from(world.ticks_per_second),
+            hz,
             stats,
             limit: world.mesh_contact_limit,
             feature: 0,
@@ -176,7 +183,9 @@ impl Pass<'_> {
         let swept = Bounds::swept(motion);
         let epsilon = swept.tolerance();
         let radius = self.radius;
-        let query = swept.pad(radius + epsilon);
+        let curve = &self.surface.trajectory;
+        let vertices = &self.surface.vertices;
+        let query = swept.pad(radius + epsilon + curve.deviation());
         let mut best = None;
         let mut consider = |candidate: Option<Hit>| -> Result<(), SimulationError> {
             if self.stats.candidates == self.limit {
@@ -205,34 +214,43 @@ impl Pass<'_> {
         self.surface.tree.visit(query, |face| {
             let v = face.ids.map(|i| self.surface.vertices[i]);
             match N {
-                1 => consider(ccd::sweep([motion[0]], v, radius, epsilon, ccd::point_face))?,
+                1 => consider(curve.sweep(
+                    [motion[0]],
+                    face.ids,
+                    vertices,
+                    radius,
+                    epsilon,
+                    ccd::point_face,
+                )?)?,
                 2 => {
                     for j in 0..3 {
                         let edge = [v[j], v[(j + 1) % 3]];
                         if !face.edges[j] || !query.overlaps(Bounds::swept(edge)) {
                             continue;
                         }
-                        consider(ccd::sweep(
+                        consider(curve.sweep(
                             [motion[0], motion[1]],
-                            edge,
+                            [face.ids[j], face.ids[(j + 1) % 3]],
+                            vertices,
                             radius,
                             epsilon,
                             ccd::edge_edge,
-                        ))?;
+                        )?)?;
                     }
                 }
                 3 => {
-                    for (point, owned) in v.into_iter().zip(face.vertices) {
+                    for ((point, owned), id) in v.into_iter().zip(face.vertices).zip(face.ids) {
                         if !owned || !query.overlaps(Bounds::swept([point])) {
                             continue;
                         }
-                        consider(ccd::sweep(
+                        consider(curve.sweep(
                             [motion[0], motion[1], motion[2]],
-                            [point],
+                            [id],
+                            vertices,
                             radius,
                             epsilon,
                             ccd::face_point,
-                        ))?;
+                        )?)?;
                     }
                 }
                 _ => unreachable!(),

@@ -159,17 +159,90 @@ after the requested time. CCD evaluates a fractional seek on a private
 copy through the requested instant. This keeps both legs of a bounce visible.
 Rewinding replays the fixed ticks from the initial state.
 
+## Turning impellers and narrow clearances
+
+Give a free rigid body a world-space angular velocity in radians per
+second. Keep CCD enabled when a blade can cross the target and clear it
+again within one tick. The following part turns five radians in 50 ms.
+The incoming probe misses its first pass.
+
+```rust
+use ironshot::{geometry, glam::{Vec3,vec3}, rigid::{Body,CcdOptions,Shape,World}};
+use std::time::Duration;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut world = World::default();
+    world.gravity = Vec3::ZERO;
+    world.floor = None;
+    world.ticks_per_second = 20;
+    world.ccd = Some(CcdOptions::default());
+    let mesh = geometry::cuboid(vec3(2., 0.0016, 0.09))?;
+    let blade = world.mesh_shape(&mesh)?;
+    world.add_body(Body {
+        shape: blade,
+        angular_velocity: Vec3::Z * 100.,
+        friction: 0.,
+        ..Default::default()
+    })?;
+    let axis = vec3(4_f32.cos(), 4_f32.sin(), 0.);
+    world.add_body(Body {
+        shape: Shape::Sphere { radius: 0.02 },
+        position: axis * 1.35,
+        velocity: -axis * 12.,
+        mass: 0.015,
+        restitution: 0.1,
+        ..Default::default()
+    })?;
+    let mut solver = world.solver()?;
+    solver.seek(Duration::from_millis(50))?;
+    println!("first impact at {:?}", solver.impacts()[0].time);
+    Ok(())
+}
+```
+
+The expected first touch is about 39.76 ms. The rotation tests compare
+the result with the root of the moving probe's distance to the blade
+face. They also distinguish a 0.15 mm tip graze from an equal radial
+miss on a one-meter blade. Run them with
+`cargo test --release --no-default-features --test rotation`.
+
+The [impeller example](../examples/impeller.rs) renders a larger probe
+and a thicker blade for visibility. Its first impact occurs at 38.66 ms.
+The GIF shows one millisecond per frame, all within a single physics tick.
+The scale behind the rotor and hub markings are visual references.
+
+```sh
+cargo run --release --example impeller -- sweep.gif
+cargo run --release --example impeller -- sweep.png 40
+```
+
+Rotating boxes, hulls and triangle solids use curved vertex-face and
+edge-edge sweeps. A padded endpoint box selects candidate faces. Its
+padding includes the maximum deviation from the chord in the target's
+rotating frame. The narrow phase samples both actual orientations and
+the instantaneous speeds of the closest features. It advances only as
+far as the current separating plane and an acceleration bound allow.
+Floor tests likewise trace rotating vertices. Steady principal-axis
+spin follows a circular arc. For asymmetric free flight the sweep uses
+the rigid integrator's angular midpoint approximation at each trial time.
+
+For a motor with prescribed speed driving cloth or particles, see
+[mesh contact](mesh-contact.md). That solver keeps the rotor on its
+authored path. The rigid solver above transfers momentum to both parts.
+
 ## Accuracy and cost
 
-- Rotation and curved paths use adaptive intervals. Convex casts freeze
-  orientation during each sweep. Triangle casts approximate relative
-  rotation with endpoint chords. Both integrate actual rotation before
-  the contact solve. Body pairs approximate gravity with a chord. These
-  approximations can miss grazing contacts, especially for a rapidly
-  spinning thin part.
+- Translating primitive and convex pairs with fixed orientations use a
+  chord for relative gravity. Curved mesh sweeps include acceleration.
+  Very small clearances remain sensitive to floating-point scale, the
+  contact tolerance and the integration error of a tumbling body.
+- A rotating pair already in contact uses the ordinary contact solver
+  on each bounded angular interval. Sweeps resume
+  after separation. Increase the tick rate for contacts that separate
+  and reengage within this interval, such as closely spaced teeth.
 - `motion_fraction` defaults to 0.2 and accepts values in (0, 0.5]. It
-  limits estimated rotational travel at the outer radius and the gravity
-  chord error relative to a moving shape's inner radius. Reduce it or
+  caps angular intervals in radians and limits the gravity chord error
+  relative to a moving shape's inner radius. Reduce it or
   increase the tick rate for finer resolution. Meshes use volume divided
   by surface area as a thickness estimate. A thin local feature can be
   much smaller than that estimate. Start parts separated, since deep

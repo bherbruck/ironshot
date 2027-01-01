@@ -58,7 +58,7 @@ pub(super) struct Voice {
 }
 
 impl Voice {
-    pub fn compile(strip: &Strip, source: usize, pcm: &[[f32; 2]], fps: u32) -> Result<Self> {
+    pub fn compile(strip: &Strip, source: usize, pcm: &[[f32; 2]], fps: FrameRate) -> Result<Self> {
         let pan = Pan::new(strip.pan)?;
         let fader = routing::strip_fader(strip, fps)?;
         let mut offset = (strip.offset * f64::from(RATE)).round() as usize;
@@ -201,7 +201,7 @@ mod tests {
         .unwrap();
         let mut impulse = vec![[0.; 2]; 16];
         impulse[8] = [0.25, -0.5];
-        let voice = Voice::compile(&strip, 0, &impulse, 24).unwrap();
+        let voice = Voice::compile(&strip, 0, &impulse, FrameRate::new(24, 1).unwrap()).unwrap();
         let buffers = [impulse];
         let mut track = Track::default();
         track

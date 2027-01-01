@@ -47,7 +47,10 @@ impl<'a> Output<'a> {
             }
             Some("png") => Ok(Self::Still(path)),
             Some("gif") => {
-                ensure!(args.fps <= 50, "use a PNG sequence for rates over 50 fps");
+                ensure!(
+                    args.rate()?.as_f64() <= 50.,
+                    "use a PNG sequence for rates over 50 fps"
+                );
                 let mut encoder = gif::Encoder::new(
                     BufWriter::new(File::create(path)?),
                     args.width as u16,
@@ -64,7 +67,12 @@ impl<'a> Output<'a> {
             _ => bail!("use .png, .exr, .gif, .mp4, .mov, or a directory without an extension"),
         }
     }
-    pub fn write(&mut self, frame: &Frame, index: u64, fps: u32) -> Result<()> {
+    pub fn write(
+        &mut self,
+        frame: &Frame,
+        index: u64,
+        fps: ironshot::animation::FrameRate,
+    ) -> Result<()> {
         match self {
             Self::Exr(path) => save_exr(path, frame)?,
             Self::Video(video) => video.write(frame)?,
@@ -88,7 +96,10 @@ impl<'a> Output<'a> {
                     &mut pixels,
                     10,
                 );
-                let time = |i: u64| (i * 100 + u64::from(fps / 2)) / u64::from(fps);
+                let time = |i: u64| {
+                    (i * 100 * u64::from(fps.denominator()) + u64::from(fps.numerator() / 2))
+                        / u64::from(fps.numerator())
+                };
                 image.delay = (time(index + 1) - time(index)) as u16;
                 encoder.write_frame(&image)?;
             }
@@ -201,7 +212,7 @@ impl Video {
             ])
             .arg(format!("{}x{}", args.width, args.height))
             .arg("-framerate")
-            .arg(args.fps.to_string())
+            .arg(args.rate()?.to_string())
             .args(["-i", "pipe:0"]);
         let audio = super::audio::prepare(args, &mut ffmpeg, prores)?;
         if prores {

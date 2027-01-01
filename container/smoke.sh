@@ -17,6 +17,13 @@ render -o test.png
 file "$tmp/test.png" | grep -F 'PNG image data, 128 x 72'
 render /usr/share/doc/ironshot/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --at 26 -o coupling.png
 file "$tmp/coupling.png" | grep -F 'PNG image data, 128 x 72'
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
+    project package /usr/share/doc/ironshot/bloodshot/edit.json -o edit
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" project verify-package edit
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
+    project still edit/film.json --at @finish --width 128 --height 72 -o finish.png
+file "$tmp/finish.png" | grep -F 'PNG image data, 128 x 72'
+test -s "$tmp/edit/manifest.json"
 printf 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' > "$tmp/model.obj"
 render model.obj --frames 4 -o turntable.gif
 render model.obj --frames 8 --bake-motion -o orbit.glb

@@ -63,7 +63,7 @@ impl<'a> Maps<'a> {
         let pbr = material.pbr_metallic_roughness();
         let normal = material.normal_texture();
         let mut channels = Channels::default();
-        let set = TextureSet {
+        let mut set = TextureSet {
             base_color: self.info(pbr.base_color_texture(), &mut channels.base)?,
             metallic_roughness: self.info(pbr.metallic_roughness_texture(), &mut channels.metal)?,
             emission: self.info(material.emissive_texture(), &mut channels.emission)?,
@@ -83,6 +83,20 @@ impl<'a> Maps<'a> {
                 })
                 .transpose()?,
         };
+        if let Some(volume) = material.volume()
+            && let Some(map) = self.info(volume.thickness_texture(), &mut channels.thickness)?
+        {
+            set.attach_thickness(crate::texture::Thickness {
+                map,
+                factor: volume.thickness_factor(),
+                implicit_transmission: set.transmission.is_none(),
+                source: Some(crate::texture::Attenuation {
+                    distance: volume.attenuation_distance(),
+                    color: volume.attenuation_color(),
+                    absorption: super::materials::absorption(material)?,
+                }),
+            });
+        }
         if !set.is_valid() {
             return Err(Invalid("invalid glTF texture parameters"));
         }

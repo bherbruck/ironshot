@@ -39,6 +39,20 @@ impl FrameRate {
         self.denominator
     }
 
+    /// Frame frequency for interpolation. Use integer timestamps for seeking.
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.numerator) / f64::from(self.denominator)
+    }
+
+    /// First sample at or after this frame boundary, including at fractional rates.
+    pub fn first_sample(self, frame: u64, sample_rate: u32) -> u64 {
+        let scaled = u128::from(frame) * u128::from(sample_rate) * u128::from(self.denominator);
+        scaled
+            .div_ceil(u128::from(self.numerator))
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
     fn period_numerator(self) -> u128 {
         NS * u128::from(self.denominator)
     }
@@ -63,6 +77,16 @@ impl FrameRate {
             .div_ceil(self.period_numerator())
             .try_into()
             .unwrap_or(u64::MAX)
+    }
+}
+
+impl std::fmt::Display for FrameRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.denominator == 1 {
+            write!(f, "{}", self.numerator)
+        } else {
+            write!(f, "{}/{}", self.numerator, self.denominator)
+        }
     }
 }
 
@@ -179,6 +203,17 @@ mod tests {
         for (n, d) in [(0, 0), (1, 0), (0, 1), (1, 2), (241, 1)] {
             assert!(FrameRate::new(n, d).is_err());
         }
+    }
+
+    #[test]
+    fn sample_boundaries_do_not_accumulate_rounding() {
+        let rate = FrameRate::new(30_000, 1001).unwrap();
+        assert_eq!(rate.to_string(), "30000/1001");
+        assert_eq!(rate.first_sample(1, 48_000), 1602);
+        assert_eq!(rate.first_sample(2, 48_000), 3204);
+        assert_eq!(rate.first_sample(3, 48_000), 4805);
+        assert_eq!(rate.first_sample(30_000, 48_000), 48_048_000);
+        assert_eq!(rate.first_sample(u64::MAX, u32::MAX), u64::MAX);
     }
 
     #[test]

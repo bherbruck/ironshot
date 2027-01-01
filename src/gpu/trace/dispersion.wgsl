@@ -35,7 +35,16 @@ fn path(start:Ray,first:Hit)->vec3f {
         dimension=cursor;
         if ALPHA {ray_number=1u;}
         // @capture aov_sensor(band);
-        let sample=trace_band(start,first,band);
+        var sample=BandResult();
+        // @grid grid_probability=0.;
+        // @grid for (var part=0u;part<2u;part++) {
+        // @grid     grid_forced=part==1u;
+        // @grid     if grid_forced && grid_probability<=0. {break;}
+        // @grid     grid_terminal=false;
+        let branch=trace_band(start,first,band);
+        sample.color+=branch.color;
+        sample.dispersed=sample.dispersed || branch.dispersed;
+        // @grid }
         if !DISPERSION || !sample.dispersed {return sample.color;}
         rgb[band]=sample.color[band];
     }

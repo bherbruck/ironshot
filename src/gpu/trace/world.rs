@@ -1,5 +1,6 @@
 //! World-space BVH serialized in depth-first order. Internal nodes carry
 //! an escape index, so traversal requires no fixed-size stack in WGSL.
+use super::volume::Grids;
 use super::{GpuError, atlas::Atlas, emitters, fiber::Models, importance::Distribution};
 use crate::Scene;
 use bytemuck::{Pod, Zeroable};
@@ -106,6 +107,7 @@ pub(crate) struct World {
     pub dispersive: bool,
     pub scattering: bool,
     pub(super) fibers: Models,
+    pub(super) volumes: Grids,
     pub alpha: bool,
     pub node_count: u32,
 }
@@ -188,16 +190,25 @@ impl World {
         previous: Option<&Self>,
         ray_query: bool,
     ) -> Result<Self, GpuError> {
-        Self::with_fibers(device, queue, scene, previous, ray_query, &Models::new())
+        Self::with_media(
+            device,
+            queue,
+            scene,
+            previous,
+            ray_query,
+            &Models::new(),
+            &[],
+        )
     }
 
-    pub(super) fn with_fibers(
+    pub(super) fn with_media(
         device: &Device,
         queue: &wgpu::Queue,
         scene: &Scene,
         previous: Option<&Self>,
         ray_query: bool,
         fibers: &Models,
+        volumes: &[crate::trace::VolumeGrid],
     ) -> Result<Self, GpuError> {
         if let Some((&index, _)) = fibers.last_key_value()
             && index >= scene.instances.len()
@@ -213,6 +224,7 @@ impl World {
         let mut alpha = false;
         let limit = device.limits().max_storage_buffer_binding_size as usize;
         let mut atlas = Atlas::new(limit);
+        atlas.grids(volumes)?;
         let mut emission = emitters::Builder::new(scene);
         let max_triangles =
             device.limits().max_storage_buffer_binding_size as usize / size_of::<Triangle>();
@@ -236,7 +248,18 @@ impl World {
                 0.
             };
             dispersive |= cauchy_b > 0.;
-            scattering |= m.scattering > 0. && m.transmission > 0. && m.metallic < 1.;
+            // Reuse the volume shader for entry-dependent attenuation.
+            // Ordinary scenes can still compile out the second medium stack.
+            let thickness = inst
+                .textures
+                .as_ref()
+                .and_then(|set| set.thickness_factor());
+            scattering |= (m.scattering > 0. || thickness.is_some()) && m.transmission > 0.;
+            let absorption = if thickness == Some(0.) && mesh.uvs().is_some() {
+                Vec3::ZERO
+            } else {
+                m.absorption
+            };
             let object = objects.len() as u32;
             let (mut keys, maps) = atlas.maps(inst)?;
             let fiber = fibers.get(&index);
@@ -271,7 +294,7 @@ impl World {
                     m.phase_g,
                     cauchy_b,
                 ],
-                glass: m.absorption.extend(m.transmission).into(),
+                glass: absorption.extend(m.transmission).into(),
                 keys,
                 maps,
             });
@@ -375,6 +398,7 @@ impl World {
         Ok(Self {
             emitters,
             fibers: fibers.clone(),
+            volumes: volumes.to_vec(),
             dispersive,
             scattering,
             alpha,
