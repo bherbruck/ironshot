@@ -47,6 +47,7 @@ figure{margin-top:14px}
 <button data-id="dial" aria-pressed="false">Machined dial</button>
 <button data-id="glass" aria-pressed="false">Glass</button>
 <button data-id="mesh" aria-pressed="false">Mesh lights</button>
+<button data-id="layers" aria-pressed="false">Cutouts</button>
 </div></header>
 <div id="versions">
 <label>Left image <select id="version"><option value="native">Current build</option><option value="previous">Film preview</option></select></label>
@@ -62,10 +63,11 @@ figure{margin-top:14px}
 <small>Drag the divider or focus it and use the arrow keys. Both images are 1280 × 720 with 128 samples per pixel and <span id="depth">eight</span> bounces.</small>
 <p id="note" aria-live="polite"></p>
 <footer><span><a id="a" href="bearing-native.png">Ironshot PNG</a> &nbsp; · &nbsp; <a id="b" href="bearing-cycles.png">Cycles PNG</a></span>
-<a href="https://github.com/bherbruck/ironshot/blob/main/docs/cycles.md">How these were rendered ↗</a></footer>
+<a id="guide" href="https://github.com/bherbruck/ironshot/blob/main/docs/cycles.md">How these were rendered ↗</a></footer>
 </main>
 <script>
 const notes = {
+ layers:"Look through the circular grille and both translucent filters. Compare their edges and the shadows on the orange rotor. Switch the left side between CPU and GPU.",
  mesh:"Two triangular lights illuminate a steel sphere. Compare the reflected highlights and shadows at the foot of each light. Switch the left image between CPU and GPU.",
  bearing:"Strip lights reveal the edges of the races and reflections in the steel balls. Look closely at the bronze cage and the holes on the right.",
  dial:"The machined dial uses the same baked color, roughness, metalness and normal maps in both renderers. Compare the circular tooling marks.",
@@ -74,19 +76,21 @@ const notes = {
 const slider=document.querySelector("input");
 slider.oninput=()=>slider.parentElement.style.setProperty("--pos",slider.value+"%");
 const version=document.getElementById("version");
-const errors={mesh:[1.099,1.256],bearing:[0.775,0.919],dial:[2.126,2.130],glass:[1.538,4.310]};
+const errors={layers:[1.502,1.421],mesh:[1.099,1.256],bearing:[0.775,0.919],dial:[2.126,2.130],glass:[1.538,4.310]};
 let selected="bearing";
 version.onchange=()=>select(selected);
 function select(id){
- const mesh=id==="mesh";
- if (mesh !== (selected==="mesh")) version.selectedIndex=0;
+ const hasCPU=scene=>scene==="mesh"||scene==="layers";
+ const compareCPU=hasCPU(id);
+ if (compareCPU !== hasCPU(selected)) version.selectedIndex=0;
  selected=id;
- version.options[0].textContent=mesh?"GPU":"Current build";
- version.options[1].value=mesh?"cpu":"previous";
- version.options[1].textContent=mesh?"CPU":"Film preview";
- document.getElementById("depth").textContent=mesh?"two":"eight";
+ version.options[0].textContent=compareCPU?"GPU":"Current build";
+ version.options[1].value=compareCPU?"cpu":"previous";
+ version.options[1].textContent=compareCPU?"CPU":"Film preview";
+ document.getElementById("depth").textContent=id==="mesh"?"two":"eight";
+ document.getElementById("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+(id==="layers"?"compare/airflow.md":"cycles.md");
  const previous=version.selectedIndex===1;
- document.getElementById("label").textContent=previous?(mesh?"Ironshot · CPU":"Ironshot · Film preview"):"Ironshot · GPU";
+ document.getElementById("label").textContent=previous?(compareCPU?"Ironshot · CPU":"Ironshot · Film preview"):"Ironshot · GPU";
  const error=errors[id][previous?1:0].toFixed(3);
  document.getElementById("metric").innerHTML="Mean RGB error vs Cycles &nbsp;<b>"+error+"</b> / 255";
  for(const button of document.querySelectorAll("button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));
