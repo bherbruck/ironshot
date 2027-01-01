@@ -12,6 +12,12 @@ For controls, compare [Ironshot without photons](lens-off.png) and [Cycles with 
 
 **Why is the projection cyan?** The lens attenuates red more strongly than blue. In a separate Blender 4.2 OptiX test we isolated the main Sun and varied volume absorption from zero to 50 times the authored density. Mean red over the same 2,795 lit pixels changed from 0.28744 to 0.28743 with Shadow Caustics. Regular Cycles changed from 0.09589 to 0.00018. The shadow-caustic image helps check the projected shape. Its brightness and tint are unreliable targets for this absorbing glass. Ironshot traces the distance inside the lens and applies Beer–Lambert attenuation.
 
+To repeat the [absorption check](absorption.py), first generate `shadow.blend` as shown below. Run this in a fresh Blender process with OptiX available. It disables the other lights and emissive surfaces, turns off denoising, renders the plate at 64 samples and prints six `ABSORPTION` rows. The first render selects pixels with a linear blue value above 0.2. Every other render reuses the same mask.
+
+```sh
+blender --factory-startup -b --disable-autoexec shadow.blend --python-exit-code 1 -P docs/compare/absorption.py
+```
+
 ## Frame 0
 
 Each renderer used camera 0, 960 × 540, 64 camera samples, eight bounces and denoising. The three photon runs launched 262,144 paths with automatic radius. The reference was Blender 4.2.0 Cycles on OptiX. Native GPU tests used Vulkan on the same RTX 4090. All six renders were saved as linear EXRs. [grade.py](grade.py) applied Blender's AgX transform with identical exposure and no dithering to every image. Browser images and direct CLI PNGs can differ from this display transform.
