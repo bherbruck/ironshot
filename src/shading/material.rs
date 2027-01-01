@@ -1,0 +1,438 @@
+//! CAD surface presets and the common reflection evaluator.
+//! The anisotropic GGX lobe follows Bloodshot's src/linux/trace/bsdf.c.
+
+use super::{dielectric, radiance_valid, slope, srgb};
+use glam::{Vec2, Vec3};
+use std::f32::consts::FRAC_1_PI;
+
+/// Surface parameters shared by the preview and path tracer.
+/// Colors are linear RGB. Set `tangent` in world coordinates for brushed finishes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    /// RGB reflectance in [0, 1]. For a metal, the normal-incidence tint.
+    pub albedo: Vec3,
+    /// Perceptual roughness in [0, 1].
+    pub roughness: f32,
+    pub metallic: f32,
+    /// Radiance added independently of incident light.
+    pub emission: Vec3,
+    /// Refractive index of the dielectric fraction.
+    pub base_ior: f32,
+    /// Fraction of the surface covered by a dielectric coating.
+    pub clearcoat: f32,
+    pub coat_roughness: f32,
+    pub coat_ior: f32,
+    /// Dielectric transmission fraction. Use closed solids for refraction.
+    pub transmission: f32,
+    /// Beer–Lambert absorption coefficients in inverse scene units.
+    pub absorption: Vec3,
+    /// Volume scattering coefficient inside a transmissive solid, per scene unit.
+    /// Zero disables scattering. Use positive values for cloudy glass or resin.
+    pub scattering: f32,
+    /// Henyey–Greenstein mean scattering cosine, strictly between -1 and 1.
+    /// Positive values favor forward scattering. Zero is isotropic.
+    pub phase_g: f32,
+    /// Signed GGX stretch in [-1, 1]. Negative values swap the two axes.
+    pub anisotropy: f32,
+    /// World-space axis of positive highlight stretch, projected onto the surface.
+    pub tangent: Vec3,
+    /// Fraction of diffuse response using the local Burley subsurface approximation.
+    /// This models soft retroreflection without tracking scattering inside the solid.
+    pub subsurface: f32,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            albedo: Vec3::splat(0.5),
+            roughness: 0.55,
+            metallic: 0.0,
+            emission: Vec3::ZERO,
+            base_ior: 1.5,
+            clearcoat: 0.0,
+            coat_roughness: 0.187,
+            coat_ior: 1.5,
+            transmission: 0.0,
+            absorption: Vec3::ZERO,
+            scattering: 0.0,
+            phase_g: 0.0,
+            anisotropy: 0.0,
+            tangent: Vec3::X,
+            subsurface: 0.0,
+        }
+    }
+}
+
+impl Material {
+    /// Make a default dielectric from an 8-bit sRGB swatch.
+    pub fn srgb(rgb: [u8; 3]) -> Self {
+        Self {
+            albedo: srgb(rgb),
+            ..Self::default()
+        }
+    }
+
+    /// Clear crown glass. Add absorption for a colored, thickness-dependent tint.
+    pub fn glass() -> Self {
+        Self {
+            albedo: Vec3::ONE,
+            roughness: 0.015,
+            base_ior: 1.52,
+            transmission: 1.0,
+            ..Self::default()
+        }
+    }
+
+    /// Brushed aluminum with an elongated specular highlight.
+    pub fn brushed_aluminum() -> Self {
+        Self {
+            albedo: Vec3::new(0.913, 0.922, 0.924),
+            metallic: 1.0,
+            roughness: 0.33,
+            anisotropy: 0.82,
+            ..Self::default()
+        }
+    }
+
+    /// Dyed anodized aluminum with a satin oxide coating.
+    pub fn anodized(albedo: Vec3) -> Self {
+        Self {
+            albedo,
+            metallic: 0.85,
+            roughness: 0.36,
+            clearcoat: 0.48,
+            coat_roughness: 0.25,
+            coat_ior: 1.65,
+            ..Self::default()
+        }
+    }
+
+    /// Moderately polished steel.
+    pub fn steel() -> Self {
+        Self {
+            albedo: Vec3::new(0.55, 0.57, 0.58),
+            metallic: 1.0,
+            roughness: 0.24,
+            ..Self::default()
+        }
+    }
+
+    /// Black molded elastomer.
+    pub fn rubber() -> Self {
+        Self {
+            albedo: Vec3::splat(0.018),
+            roughness: 0.78,
+            base_ior: 1.51,
+            ..Self::default()
+        }
+    }
+
+    /// Smooth pigmented ABS.
+    pub fn plastic(albedo: Vec3) -> Self {
+        Self {
+            albedo,
+            roughness: 0.33,
+            base_ior: 1.54,
+            ..Self::default()
+        }
+    }
+
+    /// Polished copper with a red-orange reflection tint.
+    pub fn copper() -> Self {
+        Self {
+            albedo: Vec3::new(0.955, 0.638, 0.538),
+            metallic: 1.0,
+            roughness: 0.20,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        radiance_valid(self.albedo)
+            && self.albedo.max_element() <= 1.0
+            && radiance_valid(self.emission)
+            && radiance_valid(self.absorption)
+            && self.scattering.is_finite()
+            && self.scattering >= 0.0
+            && self.phase_g.abs() < 1.0
+            && self.tangent.try_normalize().is_some()
+            && (-1.0..=1.0).contains(&self.anisotropy)
+            && [
+                self.metallic,
+                self.roughness,
+                self.clearcoat,
+                self.coat_roughness,
+                self.transmission,
+                self.subsurface,
+            ]
+            .into_iter()
+            .all(|x| (0.0..=1.0).contains(&x))
+            && [self.base_ior, self.coat_ior]
+                .into_iter()
+                .all(|x| x.is_finite() && x >= 1.0)
+    }
+
+    /// Beer–Lambert absorption along a straight segment inside a homogeneous solid.
+    /// Excludes scattering and reflection or transmission at interfaces.
+    #[inline]
+    pub fn transmittance(&self, distance: f32) -> Vec3 {
+        (-self.absorption * distance.max(0.0)).exp()
+    }
+
+    /// GGX slope used for evaluating and sampling the isotropic base lobe.
+    #[inline]
+    pub fn alpha(&self) -> f32 {
+        slope(self.roughness)
+    }
+
+    /// Tangent and bitangent GGX slopes. Preserve the product while stretching.
+    #[inline]
+    pub fn slopes(&self) -> Vec2 {
+        let alpha = self.alpha();
+        let aspect = (1.0 - 0.92 * self.anisotropy.abs()).sqrt();
+        let wide = alpha / aspect;
+        let narrow = (alpha * aspect).max(0.0004);
+        if self.anisotropy < 0.0 {
+            Vec2::new(narrow, wide)
+        } else {
+            Vec2::new(wide, narrow)
+        }
+    }
+
+    /// Orthonormal tangent frame around a unit normal. At the tangent pole
+    /// the projected direction vanishes, so use a stable local frame.
+    #[inline]
+    pub fn basis(&self, normal: Vec3) -> (Vec3, Vec3) {
+        if self.anisotropy != 0.0 {
+            let cross = normal.cross(self.tangent);
+            if cross.length_squared() > self.tangent.length_squared() * 1e-12 {
+                let y = cross.normalize();
+                return (y.cross(normal), y);
+            }
+        }
+        normal.any_orthonormal_pair()
+    }
+
+    /// Reflectance at normal incidence.
+    #[inline]
+    pub fn f0(&self) -> Vec3 {
+        Vec3::splat(dielectric(self.base_ior)).lerp(self.albedo, self.metallic)
+    }
+
+    /// Solid-angle density for a reflected direction under GGX visible normal
+    /// sampling of the base lobe. Directions point away from the surface.
+    #[inline]
+    pub fn specular_pdf(&self, normal: Vec3, view: Vec3, light: Vec3) -> f32 {
+        let nv = normal.dot(view);
+        if nv <= 0.0 || normal.dot(light) <= 0.0 {
+            return 0.0;
+        }
+        let half = (view + light).normalize_or_zero();
+        let nh = normal.dot(half).clamp(0.0, 1.0);
+        if self.anisotropy == 0.0 {
+            let alpha = self.alpha();
+            return 0.5 * distribution(nh, alpha) * visibility(nv, alpha);
+        }
+        let lobe = Elliptic::new(self, normal);
+        0.5 * lobe.distribution(half, nh) * lobe.visibility(view, nv)
+    }
+
+    /// Reflection BRDF excluding the incident cosine and emission. All
+    /// directions are unit length and point away from the surface.
+    #[inline]
+    pub fn brdf(&self, normal: Vec3, view: Vec3, light: Vec3) -> Vec3 {
+        let nv = normal.dot(view);
+        let nl = normal.dot(light);
+        if nv <= 0.0 || nl <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let half = (view + light).normalize_or_zero();
+        let nh = normal.dot(half).clamp(0.0, 1.0);
+        let vh = view.dot(half).clamp(0.0, 1.0);
+        let edge = (1.0 - vh).powi(5);
+        let gloss = |alpha| distribution(nh, alpha) * visibility(nv, alpha) * visibility(nl, alpha);
+        let specular = if self.anisotropy == 0.0 {
+            gloss(self.alpha())
+        } else {
+            let lobe = Elliptic::new(self, normal);
+            lobe.distribution(half, nh) * lobe.visibility(view, nv) * lobe.visibility(light, nl)
+        };
+        let fresnel = self.f0().lerp(Vec3::ONE, edge);
+        let mut diffuse = (Vec3::ONE - fresnel) * self.albedo * ((1.0 - self.metallic) * FRAC_1_PI);
+        diffuse *= 1.0 - self.transmission;
+        if self.subsurface > 0.0 {
+            // Burley's local approximation to Hanrahan–Krueger scattering.
+            let grazing = self.roughness * vh * vh;
+            let scatter = |cosine: f32| 1.0 + (grazing - 1.0) * (1.0 - cosine).powi(5);
+            let factor =
+                1.25 * (scatter(nl) * scatter(nv) * ((nl + nv).max(1e-6).recip() - 0.5) + 0.5);
+            diffuse *= 1.0 + self.subsurface * (factor - 1.0);
+        }
+        let base = diffuse + fresnel * specular;
+        if self.clearcoat <= 0.0 {
+            return base;
+        }
+        let coat = self.clearcoat * (edge + dielectric(self.coat_ior) * (1.0 - edge));
+        base.lerp(Vec3::splat(gloss(slope(self.coat_roughness))), coat)
+    }
+}
+
+// Smith G1 divided by twice the cosine. Cancelling the numerator
+// analytically keeps the response finite as either direction grazes.
+#[inline]
+fn visibility(cosine: f32, alpha: f32) -> f32 {
+    let c2 = cosine * cosine;
+    (cosine + (c2 + alpha * alpha * (1.0 - c2)).sqrt()).recip()
+}
+
+#[inline]
+fn distribution(nh: f32, alpha: f32) -> f32 {
+    let h2 = nh * nh;
+    FRAC_1_PI * (alpha / ((1.0 - h2) + h2 * alpha * alpha)).powi(2)
+}
+
+struct Elliptic {
+    x: Vec3,
+    y: Vec3,
+    slopes: Vec2,
+}
+
+impl Elliptic {
+    #[inline]
+    fn new(m: &Material, normal: Vec3) -> Self {
+        let (x, y) = m.basis(normal);
+        Self {
+            x,
+            y,
+            slopes: m.slopes(),
+        }
+    }
+    #[inline]
+    fn projection(&self, dir: Vec3) -> Vec2 {
+        Vec2::new(self.x.dot(dir), self.y.dot(dir))
+    }
+    #[inline]
+    fn distribution(&self, half: Vec3, nh: f32) -> f32 {
+        let h = self.projection(half) / self.slopes;
+        let d = h.length_squared() + nh * nh;
+        FRAC_1_PI / (self.slopes.x * self.slopes.y * d * d)
+    }
+    #[inline]
+    fn visibility(&self, dir: Vec3, cosine: f32) -> f32 {
+        let v = self.projection(dir) * self.slopes;
+        (cosine + (v.length_squared() + cosine * cosine).sqrt()).recip()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_are_valid_and_extended_inputs_are_checked() {
+        let blue = Vec3::new(0.05, 0.21, 0.63);
+        for mat in [
+            Material::glass(),
+            Material::steel(),
+            Material::anodized(blue),
+            Material::plastic(blue),
+            Material::rubber(),
+            Material::brushed_aluminum(),
+            Material::copper(),
+        ] {
+            assert!(mat.is_valid());
+            assert!(mat.brdf(Vec3::Y, Vec3::Y, Vec3::Y).is_finite());
+        }
+        let base = Material::default();
+        for mat in [
+            Material {
+                tangent: Vec3::ZERO,
+                ..base
+            },
+            Material {
+                transmission: -0.1,
+                ..base
+            },
+            Material {
+                subsurface: 1.01,
+                ..base
+            },
+            Material {
+                absorption: -Vec3::Z,
+                ..base
+            },
+            Material {
+                scattering: -0.1,
+                ..base
+            },
+            Material {
+                phase_g: 1.0,
+                ..base
+            },
+            Material {
+                phase_g: -1.0,
+                ..base
+            },
+            Material {
+                anisotropy: f32::NAN,
+                ..base
+            },
+        ] {
+            assert!(!mat.is_valid());
+        }
+    }
+
+    #[test]
+    fn glass_attenuates_per_unit_and_has_no_diffuse_lobe() {
+        let clear = Material::glass();
+        let tinted = Material {
+            absorption: Vec3::new(0.5, 0.2, 0.0),
+            ..clear
+        };
+        assert_eq!(tinted.transmittance(0.0), Vec3::ONE);
+        let step = tinted.transmittance(1.0);
+        assert!(tinted.transmittance(2.0).abs_diff_eq(step * step, 1e-6));
+        assert!(step.x < step.y && step.y < step.z && step.z == 1.0);
+        let black = Material {
+            albedo: Vec3::ZERO,
+            ..clear
+        };
+        let l = Vec3::new(1.0, 1.0, 0.0).normalize();
+        assert_eq!(
+            clear.brdf(Vec3::Y, Vec3::Y, l),
+            black.brdf(Vec3::Y, Vec3::Y, l)
+        );
+    }
+
+    #[test]
+    fn signed_stretch_rotates_both_highlights_and_density() {
+        let m = Material::brushed_aluminum();
+        let swapped = Material {
+            anisotropy: -m.anisotropy,
+            ..m
+        };
+        let n = Vec3::Z;
+        let x = (n + 0.35 * Vec3::X).normalize();
+        let y = (n + 0.35 * Vec3::Y).normalize();
+        assert!(m.brdf(n, n, x).x > m.brdf(n, n, y).x);
+        assert!(m.brdf(n, n, x).abs_diff_eq(swapped.brdf(n, n, y), 1e-5));
+        assert_eq!(m.specular_pdf(n, n, x), swapped.specular_pdf(n, n, y));
+        assert!(m.specular_pdf(n, n, x) > m.specular_pdf(n, n, y));
+        let (u, v) = m.basis(Vec3::X);
+        assert!(u.cross(v).abs_diff_eq(Vec3::X, 1e-6));
+    }
+
+    #[test]
+    fn local_scattering_changes_diffuse_and_preserves_reciprocity() {
+        let mat = Material::plastic(Vec3::splat(0.75));
+        let wax = Material {
+            subsurface: 1.0,
+            ..mat
+        };
+        let l = Vec3::new(1.0, 0.0, 0.3).normalize();
+        let v = Vec3::new(0.0, 1.0, 0.6).normalize();
+        let n = Vec3::Z;
+        assert!((mat.brdf(n, v, l) - wax.brdf(n, v, l)).length() > 0.01);
+        assert!(wax.brdf(n, v, l).abs_diff_eq(wax.brdf(n, l, v), 1e-5));
+    }
+}

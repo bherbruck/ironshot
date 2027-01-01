@@ -1,26 +1,40 @@
-//! Deterministic CPU path tracing for opaque scenes.
+//! CPU path tracing with indexed Sobol sampling and reusable acceleration.
 //!
-//! This subset of Bloodshot's reference renderer supports hard directional
-//! shadows, emissive geometry, indirect diffuse and glossy light, thin-lens
-//! depth of field and center-ray picking. Use [PathTracer::prepare] once
-//! for camera animation over a fixed assembly.
+//! [PathTracer::prepare] shares a scene across camera views. For animation
+//! that moves parts, use [PathTracer::prepare_cached] with a persistent [Bvh].
+//! All sample accumulation takes place before exposure and tone mapping.
+//!
+//! The path tracer combines anisotropic GGX sampling with direct samples
+//! of rectangular lights and HDR environments. Light cards are visible in
+//! reflections and do not block other sources. Camera misses use the backdrop.
+//!
+//! For glass and participating media use closed, consistently wound shells.
+//! Set [Material::transmission](crate::Material::transmission) to one,
+//! define absorption and scattering in inverse scene units, and increase
+//! [PathTracer::bounces] to cover every crossed interface and volume event.
+//! The medium stack assumes nested solids. It does not resolve overlapping
+//! boundaries or explicitly connect refracted caustics to directional lights.
 
 mod bvh;
+mod dielectric;
 mod sampling;
+mod transport;
 
 use crate::{Camera, Frame, Scene};
-use bvh::{Bvh, Hit, Ray};
+use bvh::Ray;
+pub use bvh::{Bvh, BvhStats};
 use glam::{Vec2, Vec3};
-use rayon::prelude::*;
-use sampling::{Sample, scatter};
+use rayon::{iter::Either, prelude::*};
+use sampling::Sample;
+use std::{borrow::Cow, ops::Range};
 
-/// One pixel stays on a single worker for its entire accumulation.
+/// Render a fixed number of paths, or a maximum when using adaptive sampling.
 #[derive(Debug, Clone, Copy)]
 pub struct PathTracer {
     /// Paths per pixel. Zero is treated as one.
     pub samples: u32,
-    /// Number of indirect scattering events. Zero computes direct lighting
-    /// and uses the same ambient approximation as the rasterizer.
+    /// Number of scattering events following the primary surface.
+    /// Zero uses direct lighting and a filtered studio approximation.
     pub bounces: u32,
     /// Change to decorrelate noise across repeated exposures.
     pub seed: u32,
@@ -36,12 +50,66 @@ impl Default for PathTracer {
     }
 }
 
+/// Stop sampling a pixel once every linear RGB channel has a sufficiently
+/// small standard error. This variance estimate is a convergence heuristic
+/// for stratified samples, not a statistical confidence guarantee.
+#[derive(Clone, Copy, Debug)]
+pub struct AdaptiveSampling {
+    /// First convergence check, clamped to at least two samples.
+    pub min_samples: u32,
+    /// Error budget proportional to each channel's running mean.
+    pub relative_error: f32,
+    /// Additional tolerance in scene-linear radiance, including near black.
+    pub absolute_error: f32,
+}
+
+impl Default for AdaptiveSampling {
+    fn default() -> Self {
+        Self {
+            min_samples: 8,
+            relative_error: 0.03,
+            absolute_error: 0.001,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Moments {
+    mean: Vec3,
+    m2: Vec3,
+}
+
+impl Moments {
+    fn converged(&mut self, sample: Vec3, count: u32, options: AdaptiveSampling) -> bool {
+        let n = count as f32;
+        let delta = sample - self.mean;
+        self.mean += delta / n;
+        self.m2 += delta * (sample - self.mean);
+        if count < options.min_samples.max(2) {
+            return false;
+        }
+        let tolerance = self.mean.abs() * options.relative_error.max(0.0)
+            + Vec3::splat(options.absolute_error.max(0.0));
+        self.m2.cmple(tolerance * tolerance * (n * (n - 1.0))).all()
+    }
+}
+
 impl PathTracer {
     /// Index a validated scene once. The borrow prevents stale geometry.
     pub fn prepare<'s>(&self, scene: &'s Scene) -> PreparedScene<'s> {
         PreparedScene {
             scene,
-            bvh: Bvh::new(scene),
+            bvh: Cow::Owned(Bvh::new(scene)),
+            settings: *self,
+        }
+    }
+
+    /// Refresh the acceleration structure while retaining unchanged mesh data.
+    pub fn prepare_cached<'s>(&self, scene: &'s Scene, bvh: &'s mut Bvh) -> PreparedScene<'s> {
+        bvh.update(scene);
+        PreparedScene {
+            scene,
+            bvh: Cow::Borrowed(bvh),
             settings: *self,
         }
     }
@@ -50,67 +118,168 @@ impl PathTracer {
     pub fn render(&mut self, scene: &Scene, camera: &Camera, frame: &mut Frame) {
         self.prepare(scene).render(camera, frame)
     }
+
+    /// Return the total number of paths traced across the entire image.
+    pub fn render_adaptive(
+        &self,
+        scene: &Scene,
+        camera: &Camera,
+        frame: &mut Frame,
+        adaptive: AdaptiveSampling,
+    ) -> u64 {
+        self.prepare(scene).render_adaptive(camera, frame, adaptive)
+    }
 }
 
-/// A static scene and reusable world-space bounding volume hierarchy.
+/// A static scene and reusable acceleration structure.
 pub struct PreparedScene<'s> {
     scene: &'s Scene,
-    bvh: Bvh,
+    bvh: Cow<'s, Bvh>,
     settings: PathTracer,
 }
 
-impl PreparedScene<'_> {
-    /// Render from a new camera without rebuilding the index. IDs and depths
-    /// always refer to the unjittered pinhole ray through the pixel center.
+/// Progressive accumulation tied to a fixed scene, camera and output size.
+pub struct Progressive<'a, 's> {
+    prepared: &'a PreparedScene<'s>,
+    camera: Camera,
+    width: usize,
+    sums: Vec<Vec3>,
+    count: u32,
+}
+
+impl Progressive<'_, '_> {
+    /// Accumulate up to `samples` additional paths per pixel and return the
+    /// cumulative count. Batch boundaries leave sample order unchanged.
+    ///
+    /// # Panics
+    /// The frame must have the original dimensions.
+    pub fn advance(&mut self, frame: &mut Frame, samples: u32) -> u32 {
+        assert_eq!(
+            (frame.width, frame.ids.len()),
+            (self.width, self.sums.len())
+        );
+        let end = self
+            .count
+            .saturating_add(samples)
+            .min(self.prepared.settings.samples.max(1));
+        if end > self.count {
+            self.prepared.integrate(
+                &self.camera,
+                frame,
+                self.count..end,
+                None,
+                Some(&mut self.sums),
+            );
+            self.count = end;
+        }
+        self.count
+    }
+}
+
+impl<'s> PreparedScene<'s> {
+    /// Start an independent, initially empty accumulation for this view.
+    pub fn progressive(&self, camera: &Camera, frame: &Frame) -> Progressive<'_, 's> {
+        Progressive {
+            prepared: self,
+            camera: *camera,
+            width: frame.width,
+            sums: vec![Vec3::ZERO; frame.ids.len()],
+            count: 0,
+        }
+    }
+
+    /// Render a camera view. IDs and depths always come from the center ray
+    /// through the pinhole, even when depth of field is enabled.
     pub fn render(&self, camera: &Camera, frame: &mut Frame) {
+        self.integrate(camera, frame, 0..self.settings.samples.max(1), None, None);
+    }
+
+    /// Render until each pixel meets the error budget or exhausts its samples.
+    /// Returns the total number of paths traced.
+    pub fn render_adaptive(
+        &self,
+        camera: &Camera,
+        frame: &mut Frame,
+        adaptive: AdaptiveSampling,
+    ) -> u64 {
+        self.integrate(
+            camera,
+            frame,
+            0..self.settings.samples.max(1),
+            Some(adaptive),
+            None,
+        )
+    }
+
+    fn integrate(
+        &self,
+        camera: &Camera,
+        frame: &mut Frame,
+        range: Range<u32>,
+        adaptive: Option<AdaptiveSampling>,
+        previous: Option<&mut [Vec3]>,
+    ) -> u64 {
         let width = frame.width;
-        let aspect = width as f32 / frame.height as f32;
+        let aspect = frame.aspect();
         let vp = camera.view_projection(aspect);
         let rays = camera.rays(aspect);
         let forward = camera.forward();
-        let samples = self.settings.samples.max(1);
         let scale = Vec2::new(2.0 / width as f32, -2.0 / frame.height as f32);
-        let pixels = frame
-            .rgba
-            .par_chunks_exact_mut(4)
-            .zip(frame.ids.par_iter_mut())
-            .zip(frame.depth.par_iter_mut())
-            .zip(frame.faces.par_iter_mut())
-            .enumerate();
-        let render_pixel =
-            |pixel: usize, rgba: &mut [u8], id: &mut u32, depth: &mut f32, face: &mut u32| {
+        let clip = |dir: Vec3| {
+            let f = forward.dot(dir);
+            (camera.near / f, camera.far / f)
+        };
+        let size = frame.ids.len();
+        let linear = if frame.linear.is_empty() {
+            None
+        } else {
+            Some(frame.linear.as_mut_slice())
+        };
+        // Each worker owns a complete pixel. Only integer path counts are
+        // reduced across workers, keeping floating-point results deterministic.
+        (
+            frame.rgba.par_chunks_exact_mut(4),
+            frame.ids.par_iter_mut(),
+            frame.depth.par_iter_mut(),
+            frame.faces.par_iter_mut(),
+            optional_plane(linear, size),
+            optional_plane(previous, size),
+        )
+            .into_par_iter()
+            .enumerate()
+            .map(|(pixel, (rgba, id, depth, face, linear, prior))| {
                 let corner = Vec2::new((pixel % width) as f32, (pixel / width) as f32) * scale
                     + Vec2::new(-1.0, 1.0);
                 let (origin, direction) = rays.ray(corner + scale * 0.5);
                 let center = Ray::new(origin, direction);
-                let clip = |dir: Vec3| {
-                    let f = forward.dot(dir);
-                    (camera.near / f, camera.far / f)
-                };
                 let (near, far) = clip(direction);
                 let hit = self.bvh.intersect(&center, near, far, false);
-                *face = hit
-                    .as_ref()
-                    .map_or(0, |h| self.scene.instances[h.instance].mesh.face(h.face));
-                (*id, *depth) = match &hit {
-                    Some(h) => (
-                        self.scene.instances[h.instance].id,
-                        vp.project_point3(origin + direction * h.distance)
-                            .z
-                            .clamp(0.0, 1.0),
-                    ),
-                    None => (0, f32::INFINITY),
+                (*id, *face, *depth) = match &hit {
+                    Some(h) => {
+                        let inst = &self.scene.instances[h.instance];
+                        (
+                            inst.id,
+                            inst.mesh.face(h.face),
+                            vp.project_point3(origin + direction * h.distance)
+                                .z
+                                .clamp(0.0, 1.0),
+                        )
+                    }
+                    None => (0, 0, f32::INFINITY),
                 };
-                let linear = if samples == 1 && camera.lens_radius == 0.0 {
-                    self.path(center, hit, Sample::new(pixel, self.settings.seed, 0))
+                let mut sum = prior.as_deref().copied().unwrap_or_default();
+                let mut count = range.start;
+                if self.settings.samples <= 1 && camera.lens_radius == 0.0 {
+                    sum = self.path(center, hit, Sample::new(pixel, self.settings.seed, 0));
+                    count = 1;
                 } else {
-                    let mut sum = Vec3::ZERO;
-                    for i in 0..samples {
+                    let mut moments = Moments::default();
+                    for i in range.clone() {
                         let sample = Sample::new(pixel, self.settings.seed, i);
-                        let jitter = if samples == 1 {
+                        let jitter = if self.settings.samples <= 1 {
                             Vec2::splat(0.5)
                         } else {
-                            Vec2::new(sample.draw(0), sample.draw(1))
+                            sample.pair(0)
                         };
                         let disk = if camera.lens_radius > 0.0 {
                             sample.disk(2)
@@ -121,85 +290,36 @@ impl PreparedScene<'_> {
                         let ray = Ray::new(o, d);
                         let (near, far) = clip(d);
                         let primary = self.bvh.intersect(&ray, near, far, false);
-                        sum += self.path(ray, primary, sample);
+                        let value = self.path(ray, primary, sample);
+                        sum += value;
+                        count += 1;
+                        if adaptive.is_some_and(|options| moments.converged(value, count, options))
+                        {
+                            break;
+                        }
                     }
-                    sum / samples as f32
-                };
-                rgba.copy_from_slice(&self.scene.lighting.rgba(linear));
-                linear
-            };
-        if frame.linear.is_empty() {
-            pixels.for_each(|(pixel, (((rgba, id), depth), face))| {
-                render_pixel(pixel, rgba, id, depth, face);
-            });
-        } else {
-            pixels.zip(frame.linear.par_iter_mut()).for_each(
-                |((pixel, (((rgba, id), depth), face)), linear)| {
-                    *linear = render_pixel(pixel, rgba, id, depth, face);
-                },
-            );
-        }
+                }
+                if let Some(s) = prior {
+                    *s = sum;
+                }
+                let color = sum / count as f32;
+                if let Some(out) = linear {
+                    *out = color;
+                }
+                rgba.copy_from_slice(&self.scene.lighting.rgba(color));
+                u64::from(count - range.start)
+            })
+            .sum()
     }
+}
 
-    fn path(&self, mut ray: Ray, mut next: Option<Hit>, sample: Sample) -> Vec3 {
-        let lighting = &self.scene.lighting;
-        let mut weight = Vec3::ONE;
-        let mut sum = Vec3::ZERO;
-        for depth in 0..=self.settings.bounces {
-            let Some(hit) = next else {
-                let sky = if depth == 0 {
-                    lighting.background
-                } else {
-                    lighting.environment(ray.direction)
-                };
-                return sum + weight * sky;
-            };
-            let mat = &self.scene.instances[hit.instance].material;
-            let view = -ray.direction;
-            let n = self.bvh.smooth_normal(self.scene, &hit, view);
-            let p = ray.origin + hit.distance * ray.direction;
-            // Offset along the geometric normal, not the smoothed shading normal.
-            let epsilon = (p.abs().max_element() + hit.distance).max(1e-3) * 8.0 * f32::EPSILON;
-            let origin = p + hit.normal * epsilon;
-            sum += weight * mat.emission;
-            for light in &lighting.lights {
-                let l = light.direction;
-                let cosine = n.dot(l);
-                if cosine <= 0.0 || hit.normal.dot(l) <= 0.0 {
-                    continue;
-                }
-                if self
-                    .bvh
-                    .intersect(&Ray::new(origin, l), 0.0, f32::INFINITY, true)
-                    .is_none()
-                {
-                    sum += weight * mat.brdf(n, view, l) * light.radiance * cosine;
-                }
-            }
-            if depth == self.settings.bounces {
-                // Approximate the untraced environment at the last surface.
-                sum += weight * lighting.indirect(mat, n, view);
-                break;
-            }
-            let dim = depth as usize * 12 + 8;
-            let Some((dir, factor)) = scatter(mat, n, view, sample, dim) else {
-                break;
-            };
-            if dir.dot(hit.normal) <= 0.0 {
-                break;
-            }
-            weight *= factor;
-            if depth >= 2 {
-                let survival = weight.max_element().clamp(0.05, 0.95);
-                if sample.draw(dim + 3) >= survival {
-                    break;
-                }
-                weight /= survival;
-            }
-            ray = Ray::new(origin, dir);
-            next = self.bvh.intersect(&ray, 0.0, f32::INFINITY, false);
-        }
-        sum
+fn optional_plane(
+    data: Option<&mut [Vec3]>,
+    size: usize,
+) -> impl IndexedParallelIterator<Item = Option<&mut Vec3>> {
+    match data {
+        Some(plane) => Either::Left(plane.par_iter_mut().map(Some)),
+        None => Either::Right((0..size).into_par_iter().map(|_| None)),
     }
 }
 

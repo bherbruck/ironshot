@@ -1,6 +1,7 @@
 //! Shared scene evaluation for the browser GPU surface and Canvas2D fallback.
 #[cfg(target_arch = "wasm32")]
 mod bindings;
+mod look;
 mod model;
 mod planetary;
 #[cfg(target_arch = "wasm32")]
@@ -15,18 +16,34 @@ enum Source {
     Bearing,
     Planetary,
     Model,
+    Animated(Box<crate::import::Motion>, Vec3, Vec3),
 }
 
 struct Shot {
     scene: Scene,
+    original: Scene,
+    environment: Option<crate::shading::Hdri>,
     source: Source,
 }
 
 impl Shot {
+    fn new(scene: Scene, source: Source) -> Self {
+        // Geometry is Arc-backed. Restoring a look never requires reimporting a mesh.
+        Self {
+            original: scene.clone(),
+            scene,
+            environment: None,
+            source,
+        }
+    }
     fn sample(&mut self, phase: f32, view: View) -> Camera {
-        match self.source {
+        let mut camera = match &self.source {
             Source::Bearing => view::pose(&mut self.scene, true, phase, view),
-            Source::Model => view::pose(&mut self.scene, false, phase, view),
+            Source::Model => view::pose(&mut self.original, false, phase, view),
+            Source::Animated(clip, lo, hi) => {
+                clip.pose(&mut self.scene, phase * clip.duration());
+                view::adjust(Camera::fit(*lo, *hi, view.aspect), view)
+            }
             Source::Planetary => {
                 planetary::animate(&mut self.scene, phase);
                 let height = 8.8 / view.aspect.min(1.);
@@ -41,26 +58,40 @@ impl Shot {
                 };
                 view::adjust(camera, view)
             }
+        };
+        if let Some(floor) = self.scene.instances.get_mut(self.original.instances.len()) {
+            floor.visible = if camera.is_orthographic() {
+                camera.forward().y < 0.
+            } else {
+                camera.eye.y > floor.transform.w_axis.y
+            };
+            if floor.visible {
+                camera.far = camera
+                    .far
+                    .max(camera.eye.distance(camera.target) + floor.transform.x_axis.x);
+            }
         }
+        camera
     }
     fn example(name: &str) -> Result<Self, String> {
         match name {
-            "bearing" => Ok(Self {
-                scene: demo::scene().map_err(|e| e.to_string())?,
-                source: Source::Bearing,
-            }),
-            "planetary" => Ok(Self {
-                scene: planetary::scene()?,
-                source: Source::Planetary,
-            }),
+            "bearing" => Ok(Self::new(
+                demo::scene().map_err(|e| e.to_string())?,
+                Source::Bearing,
+            )),
+            "planetary" => Ok(Self::new(planetary::scene()?, Source::Planetary)),
             _ => Err("Unknown sample scene".into()),
         }
     }
     fn open(name: &str, bytes: &[u8]) -> Result<Self, String> {
-        Ok(Self {
-            scene: model::load(name, bytes)?,
-            source: Source::Model,
-        })
+        let (scene, motion) = model::open(name, bytes)?;
+        let source = if let Some(clip) = motion {
+            let (lo, hi) = clip.sampled_bounds(&scene).ok_or("Empty animation")?;
+            Source::Animated(Box::new(clip), lo, hi)
+        } else {
+            Source::Model
+        };
+        Ok(Self::new(scene, source))
     }
 }
 

@@ -5,6 +5,7 @@ pub(super) struct Vertex {
     pub clip: Vec4,
     pub world: Vec3,
     pub normal: Vec3,
+    pub barycentric: Vec3,
 }
 
 impl Vertex {
@@ -32,6 +33,7 @@ impl Vertex {
             clip: self.clip.lerp(other.clip, t),
             world: self.world.lerp(other.world, t),
             normal: self.normal.lerp(other.normal, t),
+            barycentric: self.barycentric.lerp(other.barycentric, t),
         }
     }
 }
@@ -47,6 +49,7 @@ pub(super) fn outside((lo, hi): (Vec3, Vec3), model: Mat4, vp: Mat4) -> bool {
                     clip: vp * world.extend(1.),
                     world,
                     normal: Vec3::ZERO,
+                    barycentric: Vec3::ZERO,
                 };
                 common &= corner.outcode();
                 if common == 0 {
@@ -128,6 +131,7 @@ mod tests {
             clip: world.extend(1.),
             world,
             normal: Vec3::Z,
+            barycentric: Vec3::ZERO,
         }
     }
 

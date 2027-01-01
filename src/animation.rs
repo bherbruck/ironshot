@@ -15,6 +15,7 @@
 
 mod ease;
 mod path;
+pub mod rig;
 #[cfg(test)]
 mod tests;
 mod time;

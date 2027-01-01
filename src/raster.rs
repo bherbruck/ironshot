@@ -41,7 +41,8 @@ struct Hit {
 }
 
 struct Triangle {
-    label: u32,
+    source: usize,
+    barycentric: Mat3,
     instance: usize,
     begin: [usize; 2],
     end: [usize; 2],
@@ -119,10 +120,27 @@ impl Rasterizer {
                         let tri = &self.triangles[hit.triangle];
                         let instance = &scene.instances[tri.instance];
                         let (normal, view) = tri.surface(hit.u, hit.v);
-                        let rgb = scene.lighting.shade(&instance.material, normal, view);
+                        let lighting = &scene.lighting;
+                        let rgb = if instance.textures.is_none() && lighting.areas.is_empty() {
+                            lighting.shade(&instance.material, normal, view)
+                        } else {
+                            let w = tri.barycentric * Vec3::new(1. - hit.u - hit.v, hit.u, hit.v);
+                            let w = w / w.element_sum();
+                            let (mat, n) = instance.surface(tri.source, w, normal);
+                            if lighting.areas.is_empty() {
+                                lighting.shade(&mat, n, view)
+                            } else {
+                                let points = instance.mesh.indices()[tri.source]
+                                    .map(|j| instance.mesh.positions()[j as usize]);
+                                let p = instance.transform.transform_point3(
+                                    Mat3::from_cols(points[0], points[1], points[2]) * w,
+                                );
+                                lighting.shade_at(&mat, p, n, view)
+                            }
+                        };
                         *color = scene.lighting.rgba(rgb);
                         ids[pixel] = instance.id;
-                        faces[pixel] = tri.label;
+                        faces[pixel] = instance.mesh.face(tri.source);
                         rgb
                     };
                     if let Some(output) = linear.get_mut(pixel) {
@@ -153,18 +171,20 @@ impl Rasterizer {
                 Vertex {
                     world,
                     normal,
+                    barycentric: Vec3::ZERO,
                     clip: vp * world.extend(1.),
                 }
             }));
         for (source, indices) in mesh.indices().iter().enumerate() {
-            let face = indices.map(|i| self.vertices[i as usize]);
+            let mut face = indices.map(|i| self.vertices[i as usize]);
+            for (vertex, weight) in face.iter_mut().zip([Vec3::X, Vec3::Y, Vec3::Z]) {
+                vertex.barycentric = weight;
+            }
             if !face.iter().all(|v| v.clip.is_finite()) {
                 continue;
             }
             clip(face, |vertices| {
-                if let Some(triangle) =
-                    Triangle::project(vertices, index, mesh.face(source), camera, size)
-                {
+                if let Some(triangle) = Triangle::project(vertices, index, source, camera, size) {
                     let first = triangle.begin[1] / ROWS;
                     let last = (triangle.end[1] - 1) / ROWS;
                     for band in &mut self.bands[first..=last] {
@@ -181,7 +201,7 @@ impl Triangle {
     fn project(
         mut face: [Vertex; 3],
         instance: usize,
-        label: u32,
+        source: usize,
         camera: &Camera,
         size: Vec2,
     ) -> Option<Self> {
@@ -249,7 +269,12 @@ impl Triangle {
         }
 
         Some(Self {
-            label,
+            source,
+            barycentric: Mat3::from_cols(
+                face[0].barycentric / face[0].clip.w,
+                face[1].barycentric / face[1].clip.w,
+                face[2].barycentric / face[2].clip.w,
+            ),
             instance,
             begin,
             end,

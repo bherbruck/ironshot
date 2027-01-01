@@ -20,9 +20,9 @@ fn draw(backend: &mut dyn Renderer, scene: &Scene, camera: &Camera,
 }
 ```
 
-Pass a `Rasterizer`, `PathTracer`, or, with the `gpu` feature, a `gpu::GpuRenderer::headless()?`. Headless initialization selects a high-performance adapter and reports failures to the caller. The CLI uses CPU rasterization unless you specify `--gpu` or `--trace N`. The latter performs path tracing on the CPU.
+Use `Rasterizer` or `PathTracer` directly on the CPU. The `gpu` feature adds `gpu::GpuRenderer::headless()?` for rasterization and `gpu::trace::GpuPathTracer::headless(32, 4)?` for 32 paths per pixel and four bounces. Headless initialization selects a high-performance adapter and reports failures to the caller. In the CLI, `--gpu` selects the device and `--trace N` selects the algorithm.
 
-The GPU uses a single staging buffer for color, half-float radiance, picking keys and depth. Budget 24 bytes per pixel plus row alignment for staging alone. Calling `render_frame` submits commands and waits for readback. This is useful for exports. An interactive viewport can stay on the GPU.
+The GPU rasterizer uses a single staging buffer for color, half-float radiance, picking keys and depth. Budget 24 bytes per pixel plus row alignment for staging alone. Calling `render_frame` submits commands and waits for readback. This is useful for exports. An interactive viewport can stay on the GPU.
 
 ## A host-owned GPU texture
 
@@ -44,6 +44,28 @@ fn record(renderer: &mut GpuRenderer, encoder: &mut wgpu::CommandEncoder,
 4. Access `picking_texture()` (RG32Uint instance and face), `depth_texture()` (Depth32Float), and `linear_texture()` (RGBA16Float) after encoding. Copy or consume those attachments before the next encode, which may reuse them. Each pass snapshots camera and object data, so multiple poses can share a command buffer.
 
 Only visible meshes remain resident. Instances holding the same `Arc<Mesh>` reuse the vertex buffer. Adjacent occurrences of one asset share a draw. Animated poses update the transform and material data. The pipeline expands triangles on initial upload to retain face labels and flat normals. Each triangle costs 84 bytes in GPU vertex storage.
+
+## Progressive tracing
+
+With the CPU tracer, keep one acceleration cache per animated scene. Repeated assets share a mesh tree. For rigid animation the upper tree can be refitted. Keep the prepared scene for as long as only the camera changes.
+
+```rust
+use ironshot::{Camera, Frame, PathTracer, Scene, trace::Bvh};
+
+fn refine(bvh: &mut Bvh, scene: &Scene, camera: &Camera, frame: &mut Frame) {
+    let tracer = PathTracer::default();
+    let prepared = tracer.prepare_cached(scene, bvh);
+    let mut passes = prepared.progressive(camera, frame);
+    for _ in 0..8 {
+        passes.advance(frame, 4);
+        // Present the latest frame here.
+    }
+}
+```
+
+For native GPU readback, call `GpuPathTracer::render_progressive` repeatedly. For a host renderer, construct the tracer with `from_device_async` and submit each `encode` in order. The tracer maintains one accumulation buffer per viewport. Changing the scene, camera, resolution, seed or bounce count resets the image. Call `reset` explicitly if you discard a recorded pass. The GPU backend builds a world-space tree on the CPU and reuses it across camera changes. It uses WGSL compute for traversal on both native and browser devices.
+
+[Studio examples and backend differences](studio.md) · [GPU tracer reference](../src/gpu/trace.rs)
 
 ## Another renderer
 

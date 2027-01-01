@@ -22,17 +22,25 @@ pub mod animation;
 pub mod cad;
 pub mod camera;
 pub mod demo;
+pub mod denoise;
+pub mod edit;
 mod exposure;
+mod film;
+pub use film::FilmError;
 mod frame;
 pub mod geometry;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "import")]
 pub mod import;
+pub mod post;
+pub mod product;
 pub mod raster;
 mod renderer;
 mod scene;
 pub mod shading;
+pub mod simulation;
+pub mod texture;
 pub mod trace;
 
 pub use camera::{Camera, Projection};

@@ -10,7 +10,13 @@ const MAX_VERTICES: usize = MAX_TRIANGLES * 3;
 const COMPLEX: &str =
     "Simplify the model to at most 500,000 triangles, 1,500,000 vertices and 8,192 parts.";
 
-pub(super) fn load(name: &str, bytes: &[u8]) -> Result<Scene, String> {
+#[cfg(test)]
+fn load(name: &str, bytes: &[u8]) -> Result<Scene, String> {
+    open(name, bytes).map(|(scene, _)| scene)
+}
+
+pub(super) fn open(name: &str, bytes: &[u8]) -> Result<(Scene, Option<import::Motion>), String> {
+    let mut motion = None;
     if bytes.is_empty() {
         return Err("The model file is empty.".into());
     }
@@ -23,8 +29,13 @@ pub(super) fn load(name: &str, bytes: &[u8]) -> Result<Scene, String> {
         .unwrap_or_default();
     let mut scene = match extension.as_str() {
         "glb" | "gltf" => {
-            check_gltf(bytes)?;
-            import::gltf_scene(bytes).map_err(|e| e.to_string())?
+            if check_gltf(bytes)? {
+                let (scene, clip) = import::gltf_animated(bytes, 0).map_err(|e| e.to_string())?;
+                motion = Some(clip);
+                scene
+            } else {
+                import::gltf_scene(bytes).map_err(|e| e.to_string())?
+            }
         }
         "obj" | "stl" => {
             let mesh = if extension == "obj" {
@@ -67,7 +78,7 @@ pub(super) fn load(name: &str, bytes: &[u8]) -> Result<Scene, String> {
     if !diagonal.is_finite() || diagonal == 0.0 {
         return Err("The model must have finite, nonzero dimensions.".into());
     }
-    Ok(scene)
+    Ok((scene, motion))
 }
 
 // OBJ expands every face corner into a vertex, even for repeated indices.
@@ -97,7 +108,7 @@ fn check_obj(text: &str) -> Result<(), String> {
 
 // Check expanded geometry before asking the shared importer to allocate it.
 // Count every declared node, including nodes outside the default scene.
-fn check_gltf(bytes: &[u8]) -> Result<(), String> {
+fn check_gltf(bytes: &[u8]) -> Result<bool, String> {
     use gltf::json::{Root, validation::Checked};
     let doc = if bytes.starts_with(b"glTF") {
         let word = bytes.get(8..12).ok_or("Incomplete GLB header.")?;
@@ -161,7 +172,22 @@ fn check_gltf(bytes: &[u8]) -> Result<(), String> {
             indices = indices.checked_sub(count(index.value())?).ok_or(COMPLEX)?;
         }
     }
-    Ok(())
+    // Repeated references to one accessor may expand into many decoded tracks.
+    if let Some(clip) = doc.animations.first() {
+        let mut entries = 1_000_000_u64;
+        for sampler in &clip.samplers {
+            for index in [sampler.input, sampler.output] {
+                let accessor = doc
+                    .accessors
+                    .get(index.value())
+                    .ok_or("Invalid animation accessor.")?;
+                entries = entries
+                    .checked_sub(accessor.count.0)
+                    .ok_or("Animation exceeds one million input and output values.")?;
+            }
+        }
+    }
+    Ok(!doc.animations.is_empty())
 }
 
 #[cfg(test)]
@@ -227,6 +253,37 @@ mod tests {
             assert_eq!(scene.instances[0].material.albedo, Vec3::X);
             assert!(scene.lighting.studio.is_some());
         }
+    }
+
+    #[test]
+    fn first_clip_moves_the_mesh_with_a_fixed_camera() {
+        let bin: Vec<_> = [
+            0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 4., 0., 0.,
+        ]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+        let json = JSON.replace("\"byteLength\":36", "\"byteLength\":68")
+            .replacen("\"byteLength\":68", &format!("\"byteLength\":68,\"uri\":\"data:application/octet-stream;base64,{}\"", STANDARD.encode(bin)), 1)
+            .replace(r#"}],
+        "materials""#, r#"},
+        {"bufferView":0,"byteOffset":36,"componentType":5126,"type":"SCALAR","count":2,"min":[0],"max":[1]},
+        {"bufferView":0,"byteOffset":44,"componentType":5126,"type":"VEC3","count":2}],
+        "animations":[{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2}]}],
+        "materials""#);
+        let mut shot = super::super::Shot::open("move.gltf", json.as_bytes()).unwrap();
+        let view = super::super::View {
+            aspect: 1.,
+            yaw: 0.,
+            pitch: 0.,
+            zoom: 1.,
+            ortho: false,
+        };
+        let camera = shot.sample(0., view);
+        assert_eq!(shot.sample(0.5, view), camera);
+        assert_eq!(shot.scene.instances[0].transform.w_axis.x, 2.);
+        shot.sample(0., view);
+        assert_eq!(shot.scene.instances[0].transform.w_axis.x, 0.);
     }
 
     #[test]

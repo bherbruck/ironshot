@@ -18,3 +18,9 @@ file "$tmp/test.png" | grep -F 'PNG image data, 128 x 72'
 printf 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' > "$tmp/model.obj"
 render model.obj --frames 4 -o turntable.gif
 file "$tmp/turntable.gif" | grep -F 'GIF image data' | grep -F '128 x 72'
+render --trace 4 --studio strip --denoise --transparent -o plate.exr
+test -s "$tmp/plate.exr"
+render --frames 3 --hevc -o test.mp4
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ffprobe "$image" \
+    -v error -select_streams v:0 -show_entries stream=codec_name,nb_frames \
+    -of csv=p=0 /data/test.mp4 | grep -Fx 'hevc,3'

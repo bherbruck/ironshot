@@ -1,11 +1,13 @@
 use super::{ImportError, Mesh};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 /// Read Wavefront OBJ geometry. Groups share one mesh, normals belong to
 /// corners, and convex n-gons are triangulated as a fan. Relative indices
-/// are resolved against the tables at the point the face occurs.
+/// are resolved against the tables at the point the face occurs. Texture
+/// coordinates are converted to a top-left origin. Missing corners use (0,0).
 pub fn obj(text: &str) -> Result<Mesh, ImportError> {
-    let (mut positions, mut normals, mut uv_count) = (Vec::new(), Vec::new(), 0);
+    let (mut positions, mut normals, mut texcoords) = (Vec::new(), Vec::new(), Vec::new());
+    let mut uvs = Vec::new();
     let (mut points, mut shading, mut triangles) = (Vec::new(), Vec::new(), Vec::new());
     let mut smooth = false;
     for (i, line) in text.lines().enumerate() {
@@ -27,9 +29,7 @@ pub fn obj(text: &str) -> Result<Mesh, ImportError> {
             Some("v") => positions.push(Vec3::new(number()?, number()?, number()?)),
             Some("vn") => normals.push(Vec3::new(number()?, number()?, number()?)),
             Some("vt") => {
-                number()?;
-                number()?;
-                uv_count += 1;
+                texcoords.push(Vec2::new(number()?, 1.0 - number()?));
             }
             Some("f") => {
                 let start = points.len();
@@ -38,7 +38,9 @@ pub fn obj(text: &str) -> Result<Mesh, ImportError> {
                     let p = index(parts.next().unwrap_or_default(), positions.len())
                         .ok_or_else(error)?;
                     if let Some(t) = parts.next().filter(|s| !s.is_empty()) {
-                        index(t, uv_count).ok_or_else(error)?;
+                        let uv = texcoords[index(t, texcoords.len()).ok_or_else(error)?];
+                        uvs.resize(points.len(), Vec2::ZERO);
+                        uvs.push(uv);
                     }
                     let n = if let Some(n) = parts.next().filter(|s| !s.is_empty()) {
                         smooth = true;
@@ -73,7 +75,11 @@ pub fn obj(text: &str) -> Result<Mesh, ImportError> {
             _ => {}
         }
     }
-    let mesh = Mesh::new(points, triangles)?;
+    let mut mesh = Mesh::new(points, triangles)?;
+    if !uvs.is_empty() {
+        uvs.resize(mesh.positions().len(), Vec2::ZERO);
+        mesh = mesh.with_uvs(uvs)?;
+    }
     if smooth {
         Ok(mesh.with_normals(shading)?)
     } else {

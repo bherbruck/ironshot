@@ -9,6 +9,10 @@
     backend = $("backend"),
     seek = $("seek");
   const loading = $("loading");
+  const trace = new IdleTrace();
+  const quality = $("quality");
+  let preferredSamples = quality.value;
+  const progress = $("progress");
   let engine,
     device,
     timeline,
@@ -26,6 +30,8 @@
     timer = setTimeout(() => ($("notice").hidden = true), 5400);
   }
   function queueDraw() {
+    trace.cancel();
+    progress.hidden = true;
     if (!raf) raf = requestAnimationFrame(render);
   }
   function render(now) {
@@ -48,6 +54,8 @@
   function failure(error) {
     console.error(error);
     toggle(false);
+    cancelAnimationFrame(raf);
+    raf = 0;
     notify("Could not draw this view. " + error);
   }
   function useBackend(kind) {
@@ -56,6 +64,60 @@
     gpu.hidden = kind !== "gpu";
     cpu.hidden = !gpu.hidden;
     document.body.dataset.backend = backend.value = kind;
+    quality.disabled = kind !== "gpu" || Boolean(device.trace_error());
+    quality.value = quality.disabled ? "0" : preferredSamples;
+    $("qualityHelp").textContent =
+      kind !== "gpu"
+        ? device && !backend.options[0].disabled
+          ? "Switch to WebGPU for path tracing."
+          : "Path tracing requires a WebGPU device."
+        : quality.disabled
+          ? "Path tracing is unavailable on this device."
+          : "Pause to refine. Export PNG saves the current sample count.";
+    if (kind === "gpu" && quality.disabled) console.warn("Path tracing", device.trace_error());
+    showGlassOption();
+  }
+  function showGlassOption() {
+    const enabled = !quality.disabled && Number(quality.value) > 0;
+    const finish = $("finish");
+    finish.querySelector('[value="glass"]').disabled = !enabled;
+    if (!enabled && finish.value === "glass") {
+      finish.value = "original";
+      applyLook();
+    }
+  }
+  function applyLook() {
+    $("degrees").value = $("angle").value + "°";
+    $("stops").value = Number($("ev").value).toFixed(1) + " EV";
+    try {
+      engine.look(
+        $("finish").value,
+        $("light").value,
+        Number($("ev").value),
+        Number($("angle").value),
+        $("floor").checked,
+      );
+      document.body.toggleAttribute(
+        "data-bright",
+        $("floor").checked || $("light").value !== "original" || Number($("ev").value) > 1,
+      );
+      queueDraw();
+    } catch (error) {
+      notify(error);
+    }
+  }
+  function reportSamples(samples, limit) {
+    progress.hidden = false;
+    progress.value =
+      samples === limit ? `Path traced · ${limit} spp` : `Tracing · ${samples} / ${limit} spp`;
+    progress.style.setProperty("--ratio", samples / limit);
+  }
+  function traceFailed(error) {
+    console.warn("Path tracing stopped", error);
+    quality.value = preferredSamples = "0";
+    showGlassOption();
+    notify("Switched to preview. " + error);
+    queueDraw();
   }
   function disableGpu() {
     backend.options[0].disabled = true;
@@ -65,7 +127,10 @@
     const w = Math.max(1, viewport.clientWidth),
       h = Math.max(1, viewport.clientHeight);
     // Cap the bitmap, not the logical viewport. Keep orbit math independent of density.
-    const cap = active === "gpu" ? 3200 : exporting ? 2048 : timeline.playing ? 850 : 1350;
+    const limit = quality.disabled ? 0 : Number(quality.value);
+    // GPU tracing also needs linear color, ray accumulation and picking buffers.
+    const cap =
+      active === "gpu" ? (limit ? 1800 : 3200) : exporting ? 2048 : timeline.playing ? 850 : 1350;
     const density = Math.min(
       devicePixelRatio * (active === "gpu" ? 1.35 : 1),
       cap / Math.max(w, h),
@@ -83,6 +148,14 @@
     if (active === "gpu") {
       try {
         device.draw(engine, width, height);
+        if (!timeline.playing && !exporting) {
+          trace.start(
+            limit,
+            () => device.refine(engine, width, height),
+            reportSamples,
+            traceFailed,
+          );
+        }
       } catch (error) {
         console.warn("WebGPU unavailable", error);
         disableGpu();
@@ -119,6 +192,12 @@
   function setup(name) {
     current = name;
     scene.value = name;
+    $("appearance").reset();
+    $("environment").disabled = true;
+    $("environment").textContent = "HDR panorama";
+    document.body.removeAttribute("data-bright");
+    $("degrees").value = "0°";
+    $("stops").value = "0.0 EV";
     timeline = new Timeline(name === "planetary" ? 288 : name === "bearing" ? 96 : 192, 24);
     timeline.setSpeed(Number($("speed").value), performance.now());
     seek.max = timeline.length - 1;
@@ -161,8 +240,13 @@
   }
   function save() {
     try {
-      toggle(false);
-      draw(true);
+      if (active === "gpu" && trace.samples > 0) {
+        // Present the existing accumulation again in the same task as toBlob.
+        device.snapshot(engine, gpu.width, gpu.height);
+      } else {
+        toggle(false);
+        draw(true);
+      }
       const canvas = active === "gpu" ? gpu : cpu;
       const filename =
         (current === "local" ? localModel.name.split(".").slice(0, -1).join(".") : current) +
@@ -204,6 +288,38 @@
     $("in").onclick = () => orbit.zoomBy(1.25);
     $("out").onclick = () => orbit.zoomBy(0.8);
     $("projection").onchange = queueDraw;
+    quality.onchange = () => {
+      preferredSamples = quality.value;
+      showGlassOption();
+      queueDraw();
+    };
+    $("appearance").oninput = applyLook;
+    $("loadHdr").onclick = () => $("hdrFile").click();
+    $("hdrFile").onchange = async (event) => {
+      const file = event.target.files[0];
+      event.target.value = "";
+      if (!file) return;
+      if (file.size > 16 * 1024 * 1024) return notify("Choose an HDR file no larger than 16 MiB.");
+      const shot = timeline;
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (shot !== timeline) return;
+        engine.environment(bytes);
+        $("environment").disabled = false;
+        $("environment").textContent = file.name;
+        $("light").value = "hdri";
+        applyLook();
+      } catch (error) {
+        notify(error);
+      }
+    };
+    $("restore").onclick = () => {
+      $("appearance").reset();
+      applyLook();
+    };
+    document.addEventListener("pointerdown", (event) => {
+      if (!$("studio").contains(event.target)) $("studio").open = false;
+    });
     backend.onchange = () => {
       useBackend(backend.value);
       queueDraw();
@@ -233,6 +349,12 @@
       }
     };
     window.addEventListener("keydown", (e) => {
+      if (e.code === "Escape" && $("studio").open) {
+        $("studio").open = false;
+        $("studio").querySelector("summary").focus();
+        return;
+      }
+      if ($("studio").contains(e.target)) return;
       if (e.target.matches("input,select") || e.altKey || e.metaKey || e.ctrlKey) return;
       switch (e.code) {
         case "Space":

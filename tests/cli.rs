@@ -64,5 +64,68 @@ fn sequence_seeking_gif_timing_and_model_input() {
         ],
     );
     assert!(dir.join("model.png").is_file());
+    render(
+        &dir,
+        &[
+            "--studio",
+            "strip",
+            "--trace",
+            "12",
+            "--adaptive",
+            "--bevel",
+            "0.02",
+            "--denoise",
+            "--transparent",
+            "--scale",
+            "2",
+            "-o",
+            "product.exr",
+        ],
+    );
+    let image = exr::prelude::read_first_flat_layer_from_file(dir.join("product.exr")).unwrap();
+    let channels = &image.layer_data.channel_data.list;
+    let channel = |name: &str| {
+        &channels
+            .iter()
+            .find(|c| c.name.to_string() == name)
+            .unwrap()
+            .sample_data
+    };
+    use exr::prelude::FlatSamples;
+    let FlatSamples::F32(a) = channel("A") else {
+        panic!("expected floating alpha")
+    };
+    assert!(a.contains(&0.) && a.contains(&1.) && a.iter().any(|x| *x > 0. && *x < 1.));
+    for name in ["R", "G", "B", "Depth.NDC"] {
+        assert!(matches!(channel(name), FlatSamples::F32(_)));
+    }
+    for name in ["Part.ID", "Face.ID"] {
+        assert!(matches!(channel(name), FlatSamples::U32(_)));
+    }
+    render(
+        &dir,
+        &[
+            "--studio",
+            "softbox",
+            "--trace",
+            "3",
+            "--temporal",
+            "--shutter",
+            "2",
+            "--vignette",
+            "0.4",
+            "--grain",
+            "0.01",
+            "--bloom",
+            "0.2",
+            "-o",
+            "graded.gif",
+        ],
+    );
+    assert!(
+        fs::read(dir.join("graded.gif"))
+            .unwrap()
+            .starts_with(b"GIF89a")
+    );
     fs::remove_dir_all(dir).unwrap();
 }

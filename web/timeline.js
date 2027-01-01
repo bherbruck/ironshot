@@ -79,3 +79,38 @@ class Timeline {
     return remainder < 0 ? remainder + this.#length : remainder;
   }
 }
+
+// Submit at most one new sample per display refresh, after controls settle.
+// Rendering owns GPU backpressure and returns the actual accumulated count.
+class IdleTrace {
+  samples = 0;
+  #timer = 0;
+  #raf = 0;
+
+  cancel() {
+    clearTimeout(this.#timer);
+    cancelAnimationFrame(this.#raf);
+    this.samples = 0;
+  }
+
+  start(limit, refine, report, failed) {
+    this.cancel();
+    if (!limit) return;
+    const tick = () => {
+      try {
+        const samples = refine();
+        if (samples !== this.samples) {
+          this.samples = samples;
+          report(samples, limit);
+        }
+        if (samples < limit) this.#raf = requestAnimationFrame(tick);
+      } catch (error) {
+        this.cancel();
+        failed(error);
+      }
+    };
+    this.#timer = setTimeout(() => {
+      this.#raf = requestAnimationFrame(tick);
+    }, 280);
+  }
+}

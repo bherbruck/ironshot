@@ -1,4 +1,7 @@
-use super::{Shot, View, surface::SurfaceRenderer};
+use super::{
+    Shot, View,
+    surface::{Pass, SurfaceRenderer},
+};
 use crate::{Camera, Frame, Rasterizer};
 use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::{HtmlCanvasElement, ImageData};
@@ -35,15 +38,32 @@ impl Player {
     }
 
     pub fn parts(&self) -> usize {
-        self.shot.scene.instances.len()
+        self.shot.original.instances.len()
+    }
+    pub fn environment(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        self.shot.load_environment(bytes)?;
+        Ok(())
     }
     pub fn triangles(&self) -> usize {
         self.shot
-            .scene
+            .original
             .instances
             .iter()
             .map(|i| i.mesh.indices().len())
             .sum()
+    }
+
+    /// Select a nondestructive whole-assembly material and lighting override.
+    pub fn look(
+        &mut self,
+        finish: &str,
+        studio: &str,
+        exposure: f32,
+        angle: f32,
+        floor: bool,
+    ) -> Result<(), JsValue> {
+        self.shot.look(finish, studio, exposure, angle, floor)?;
+        Ok(())
     }
 
     pub fn pose(
@@ -105,8 +125,35 @@ impl WebGpu {
         Ok(Self(SurfaceRenderer::new(canvas).await?))
     }
     pub fn draw(&mut self, player: &Player, width: u32, height: u32) -> Result<(), JsValue> {
-        self.0
-            .draw(&player.shot.scene, &player.camera, width, height)?;
+        self.0.draw(
+            &player.shot.scene,
+            &player.camera,
+            width,
+            height,
+            Pass::Preview,
+        )?;
+        Ok(())
+    }
+    pub fn trace_error(&self) -> Option<String> {
+        self.0.trace_error()
+    }
+    pub fn refine(&mut self, player: &Player, width: u32, height: u32) -> Result<u32, JsValue> {
+        Ok(self.0.draw(
+            &player.shot.scene,
+            &player.camera,
+            width,
+            height,
+            Pass::Refine,
+        )?)
+    }
+    pub fn snapshot(&mut self, player: &Player, width: u32, height: u32) -> Result<(), JsValue> {
+        self.0.draw(
+            &player.shot.scene,
+            &player.camera,
+            width,
+            height,
+            Pass::Snapshot,
+        )?;
         Ok(())
     }
 }

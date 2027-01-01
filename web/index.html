@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <title>Ironshot · 3D preview</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23111720'/%3E%3Cpath fill='%23ffad66' d='M7 6h18v4l-6 2v8l6 2v4H7v-4l6-2v-8l-6-2Z'/%3E%3C/svg%3E">
 <style>/* style */</style>
 </head>
 <body>
@@ -21,6 +22,7 @@
   <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
   <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
   <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="adjust" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></symbol>
 </svg>
 <header>
   <div class="brand">
@@ -38,6 +40,36 @@
     <svg class="chevron"><use href="#down"/></svg>
   </label>
   <span class="spacer"></span>
+  <details id="studio">
+    <summary aria-label="Studio settings" title="Material, lighting and render quality"><svg><use href="#adjust"/></svg><span>Studio</span></summary>
+    <div class="panel">
+      <label>Path tracing
+        <select id="quality" disabled>
+          <option value="0">Off</option><option value="32">32 samples</option><option value="128" selected>128 samples</option><option value="512">512 samples</option>
+        </select>
+      </label>
+      <p id="qualityHelp">Pause to refine the image with WebGPU.</p>
+      <form id="appearance">
+        <label>Material
+          <select id="finish">
+            <option value="original">As modeled</option><option value="aluminum">Brushed aluminum</option>
+            <option value="steel">Polished steel</option><option value="copper">Copper</option>
+            <option value="anodized">Anodized blue</option><option value="plastic">Vermilion ABS</option>
+            <option value="rubber">Rubber</option><option value="glass">Glass</option>
+          </select>
+        </label>
+        <label>Lighting
+          <select id="light"><option value="original">As modeled</option><option value="softbox">Softbox</option><option value="warm">Warm studio</option><option id="environment" value="hdri" disabled>HDR panorama</option></select>
+        </label>
+        <button id="loadHdr" type="button" title="Open a local Radiance HDR panorama">Load HDR lighting…</button>
+        <label>Rotation<input type="range" id="angle" min="-180" max="180" value="0"><output for="angle" id="degrees">0°</output></label>
+        <label>Exposure<input type="range" id="ev" min="-3" max="3" value="0" step=".1"><output for="ev" id="stops">0.0 EV</output></label>
+        <label>Ground plane<input type="checkbox" id="floor"></label>
+        <button type="button" id="restore">Restore scene settings</button>
+      </form>
+    </div>
+  </details>
+  <input type="file" id="hdrFile" accept=".hdr" hidden>
   <input id="file" type="file" hidden accept=".stl,.obj,.glb,.gltf">
   <button id="open" aria-label="Open model" title="Open a local GLB, glTF, OBJ or STL"><svg><use href="#folder"/></svg><span>Open model</span></button>
   <button id="export" aria-label="Export PNG" title="Save current frame as PNG"><svg><use href="#save"/></svg><span>Export PNG</span></button>
@@ -56,6 +88,7 @@
     </div>
   </div>
   <div class="hint">Drag to orbit <i></i> Scroll to zoom</div>
+  <output id="progress" hidden></output>
   <button id="fullscreen" aria-label="Toggle fullscreen" title="Fullscreen"><svg><use href="#expand"/></svg></button>
   <div id="loading" role="status">Loading renderer…</div>
   <div id="notice" role="alert" hidden></div>

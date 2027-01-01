@@ -4,7 +4,7 @@
 
 Download [ironshot.html](../dist/ironshot.html) using GitHub's download button and open the saved file in a browser. The page embeds Rust WebAssembly, shaders, controls and notices. It makes no network requests and needs no server. The two built-in scenes are generated at runtime.
 
-The viewer starts paused at the first frame. Use the scene menu to switch between the exploded thrust bearing and the planetary gear train. Open a local model for a turntable animation. Its bytes stay in the browser.
+The viewer starts paused at the first frame. Use the scene menu to switch between the exploded thrust bearing and the planetary gear train. Open a local model for a turntable animation. For animated glTF or GLB, the viewer plays the first transform clip with a fixed camera. Model data stays in the browser.
 
 | Control | Action |
 | --- | --- |
@@ -16,11 +16,16 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | R, double click or fit button | Reset view |
 | Projection | Perspective or orthographic |
 | Backend | Switch between available renderers |
+| Studio | Change materials, lighting, rotation, ground plane and exposure |
+| HDR | Load a local Radiance panorama, up to 16 MiB and 4,194,304 pixels |
+| Quality | Choose 32, 128 or 512 paths per pixel, or turn refinement off |
 | Export PNG | Save the current canvas image without the controls |
 
 The WebGPU path submits the same Rust preview pipeline and WGSL shaders as the desktop renderer. A fullscreen triangle transfers the color attachment to the browser surface. A separate Canvas2D surface uses the Rust CPU rasterizer compiled to Wasm when WebGPU is unavailable, initialization times out, or the device is lost. CPU playback uses a smaller image budget to keep interaction responsive. Browser playback samples absolute time and can skip frames on slower devices.
 
-The browser exposes raster previews and still export. Path tracing, GIF and sequence export remain available through the [native CLI](../README.md). The viewer accepts GLB, self-contained glTF, OBJ and STL with the same static geometry restrictions as the native importer. External glTF buffers are unavailable. Browser limits are 32 MiB, 500,000 triangles, 1,500,000 vertices and 8,192 placed primitives. The preflight checks count declared glTF placements, including unused nodes.
+On a supported WebGPU device the image starts refining after 280 ms of stillness. Moving the view or playing the animation returns to rasterization. GPU preview uses material factors. Texture detail, glass, area-light shadows and indirect reflections resolve during path tracing. Export PNG saves the current image, so wait for refinement to finish for a cleaner still. CPU fallback uses rasterization only. For GIF, EXR, movie or frame sequence export use the [native CLI](studio.md).
+
+The viewer accepts GLB, self-contained glTF, OBJ and STL with the same geometry restrictions as the native importer. Embed glTF buffers and images. The first clip can contain up to one million combined sampler input and output entries. Browser limits are 32 MiB, 500,000 triangles, 1,500,000 vertices and 8,192 placed primitives. The preflight checks count declared glTF placements, including unused nodes.
 
 ## Build the offline artifact
 
@@ -45,6 +50,8 @@ const gpu = await wasm_bindgen.WebGpu.attach(canvas);
 const [width, height] = [960, 540];
 player.pose(0.25, width / height, 0, 0, 1, false);
 gpu.draw(player, width, height);
+// After movement stops, repeat on subsequent animation frames to refine.
+if (!gpu.trace_error()) gpu.refine(player, width, height);
 // Release on teardown.
 gpu.free();
 player.free();

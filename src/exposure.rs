@@ -8,6 +8,7 @@ use rayon::prelude::*;
 pub struct Exposure {
     scratch: Frame,
     sums: Vec<Vec3>,
+    coverage: Vec<f32>,
     scale: usize,
 }
 
@@ -23,6 +24,7 @@ impl Exposure {
         Ok(Self {
             scratch,
             sums: vec![Vec3::ZERO; output.ids.len()],
+            coverage: vec![0.; output.ids.len()],
             scale: scale as usize,
         })
     }
@@ -56,6 +58,7 @@ impl Exposure {
         let Self {
             scratch,
             sums,
+            coverage,
             scale,
         } = self;
         let s = *scale;
@@ -66,24 +69,27 @@ impl Exposure {
         assert_ne!(samples.len(), 0);
         let center = samples.len() / 2;
         sums.fill(Vec3::ZERO);
+        coverage.fill(0.);
         for (k, (time, weight)) in samples.enumerate() {
             draw(time, scratch)?;
             let width = output.width;
             let gain = weight / (s * s) as f32;
             sums.par_iter_mut()
+                .zip(coverage.par_iter_mut())
                 .zip(output.ids.par_iter_mut())
                 .zip(output.depth.par_iter_mut())
                 .zip(output.faces.par_iter_mut())
                 .enumerate()
-                .for_each(|(i, (((sum, id), depth), face))| {
+                .for_each(|(i, ((((sum, alpha), id), depth), face))| {
                     let first = (i / width * scratch.width + i % width) * s;
                     let mut rgb = Vec3::ZERO;
                     for y in 0..s {
                         let start = first + y * scratch.width;
-                        rgb += scratch.linear[start..start + s]
-                            .iter()
-                            .copied()
-                            .sum::<Vec3>();
+                        for j in start..start + s {
+                            let a = f32::from(scratch.rgba[j * 4 + 3]) / 255.;
+                            *alpha += a * gain;
+                            rgb += scratch.linear[j] * a;
+                        }
                     }
                     *sum += rgb * gain;
                     if k == center {
@@ -94,6 +100,12 @@ impl Exposure {
                     }
                 });
         }
+        // Accumulate associated color, then unassociate before tone mapping.
+        for (rgb, &a) in sums.iter_mut().zip(coverage.iter()) {
+            if a > 0. && (a - 1.).abs() > 1e-5 {
+                *rgb /= a;
+            }
+        }
         if !output.linear.is_empty() {
             output.linear.copy_from_slice(sums)
         }
@@ -101,7 +113,11 @@ impl Exposure {
             .rgba
             .par_chunks_exact_mut(4)
             .zip(sums.par_iter())
-            .for_each(|(rgba, &rgb)| rgba.copy_from_slice(&lighting.rgba(rgb)));
+            .zip(coverage.par_iter())
+            .for_each(|((rgba, &rgb), &a)| {
+                rgba.copy_from_slice(&lighting.rgba(rgb));
+                rgba[3] = (a * 255.).round() as u8;
+            });
         Ok(())
     }
 }

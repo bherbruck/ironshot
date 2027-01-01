@@ -75,3 +75,79 @@ test("rate changes use the old speed up to the change instant", () => {
   t.tick(1750);
   assert.equal(t.frame, 87);
 });
+
+function idleFixture() {
+  const tasks = new Map();
+  let id = 0;
+  const enqueue = (callback) => {
+    tasks.set(++id, callback);
+    return id;
+  };
+  const cancel = (task) => tasks.delete(task);
+  const trace = runInNewContext(source + "\nnew IdleTrace()", {
+    setTimeout: enqueue,
+    clearTimeout: cancel,
+    requestAnimationFrame: enqueue,
+    cancelAnimationFrame: cancel,
+  });
+  const advance = () => {
+    assert.equal(tasks.size, 1);
+    const [[key, job]] = tasks;
+    tasks.delete(key);
+    job();
+  };
+  return { trace, tasks, advance };
+}
+
+test("refinement waits for idle, respects GPU backpressure, and stops at the sample limit", () => {
+  const { trace, tasks, advance } = idleFixture();
+  const samples = [1, 1, 2, 3];
+  const reports = [];
+  trace.start(
+    3,
+    () => samples.shift(),
+    (n) => reports.push(n),
+    assert.fail,
+  );
+  advance();
+  assert.equal(trace.samples, 0);
+  for (let i = 0; i < 4; i++) advance();
+  assert.equal(tasks.size, 0);
+  assert.deepEqual(reports, [1, 2, 3]);
+});
+
+test("movement cancels both pending and active refinement, and device errors stop the loop", () => {
+  const { trace, tasks, advance } = idleFixture();
+  trace.start(0, assert.fail, assert.fail, assert.fail);
+  assert.equal(tasks.size, 0);
+  trace.start(32, assert.fail, assert.fail, assert.fail);
+  trace.cancel();
+  assert.equal(tasks.size, 0);
+  trace.start(
+    32,
+    () => 1,
+    () => {},
+    assert.fail,
+  );
+  advance();
+  advance();
+  assert.equal(trace.samples, 1);
+  trace.cancel();
+  assert.equal(tasks.size, 0);
+  assert.equal(trace.samples, 0);
+  let message;
+  trace.start(
+    32,
+    () => {
+      throw Error("device lost");
+    },
+    assert.fail,
+    (error) => {
+      message = error.message;
+    },
+  );
+  advance();
+  advance();
+  assert.equal(message, "device lost");
+  assert.equal(tasks.size, 0);
+});

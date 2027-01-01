@@ -1,49 +1,17 @@
-//! Opaque studio surfaces and lights shared by the preview and transport renderers.
-//! All RGB quantities are linear Rec. 709 until [`Lighting::rgba`].
-//!
-//! This subset of Bloodshot's Material3D uses isotropic, single-scatter GGX with
-//! separable Smith masking (src/linux/trace/bsdf.c), Schlick Fresnel, Lambert
-//! diffuse and an optional dielectric top coat.
+//! Surface appearance and lights shared by the preview and path tracer.
+//! RGB values are linear Rec. 709 until [`Lighting::rgba`].
 
+mod environment;
 mod grade;
+mod material;
 mod studio;
+pub use environment::{AreaLight, Hdri, HdriError};
 pub use grade::{ToneMap, srgb};
+pub use material::Material;
 pub use studio::Studio;
 
-use glam::Vec3;
-use std::f32::consts::FRAC_1_PI;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Material {
-    /// RGB reflectance in [0, 1]. For a metal, the normal-incidence tint.
-    pub albedo: Vec3,
-    /// Perceptual roughness in [0, 1].
-    pub roughness: f32,
-    pub metallic: f32,
-    /// Radiance added independently of incident light.
-    pub emission: Vec3,
-    /// Refractive index of the dielectric fraction.
-    pub base_ior: f32,
-    /// Fraction of the surface covered by a dielectric coating.
-    pub clearcoat: f32,
-    pub coat_roughness: f32,
-    pub coat_ior: f32,
-}
-
-impl Default for Material {
-    fn default() -> Self {
-        Self {
-            albedo: Vec3::splat(0.5),
-            roughness: 0.55,
-            metallic: 0.0,
-            emission: Vec3::ZERO,
-            base_ior: 1.5,
-            clearcoat: 0.0,
-            coat_roughness: 0.187,
-            coat_ior: 1.5,
-        }
-    }
-}
+use glam::{Vec2, Vec3};
+use std::sync::Arc;
 
 fn radiance_valid(rgb: Vec3) -> bool {
     rgb.is_finite() && rgb.min_element() >= 0.0
@@ -57,98 +25,6 @@ fn dielectric(ior: f32) -> f32 {
 #[inline]
 fn slope(roughness: f32) -> f32 {
     roughness.powi(2).max(0.001)
-}
-
-// Smith G1 divided by twice the cosine. Cancelling the numerator
-// analytically keeps the response finite as either direction grazes.
-#[inline]
-fn visibility(cosine: f32, alpha: f32) -> f32 {
-    let c2 = cosine * cosine;
-    (cosine + (c2 + alpha * alpha * (1.0 - c2)).sqrt()).recip()
-}
-
-#[inline]
-fn distribution(nh: f32, alpha: f32) -> f32 {
-    let h2 = nh * nh;
-    // Preserve alpha squared at the specular peak even for a very small slope.
-    FRAC_1_PI * (alpha / ((1.0 - h2) + h2 * alpha * alpha)).powi(2)
-}
-
-impl Material {
-    /// Make a default dielectric from an 8-bit sRGB swatch.
-    pub fn srgb(rgb: [u8; 3]) -> Self {
-        Self {
-            albedo: srgb(rgb),
-            ..Self::default()
-        }
-    }
-
-    pub fn is_valid(&self) -> bool {
-        radiance_valid(self.albedo)
-            && self.albedo.max_element() <= 1.0
-            && radiance_valid(self.emission)
-            && [
-                self.metallic,
-                self.roughness,
-                self.clearcoat,
-                self.coat_roughness,
-            ]
-            .into_iter()
-            .all(|x| (0.0..=1.0).contains(&x))
-            && [self.base_ior, self.coat_ior]
-                .into_iter()
-                .all(|x| x.is_finite() && x >= 1.0)
-    }
-
-    /// GGX slope used for both evaluating and sampling the base lobe.
-    #[inline]
-    pub fn alpha(&self) -> f32 {
-        slope(self.roughness)
-    }
-
-    /// Reflectance at normal incidence.
-    #[inline]
-    pub fn f0(&self) -> Vec3 {
-        Vec3::splat(dielectric(self.base_ior)).lerp(self.albedo, self.metallic)
-    }
-
-    /// Solid-angle density for a reflected direction under GGX visible normal
-    /// sampling of the base lobe. Directions point away from the surface.
-    #[inline]
-    pub fn specular_pdf(&self, normal: Vec3, view: Vec3, light: Vec3) -> f32 {
-        let nv = normal.dot(view);
-        if nv <= 0.0 || normal.dot(light) <= 0.0 {
-            return 0.0;
-        }
-        let nh = normal
-            .dot((view + light).normalize_or_zero())
-            .clamp(0.0, 1.0);
-        let alpha = self.alpha();
-        0.5 * distribution(nh, alpha) * visibility(nv, alpha)
-    }
-
-    /// Reflection BRDF excluding the incident cosine and emission. All
-    /// directions are unit length and point away from the surface.
-    #[inline]
-    pub fn brdf(&self, normal: Vec3, view: Vec3, light: Vec3) -> Vec3 {
-        let nv = normal.dot(view);
-        let nl = normal.dot(light);
-        if nv <= 0.0 || nl <= 0.0 {
-            return Vec3::ZERO;
-        }
-        let half = (view + light).normalize_or_zero();
-        let nh = normal.dot(half).clamp(0.0, 1.0);
-        let edge = (1.0 - view.dot(half).clamp(0.0, 1.0)).powi(5);
-        let gloss = |alpha| distribution(nh, alpha) * visibility(nv, alpha) * visibility(nl, alpha);
-        let fresnel = self.f0().lerp(Vec3::ONE, edge);
-        let diffuse = (Vec3::ONE - fresnel) * self.albedo * ((1.0 - self.metallic) * FRAC_1_PI);
-        let base = diffuse + fresnel * gloss(self.alpha());
-        if self.clearcoat <= 0.0 {
-            return base;
-        }
-        let coat = self.clearcoat * (edge + dielectric(self.coat_ior) * (1.0 - edge));
-        base.lerp(Vec3::splat(gloss(slope(self.coat_roughness))), coat)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,6 +47,10 @@ impl DirectionalLight {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lighting {
     pub lights: Vec<DirectionalLight>,
+    /// Finite radiance cards in world space.
+    pub areas: Vec<AreaLight>,
+    /// Additional environment radiance, independent of the camera backdrop.
+    pub hdri: Option<Arc<Hdri>>,
     /// Camera backdrop, in scene-linear RGB.
     pub background: Vec3,
     /// Uniform incident radiance from the studio environment.
@@ -185,6 +65,8 @@ pub struct Lighting {
 impl Default for Lighting {
     fn default() -> Self {
         Self {
+            areas: Vec::new(),
+            hdri: None,
             lights: vec![
                 DirectionalLight::new(Vec3::new(-0.7, 1.0, 0.65), Vec3::new(3.6, 3.4, 3.1)),
                 DirectionalLight::new(Vec3::new(0.9, 0.35, 0.55), Vec3::new(1.1, 1.4, 1.8)),
@@ -204,6 +86,8 @@ impl Lighting {
         radiance_valid(self.background)
             && radiance_valid(self.ambient)
             && self.studio.is_none_or(|s| s.is_valid())
+            && self.areas.iter().all(AreaLight::is_valid)
+            && self.hdri.as_ref().is_none_or(|h| h.is_valid())
             && self.exposure.is_finite()
             && self.exposure.exp2().is_finite()
             && self
@@ -212,30 +96,115 @@ impl Lighting {
                 .all(|light| light.direction.is_normalized() && radiance_valid(light.radiance))
     }
 
-    /// Incident radiance for a secondary ray that leaves the scene.
+    /// Analytic environment separate from the HDR image, for estimators
+    /// that importance-sample the image independently.
     #[inline]
-    pub fn environment(&self, direction: Vec3) -> Vec3 {
+    pub fn dome(&self, direction: Vec3) -> Vec3 {
         self.ambient + self.studio.map_or(Vec3::ZERO, |s| s.radiance(direction))
     }
 
-    /// Approximate the final reflection from a filtered studio dome.
+    /// Incident radiance for a secondary ray that leaves the scene.
     #[inline]
-    pub fn indirect(&self, material: &Material, normal: Vec3, view: Vec3) -> Vec3 {
-        let ambient = self.ambient * material.albedo;
+    pub fn environment(&self, direction: Vec3) -> Vec3 {
+        self.dome(direction)
+            + self
+                .hdri
+                .as_ref()
+                .map_or(Vec3::ZERO, |h| h.radiance(direction))
+    }
+
+    /// Approximate the final reflection from the ambient and studio lights.
+    /// Excludes the HDR image and finite lights sampled separately in the tracer.
+    #[inline]
+    pub fn terminal(&self, material: &Material, normal: Vec3, view: Vec3) -> Vec3 {
+        let transmission = material.transmission * (1.0 - material.metallic);
+        let mut ambient = self.ambient * material.albedo;
+        if transmission > 0.0 {
+            let edge = (1.0 - normal.dot(view).clamp(0.0, 1.0)).powi(5);
+            let f = dielectric(material.base_ior);
+            let reflected = f + (1.0 - f) * edge;
+            // Approximate a thin pane against the backdrop. The path tracer
+            // resolves actual thickness and absorption at exit intersections.
+            ambient = ambient.lerp(self.background.lerp(self.ambient, reflected), transmission);
+        }
         match self.studio {
+            Some(studio) if transmission > 0.0 => {
+                let pane = Material {
+                    albedo: Vec3::ZERO,
+                    metallic: 0.0,
+                    ..*material
+                };
+                let reflected = studio.reflection(&pane, normal, view);
+                if transmission == 1.0 {
+                    return ambient + reflected;
+                }
+                ambient
+                    + studio
+                        .reflection(material, normal, view)
+                        .lerp(reflected, transmission)
+            }
             Some(studio) => ambient + studio.reflection(material, normal, view),
             None => ambient,
         }
     }
 
-    /// Unoccluded preview with optional studio reflections.
+    /// Approximate diffuse irradiance by the dome mean, then blend mirror
+    /// radiance toward the mean according to roughness.
+    #[inline]
+    pub fn indirect(&self, material: &Material, normal: Vec3, view: Vec3) -> Vec3 {
+        let ambient = self.terminal(material, normal, view);
+        let Some(hdri) = &self.hdri else {
+            return ambient;
+        };
+        let dir = (-view).reflect(normal);
+        let edge = (1.0 - normal.dot(view).clamp(0.0, 1.0)).powi(5);
+        let f = material
+            .f0()
+            .lerp(Vec3::ONE, edge * (1.0 - material.roughness));
+        let diffuse = material.albedo
+            * (Vec3::ONE - f)
+            * (1.0 - material.metallic)
+            * (1.0 - material.transmission);
+        let mirror = hdri.radiance(dir);
+        let mean = hdri.mean();
+        let mut color = diffuse * mean + f * mirror.lerp(mean, material.alpha());
+        if material.clearcoat > 0.0 {
+            let coat = material.clearcoat * (edge + dielectric(material.coat_ior) * (1.0 - edge));
+            color = color.lerp(mirror.lerp(mean, slope(material.coat_roughness)), coat);
+        }
+        ambient + color
+    }
+
+    /// Unoccluded preview at the origin. Use [Self::shade_at] for finite lights.
     #[inline]
     pub fn shade(&self, material: &Material, normal: Vec3, view: Vec3) -> Vec3 {
+        self.shade_at(material, Vec3::ZERO, normal, view)
+    }
+
+    /// Unoccluded preview at a point in world space. Normal and view are
+    /// unit vectors pointing away from the surface.
+    #[inline]
+    pub fn shade_at(&self, material: &Material, position: Vec3, normal: Vec3, view: Vec3) -> Vec3 {
         let mut rgb = material.emission + self.indirect(material, normal, view);
         for light in &self.lights {
             let cosine = normal.dot(light.direction);
             if cosine > 0.0 {
                 rgb += material.brdf(normal, view, light.direction) * light.radiance * cosine;
+            }
+        }
+        for area in &self.areas {
+            // Two-point Gaussian quadrature on each edge.
+            const NODES: [f32; 2] = [0.21132487, 0.7886751];
+            for u in NODES {
+                for v in NODES {
+                    if let Some((dir, _, radiance, pdf)) = area.sample(position, Vec2::new(u, v)) {
+                        let cosine = normal.dot(dir);
+                        if cosine > 0.0 {
+                            rgb +=
+                                material.brdf(normal, view, dir) * radiance * (0.25 * cosine / pdf);
+                        }
+                    }
+                }
             }
         }
         rgb
@@ -333,5 +302,49 @@ mod tests {
         let rgb = lighting.shade(&material, Vec3::Z, Vec3::Z);
         assert_eq!(rgb, material.emission);
         assert_eq!(lighting.rgba(rgb), [188, 188, 188, 255]);
+    }
+
+    #[test]
+    fn area_preview_uses_world_position_and_emission_side() {
+        let mut light = Lighting {
+            lights: Vec::new(),
+            ambient: Vec3::ZERO,
+            areas: vec![AreaLight::new(2.0 * Vec3::Z, Vec3::X, -Vec3::Y, Vec3::ONE)],
+            ..Lighting::default()
+        };
+        let mat = Material::default();
+        let near = light.shade_at(&mat, Vec3::ZERO, Vec3::Z, Vec3::Z);
+        let far = light.shade_at(&mat, -10.0 * Vec3::Z, Vec3::Z, Vec3::Z);
+        assert!(near.x > far.x && far.x > 0.0);
+        light.areas[0].v = Vec3::Y;
+        assert_eq!(light.shade(&mat, Vec3::Z, Vec3::Z), Vec3::ZERO);
+        light.areas[0].v = Vec3::X;
+        assert!(!light.is_valid());
+    }
+
+    #[test]
+    fn preview_adds_image_once_and_preserves_dome_for_mis() {
+        let rgb = Vec3::new(0.24, 0.12, 0.08);
+        let light = Lighting {
+            hdri: Some(Arc::new(Hdri::new(1, 1, vec![rgb]).unwrap())),
+            ..Lighting::default()
+        };
+        assert!(light.is_valid());
+        assert!(
+            light
+                .environment(Vec3::X)
+                .abs_diff_eq(light.dome(Vec3::X) + rgb, 1e-6)
+        );
+        let m = Material {
+            albedo: Vec3::ONE,
+            metallic: 1.0,
+            ..Material::default()
+        };
+        let n = Vec3::Y;
+        assert!(
+            light
+                .indirect(&m, n, n)
+                .abs_diff_eq(light.terminal(&m, n, n) + rgb, 1e-6)
+        );
     }
 }

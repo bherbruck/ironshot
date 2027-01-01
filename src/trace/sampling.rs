@@ -127,21 +127,21 @@ impl Sample {
         ((bits >> 9) as f32 + 0.5) / 8_388_608.0
     }
 
+    pub fn pair(self, dimension: usize) -> Vec2 {
+        Vec2::new(self.draw(dimension), self.draw(dimension + 1))
+    }
+
     pub fn disk(self, dimension: usize) -> Vec2 {
         Vec2::from_angle(TAU * self.draw(dimension)) * self.draw(dimension + 1).sqrt()
     }
 }
 
-// Visible normals for isotropic GGX from linux/trace/bsdf.c. Stretch
+// Visible normals for anisotropic GGX from linux/trace/bsdf.c. Stretch
 // the local view, warp a disk into its projected hemisphere, unstretch.
-fn visible(v: Vec3, alpha: f32, mut disk: Vec2) -> Vec3 {
-    let scale = Vec3::new(alpha, alpha, 1.0);
+pub(super) fn visible(v: Vec3, alpha: Vec2, mut disk: Vec2) -> Vec3 {
+    let scale = alpha.extend(1.0);
     let v = (v * scale).normalize();
-    let tangent = if v.z < 0.99999 {
-        Vec3::new(-v.y, v.x, 0.0).normalize()
-    } else {
-        Vec3::X
-    };
+    let tangent = Vec3::new(-v.y, v.x, 0.0).try_normalize().unwrap_or(Vec3::X);
     let c = (1.0 - disk.x * disk.x).max(0.0).sqrt();
     disk.y = c + (disk.y - c) * (0.5 + 0.5 * v.z);
     let h = tangent * disk.x
@@ -150,22 +150,37 @@ fn visible(v: Vec3, alpha: f32, mut disk: Vec2) -> Vec3 {
     (Vec3::new(h.x, h.y, h.z.max(0.0)) * scale).normalize()
 }
 
-/// Return the new direction and BRDF * cosine / mixture density.
+fn specular_weight(mat: &Material) -> f32 {
+    let diffuse = (1.0 - mat.metallic) * mat.albedo.max_element();
+    let spec = mat.f0().max_element().max(mat.clearcoat * 0.1);
+    if diffuse == 0.0 {
+        1.0
+    } else {
+        (spec / (spec + diffuse)).clamp(0.15, 0.95)
+    }
+}
+
+pub(super) fn density(mat: &Material, n: Vec3, view: Vec3, dir: Vec3) -> f32 {
+    let specular = specular_weight(mat);
+    specular * mat.specular_pdf(n, view, dir) + (1.0 - specular) * n.dot(dir).max(0.0) / PI
+}
+
+/// New direction, BRDF * cosine / mixture density, and that same density for MIS.
 pub(super) fn scatter(
     mat: &Material,
     n: Vec3,
     view: Vec3,
     sample: Sample,
     dimension: usize,
-) -> Option<(Vec3, Vec3)> {
-    let (x, y) = n.any_orthonormal_pair();
+) -> Option<(Vec3, Vec3, f32)> {
+    let (x, y) = mat.basis(n);
     let v = Vec3::new(view.dot(x), view.dot(y), view.dot(n));
     if v.z <= 0.0 {
         return None;
     }
-    let a = mat.alpha();
+    let a = mat.slopes();
     let disk = sample.disk(dimension);
-    let specular = mat.f0().max_element().clamp(0.2, 0.95);
+    let specular = specular_weight(mat);
     let l = if sample.draw(dimension + 2) < specular {
         (-v).reflect(visible(v, a, disk))
     } else {
@@ -175,8 +190,11 @@ pub(super) fn scatter(
         return None;
     }
     let dir = x * l.x + y * l.y + n * l.z;
-    let pdf = specular * mat.specular_pdf(n, view, dir) + (1.0 - specular) * l.z / PI;
-    Some((dir, mat.brdf(n, view, dir) * (l.z / pdf)))
+    let pdf = density(mat, n, view, dir);
+    if !pdf.is_finite() || pdf <= 0.0 {
+        return None;
+    }
+    Some((dir, mat.brdf(n, view, dir) * (l.z / pdf), pdf))
 }
 
 #[cfg(test)]

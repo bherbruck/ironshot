@@ -18,11 +18,16 @@
 //! ```
 
 mod extrusion;
+mod refine;
+pub mod sdf;
 mod sections;
-pub use extrusion::{extrude, rounded_rectangle};
-pub use sections::{LoftOptions, Section, loft, loft_with, sweep, sweep_oval};
+mod strands;
 
+pub use extrusion::{extrude, rounded_rectangle};
+pub use refine::{Displacement, displace, displace_height, subdivide_loop};
+pub use sections::{LoftOptions, Section, loft, loft_with, sweep, sweep_oval};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+pub use strands::{StrandOptions, StrandPoint, StrandProfile, strands};
 
 use crate::{Mesh, MeshError};
 use glam::{Vec2, Vec3, vec2, vec3};

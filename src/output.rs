@@ -1,5 +1,5 @@
 use super::Args;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ironshot::Frame;
 use std::{
     fs::{self, File},
@@ -9,6 +9,8 @@ use std::{
 
 pub enum Output<'a> {
     Still(&'a Path),
+    Exr(&'a Path),
+    Video(Video),
     Gif(Box<gif::Encoder<BufWriter<File>>>),
     Sequence(&'a Path),
     Bench,
@@ -24,7 +26,25 @@ impl<'a> Output<'a> {
             .extension()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase);
+        ensure!(
+            !args.hevc || ext.as_deref() == Some("mp4"),
+            "--hevc requires an MP4 output"
+        );
         match ext.as_deref() {
+            Some("exr") => {
+                ensure!(args.outline.is_none(), "outlines are display-only, use PNG");
+                Ok(Self::Exr(path))
+            }
+            Some("mp4" | "mov") => {
+                ensure!(
+                    !args.transparent && !args.shadow_catcher,
+                    "use PNG or EXR for transparency"
+                );
+                Ok(Self::Video(Video::start(
+                    args,
+                    ext.as_deref() == Some("mov"),
+                )?))
+            }
             Some("png") => Ok(Self::Still(path)),
             Some("gif") => {
                 ensure!(args.fps <= 50, "use a PNG sequence for rates over 50 fps");
@@ -41,11 +61,13 @@ impl<'a> Output<'a> {
                 fs::create_dir_all(path)?;
                 Ok(Self::Sequence(path))
             }
-            _ => bail!("use a .png or .gif file, or a directory without an extension"),
+            _ => bail!("use .png, .exr, .gif, .mp4, .mov, or a directory without an extension"),
         }
     }
     pub fn write(&mut self, frame: &Frame, index: u64, fps: u32) -> Result<()> {
         match self {
+            Self::Exr(path) => save_exr(path, frame)?,
+            Self::Video(video) => video.write(frame)?,
             Self::Still(path) => save_png(path, frame)?,
             Self::Sequence(dir) => save_png(&dir.join(format!("f{index:06}.png")), frame)?,
             Self::Gif(encoder) => {
@@ -65,8 +87,10 @@ impl<'a> Output<'a> {
         Ok(())
     }
     pub fn finish(self) -> Result<()> {
-        if let Self::Gif(encoder) = self {
-            encoder.into_inner()?.flush()?
+        match self {
+            Self::Gif(encoder) => encoder.into_inner()?.flush()?,
+            Self::Video(video) => video.finish()?,
+            _ => {}
         }
         Ok(())
     }
@@ -82,4 +106,132 @@ fn save_png(path: &Path, frame: &Frame) -> Result<()> {
     writer.finish()?;
     file.flush()?;
     Ok(())
+}
+
+fn save_exr(path: &Path, frame: &Frame) -> Result<()> {
+    use exr::prelude::{Image, SpecificChannels, WritableImage};
+    let linear = frame.linear().context("EXR requires linear output")?;
+    let size = (frame.width() as usize, frame.height() as usize);
+    let pixels = SpecificChannels::build()
+        .with_channel("R")
+        .with_channel("G")
+        .with_channel("B")
+        .with_channel("A")
+        .with_channel("Depth.NDC")
+        .with_channel("Part.ID")
+        .with_channel("Face.ID")
+        .with_pixel_fn(|pos| {
+            let i = pos.1 * size.0 + pos.0;
+            let a = f32::from(frame.rgba()[4 * i + 3]) / 255.;
+            // EXR color is premultiplied. Identity channels retain all 32 bits.
+            let rgb = linear[i] * a;
+            (
+                rgb.x,
+                rgb.y,
+                rgb.z,
+                a,
+                frame.depth()[i],
+                frame.ids()[i],
+                frame.faces()[i],
+            )
+        });
+    Image::from_channels(size, pixels).write().to_file(path)?;
+    Ok(())
+}
+
+/// Stream frames without creating temporary files or buffering a full clip.
+pub struct Video(std::process::Child);
+impl Video {
+    fn start(args: &Args, prores: bool) -> Result<Self> {
+        use std::process::{Command, Stdio};
+        ensure!(
+            args.width.is_multiple_of(2) && args.height.is_multiple_of(2),
+            "video dimensions must be even"
+        );
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pixel_format",
+                "rgba",
+                "-video_size",
+            ])
+            .arg(format!("{}x{}", args.width, args.height))
+            .arg("-framerate")
+            .arg(args.fps.to_string())
+            .args(["-i", "pipe:0", "-an"]);
+        if prores {
+            ffmpeg.args([
+                "-c:v",
+                "prores_ks",
+                "-profile:v",
+                "3",
+                "-pix_fmt",
+                "yuv422p10le",
+            ]);
+        } else if args.hevc {
+            ensure!(
+                args.width >= 16 && args.height >= 16,
+                "HEVC needs at least 16 × 16 pixels"
+            );
+            ffmpeg.args([
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error",
+                "-tag:v",
+                "hvc1",
+                "-crf",
+                "19",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ]);
+        } else {
+            ffmpeg.args([
+                "-c:v",
+                "libx264",
+                "-crf",
+                "17",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ]);
+        }
+        let path = std::path::absolute(&args.output)?;
+        Ok(Self(
+            ffmpeg
+                .arg(path)
+                .stdin(Stdio::piped())
+                .spawn()
+                .context("video output requires ffmpeg on PATH")?,
+        ))
+    }
+    fn write(&mut self, frame: &Frame) -> Result<()> {
+        self.0
+            .stdin
+            .as_mut()
+            .context("video input closed")?
+            .write_all(frame.rgba())
+            .context("writing raw frame to ffmpeg")
+    }
+    fn finish(mut self) -> Result<()> {
+        let status = self.0.wait()?;
+        ensure!(status.success(), "ffmpeg failed with {status}");
+        Ok(())
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        // Reap the encoder even on an early render or I/O error.
+        let _ = self.0.wait();
+    }
 }

@@ -4,17 +4,19 @@
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
-[![Animated exploded thrust bearing rendered by this crate](docs/bearing.gif)](docs/bearing.png)
+[![Exploded bearing rendered on the GPU at 128 samples per pixel](docs/studio.png)](https://bherbruck.github.io/ironshot/)
+
+[Watch the four-second animation](https://github.com/bherbruck/ironshot/raw/main/docs/bearing.mp4) · [Render this shot](docs/studio.md) · [Raster preview GIF](docs/bearing.gif)
 
 The example builds both races, the bronze cage, steel balls and fasteners procedurally. Frame 0 shows the exploded assembly. Frame 48 of the default 96-frame loop shows the bearing seated. [Full-resolution raster preview](docs/bearing.png) · [Demo source](src/demo.rs) · [SolidCraft adapter](integration/solidcraft.rs)
 
 ## Open in a browser
 
-Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline and export PNGs. WebGPU and the CPU fallback both run offline. [Browser controls, build and embedding](docs/browser.md)
+Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline and export PNGs. Pause to path trace with WebGPU. Change the material, load an HDR environment or adjust the exposure in Studio. Both WebGPU and the CPU raster fallback run offline. [Browser controls, build and embedding](docs/browser.md)
 
 ## Run with Docker
 
-The [GHCR package](https://github.com/bherbruck/ironshot/pkgs/container/ironshot) includes both the browser viewer and the GPU-enabled Linux x86-64 CLI.
+The [GHCR package](https://github.com/bherbruck/ironshot/pkgs/container/ironshot) includes the browser viewer, GPU-enabled Linux x86-64 CLI and FFmpeg.
 
 ```sh
 docker pull ghcr.io/bherbruck/ironshot:latest
@@ -42,25 +44,29 @@ The checkout pins Rust 1.100.0. Cargo builds the library and CLI without a Blood
 cargo run --release --locked -- -o bearing.png --scale 2
 cargo run --release --locked --features gpu -- --gpu -o preview.png --width 1920 --height 1080
 cargo run --release --locked -- -o assembly.gif --frames 96 --fps 24 --width 800 --height 450 --scale 2 --shutter 2
-cargo run --release --locked -- -o assembled.png --at 48 --trace 64 --bounces 2
+cargo run --release --locked --features gpu -- --gpu --trace 64 --studio strip --denoise -o studio.png
+cargo run --release --locked -- --trace 64 --adaptive --transparent -o bearing.exr
+cargo run --release --locked --features gpu -- assembly.glb --clip 0 --gpu --trace 16 --temporal -o motion.mp4
 cargo run --release --locked -- bracket.stl --z-up --ortho -o frames --frames 120 --fps 30
 cargo run --release --locked -- assembly.glb -o picked.png --pick 480 270 --outline 1
 ```
 
-Omit the input to use the bearing. An imported model stays fixed while the camera orbits its bounds. Use `--z-up` for Z-up coordinates. PNG writes a single frame. GIF loops and supports 1–50 fps. A directory without a file extension receives numbered PNGs starting at `--at`. Existing files with matching names are overwritten. Use `--help` for all controls.
+Omit the input to use the bearing. By default the camera orbits an imported model. Set `--clip N` for a zero-based glTF transform animation. Use `--z-up` for Z-up coordinates. PNG and EXR write a single frame. MP4 (H.264 or `--hevc`) and MOV (ProRes) require FFmpeg on PATH. GIF loops and supports 1–50 fps. A directory without a file extension receives numbered PNGs starting at `--at`. Existing files with matching names are overwritten. Use `--help` for all controls.
 
 ## Choose a backend
 
-[Renderer](src/renderer.rs) provides one interface for CPU rasterization, CPU path tracing, GPU rasterization and external implementations. See [standalone and embedded rendering](docs/backends.md) for the [independent Rust example](examples/standalone.rs), feature flags, host-owned textures and a custom backend.
+[Renderer](src/renderer.rs) provides one interface for CPU rasterization, GPU rasterization, CPU and GPU path tracing and external implementations. See [standalone and embedded rendering](docs/backends.md) for the [independent Rust example](examples/standalone.rs), feature flags, host-owned textures and a custom backend.
 
 With the optional `gpu` feature, `GpuRenderer::headless()` creates its own device. `GpuRenderer::from_device` shares a host's wgpu device and queue. Its `encode` method records into an application-owned texture without copying the frame to the CPU. GPU rendering supports the raster lighting model, including studio reflections, clearcoat and AgX.
 
-| | Rasterizer / GpuRenderer | PathTracer |
+| Task | CLI | Rust backend |
 |---|---|---|
-| Best use | Scrubbing, camera movement, selection | Still renders, light and reflection checks |
-| Visibility | Clipped triangles, depth buffer, CPU bands or GPU draw calls | World-space BVH, deterministic Sobol samples |
-| Lighting | GGX direct light, ambient and studio reflections | Hard shadows, glossy and diffuse bounces, emissive surfaces |
-| Reuse | Keep a rasterizer and frame per viewport | Use `prepare(&scene)` once for camera-only changes |
+| Desktop preview with texture maps | default | `Rasterizer` |
+| Interactive assembly playback | `--gpu` | `gpu::GpuRenderer` |
+| Adaptive tracing, HDRI sampling and edge bevels | `--trace 128 --adaptive` | `PathTracer` |
+| Progressive compute tracing | `--gpu --trace 128` | `gpu::trace::GpuPathTracer` |
+
+[Studio guide](docs/studio.md) covers lighting, materials, denoising, transparent shadows, video output and backend differences.
 
 All built-in backends produce RGBA8, projected depth, instance IDs and source face labels. `Frame::enable_linear` adds a pre-grade RGB buffer. `Exposure` averages spatial samples and shutter taps there before applying the output grade. The camera supports perspective and orthographic projection. A finite lens aperture affects the tracer.
 
@@ -112,11 +118,14 @@ The starting point is Anomaly's MIT-licensed [Bloodshot, revision b3410cf](https
 | core/time and core/anim | [Rational timing, keyframe channels, Bézier motion paths, quaternion interpolation and shutter kernels](src/animation.rs) |
 | scene and camera | [Immutable indexed assets and instances](src/scene.rs), [camera framing, orbit, crane, lens and unprojection](src/camera.rs) |
 | geometry/mesh | [Lathe, extrusion, loft, sweep and primitives](src/geometry.rs). Extrusion accepts simple contours without holes. Loft and sweep caps assume convex profiles. |
-| geometry/io | [Static glTF 2.0 and GLB triangle lists with PBR factors, OBJ and STL](src/import.rs). OBJ expects convex faces. Textures, alpha, morphs and imported animation clips are ignored. Skins and sparse accessors are rejected. |
-| linux/trace and shading/grade | [CPU path tracing](src/trace.rs), [opaque GGX, clearcoat, studio lighting, AgX and AgX OCIO fits](src/shading.rs) |
-| CAD additions | [CPU raster preview](src/raster.rs), [coordinate conversion](src/cad.rs), [picking and outlines](src/frame.rs) |
+| geometry and procedural modeling | [Loop subdivision and displacement](src/geometry/refine.rs), [strand meshes](src/geometry/strands.rs), [signed distance fields, booleans and meshing](src/geometry/sdf.rs) |
+| geometry/io | [OBJ, STL and glTF 2.0 triangle lists](src/import.rs), [PNG/JPEG PBR maps](src/texture.rs) and [glTF transform clips](src/import/motion.rs). OBJ expects convex faces. |
+| trace and grading | [CPU](src/trace.rs) and [GPU](src/gpu/trace.rs) path tracing, [materials](src/shading/material.rs), [HDR and area lights](src/shading/environment.rs), [denoising](src/denoise.rs), [LUTs and effects](src/post.rs) |
+| rigging and simulation | [Skeletons, joint tracks and weighted skinning](src/animation/rig.rs), [particles, springs, cloth and contact planes](src/simulation.rs) |
+| editing and output | [Layer compositing and mattes](src/film.rs), [timeline and stereo PCM mixing](src/edit.rs), [PNG, EXR, GIF and video](src/output.rs) |
+| CAD additions | [Raster preview](src/raster.rs), [coordinate conversion](src/cad.rs), [picking and outlines](src/frame.rs), [product lighting](src/product.rs) |
 
-GPU path tracing, full OpenPBR, SDF modeling, physics, character animation, 2D compositing, audio, editing, EXR and video codecs remain outside this port. Picking uses a center sample. At even supersampling factors the nearest lower-right subpixel supplies the face and depth. Exact repeatability is tested within a build. Floating-point results can vary across targets.
+See [feature boundaries](docs/studio.md#scope) for the differences from a full film pipeline. Picking uses a center sample. At even supersampling factors the nearest lower-right subpixel supplies the face and depth. Exact repeatability is tested within a build. Floating-point results can vary across targets.
 
 ## Verify and measure
 
@@ -131,6 +140,6 @@ cargo run --release --locked --features gpu -- --gpu --bench --frames 96 --width
 cargo run --release --locked -- --bench --frames 96 --width 1920 --height 1080
 ```
 
-A local Windows x64 release run on a Ryzen 7 7800X3D with 16 logical processors averaged **17.10 ms/frame at 1920×1080** and **7.63 ms/frame at 960×540** across 96 poses of the 56-instance bearing. These are single-run CPU raster measurements with one spatial and temporal sample. They include animation and rendering and exclude scene creation, image encoding, file I/O and viewport upload. Large CAD assemblies need their own measurements.
+A local Windows x64 release run on a Ryzen 7 7800X3D with 16 logical processors averaged **21.81 ms/frame at 1920×1080** and **10.20 ms/frame at 960×540** across 96 poses of the 56-instance bearing. These are single-run CPU raster measurements with one spatial and temporal sample. They include animation and rendering and exclude scene creation, image encoding, file I/O and viewport upload. Large CAD assemblies need their own measurements.
 
-On the same machine, the GPU rasterizer used an RTX 4090 via Vulkan and averaged **4.87 ms/frame at 1920×1080** and **1.54 ms/frame at 960×540** on the same 96 poses. This run includes synchronous frame readback and excludes device initialization and file encoding. A live application viewport has a different workload.
+On the same machine, the GPU rasterizer used an RTX 4090 via Vulkan and averaged **5.00 ms/frame at 1920×1080** and **1.57 ms/frame at 960×540** on the same 96 poses. This run includes synchronous frame readback and excludes device initialization and file encoding. A live application viewport has a different workload.

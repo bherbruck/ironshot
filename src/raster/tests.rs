@@ -139,6 +139,7 @@ fn smooth_normals_are_perspective_correct() {
     let vertex = |x, y, w, normal| Vertex {
         clip: glam::Vec4::new(x, y, 0.5, w),
         world: Vec3::ZERO,
+        barycentric: normal,
         normal,
     };
     let tri = Triangle::project(
@@ -156,4 +157,6 @@ fn smooth_normals_are_perspective_correct() {
     let (normal, _) = tri.surface(1. / 3., 1. / 3.);
     let expected = Vec3::new(1., 0.5, 0.25).normalize();
     assert!(normal.abs_diff_eq(expected, 1e-6));
+    let bary = tri.barycentric * Vec3::splat(1. / 3.);
+    assert!((bary / bary.element_sum()).abs_diff_eq(Vec3::new(4., 2., 1.) / 7., 1e-6));
 }

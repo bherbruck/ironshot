@@ -12,7 +12,7 @@ FROM debian:trixie-slim
 LABEL org.opencontainers.image.source="https://github.com/bherbruck/ironshot" \
       org.opencontainers.image.description="Ironshot 3D viewer and headless renderer" \
       org.opencontainers.image.licenses="MIT"
-RUN apt-get update && apt-get install -y --no-install-recommends nginx libvulkan1 \
+RUN apt-get update && apt-get install -y --no-install-recommends nginx libvulkan1 ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 10001 -g 10001 /data \
     && install -d -m 700 -o 10001 -g 10001 /tmp/ironshot

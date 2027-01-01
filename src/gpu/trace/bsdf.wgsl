@@ -1,0 +1,93 @@
+// GGX visible-normal sampling and evaluation share a single local frame.
+// Compute distribution and pdf from the same projected half-vector so tiny
+// slope values on polished surfaces survive f32 rounding.
+struct Lobe {
+    basis: mat3x3f, view: vec3f, slopes: vec2f, f0: vec3f,
+    specular: f32, coat: f32,
+}
+struct Evaluation { value: vec3f, pdf: f32 }
+struct Scatter { direction: vec3f, weight: vec3f, pdf: f32 }
+
+fn lobe(m:Material,n:vec3f,view:vec3f,f0:vec3f)->Lobe {
+    let axis = select(vec3f(0.,1.,0.),vec3f(1.,0.,0.),abs(n.y)>0.9);
+    var x = normalize(cross(axis,n));
+    let y = cross(n,m.axis.xyz);
+    if m.axis.w!=0. && dot(y,y)>dot(m.axis.xyz,m.axis.xyz)*1e-12 {
+        x = cross(normalize(y),n);
+    }
+    let basis = mat3x3f(x,cross(n,x),n);
+    let aspect = sqrt(1.-0.92*abs(m.axis.w));
+    let alpha = slope(m.emission.w);
+    let stretch = vec2f(alpha/aspect,max(alpha*aspect,0.0004));
+    let slopes = select(stretch,stretch.yx,m.axis.w<0.);
+    let specular = clamp(max(m.albedo.w,peak(f0)),0.2,1.);
+    let coat = m.surface.y*0.25;
+    return Lobe(basis,transpose(basis)*view,slopes,f0,specular,coat);
+}
+
+fn visibility(dir:vec3f,alpha:vec2f)->f32 {
+    let v=dir.xy * alpha;
+    return 1./(dir.z+sqrt(dot(v,v)+dir.z*dir.z));
+}
+
+fn distribution(h:vec3f,alpha:vec2f)->f32 {
+    let p=h.xy/alpha;
+    let d=dot(p,p)+h.z*h.z;
+    return INV_PI/(alpha.x*alpha.y*d*d);
+}
+
+fn evaluate(m:Material,b:Lobe,l:vec3f)->Evaluation {
+    let v=b.view;
+    if v.z<=0. || l.z<=0. {return Evaluation(vec3f(0.),0.);}
+    let h=normalize(l+v);
+    let vh=saturate(dot(v,h));
+    // The rough dielectric component uses exact Fresnel for both methods.
+    if m.medium.w>0. {
+        let pdf=0.5*boundary(vh,m.medium.w)*distribution(h,b.slopes)*visibility(v,b.slopes);
+        return Evaluation(vec3f(2.*pdf*visibility(l,b.slopes)),pdf);
+    }
+    let edge=schlick_edge(vh);
+    let fresnel=mix(b.f0,vec3f(1.),edge);
+    var diffuse=(vec3f(1.)-fresnel)*m.albedo.rgb*((1.-m.albedo.w)*INV_PI);
+    if m.medium.x>0. {
+        let grazing=m.emission.w*vh*vh;
+        let back=(1.+(grazing-1.)*schlick_edge(v.z))*(1.+(grazing-1.)*schlick_edge(l.z));
+        let factor=1.25*(back*(1./max(l.z+v.z,1e-6)-0.5)+0.5);
+        diffuse *= mix(1.,factor,m.medium.x);
+    }
+    let pdf_factor=distribution(h,b.slopes)*visibility(v,b.slopes);
+    var value=diffuse+fresnel*pdf_factor*visibility(l,b.slopes);
+    var pdf=mix(l.z*INV_PI,0.5*pdf_factor,b.specular);
+    if b.coat>0. {
+        let alpha=vec2f(slope(m.surface.z));
+        let term=distribution(h,alpha)*visibility(v,alpha);
+        value=mix(value,vec3f(term*visibility(l,alpha)),coat_weight(m,edge));
+        pdf=mix(pdf,0.5*term,b.coat);
+    }
+    return Evaluation(value,pdf);
+}
+
+// Warp a projected disk onto the visible GGX hemisphere.
+fn visible_normal(view: vec3f, alpha: vec2f, disk: vec2f) -> vec3f {
+    let stretch = vec3f(alpha,1.);
+    let v = normalize(view * stretch);
+    var tangent = vec3f(1.,0.,0.);
+    if v.z < 0.99999 { tangent = normalize(vec3f(-v.y,v.x,0.)); }
+    let y = mix(sqrt(max(1.-disk.x*disk.x,0.)),disk.y,0.5+0.5*v.z);
+    let z = sqrt(max(1.-disk.x*disk.x-y*y,0.));
+    let h = tangent*disk.x + cross(v,tangent)*y + v*z;
+    return normalize(vec3f(h.xy,max(0.,h.z))*stretch);
+}
+
+fn scatter(m:Material,b:Lobe)->Scatter {
+    let disk=sample_disk();
+    let choice=random();
+    var l=vec3f(disk,sqrt(max(0.,1.-dot(disk,disk))));
+    if choice<b.coat+(1.-b.coat)*b.specular {
+        let alpha=select(b.slopes,vec2f(slope(m.surface.z)),choice<b.coat);
+        l=reflect(-b.view,visible_normal(b.view,alpha,disk));
+    }
+    let e=evaluate(m,b,l);
+    let dir=normalize(b.basis*l);
+    return Scatter(dir,e.value*(l.z/max(e.pdf,1e-20)),e.pdf);
+}

@@ -7,6 +7,7 @@ mod meshes;
 mod pipeline;
 #[cfg(not(target_arch = "wasm32"))]
 mod readback;
+pub mod trace;
 
 use crate::{Camera, RenderError, Scene, renderer::validate};
 #[cfg(not(target_arch = "wasm32"))]

@@ -3,19 +3,31 @@
 
 use crate::{
     Camera, Scene,
-    gpu::{COLOR, GpuRenderer},
+    gpu::{COLOR, GpuRenderer, trace::GpuPathTracer},
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use web_sys::HtmlCanvasElement;
 use wgpu::{CurrentSurfaceTexture, TextureFormat, TextureUsages};
 
 pub(super) struct SurfaceRenderer {
     renderer: GpuRenderer,
+    tracer: Result<GpuPathTracer, String>,
+    tracing: Arc<AtomicBool>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     blit: wgpu::RenderPipeline,
     target: Option<Target>,
     lost: Arc<OnceLock<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Pass {
+    Preview,
+    Refine,
+    Snapshot,
 }
 
 impl SurfaceRenderer {
@@ -42,6 +54,15 @@ impl SurfaceRenderer {
         let renderer = GpuRenderer::from_device_async(device, queue)
             .await
             .map_err(|e| e.to_string())?;
+        // A failed compute pipeline should not disable hardware rasterization.
+        let tracer = GpuPathTracer::from_device_async(
+            renderer.device().clone(),
+            renderer.queue().clone(),
+            1,
+            2,
+        )
+        .await
+        .map_err(|e| e.to_string());
         let surface = instance
             .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
             .map_err(|e| format!("Cannot open WebGPU canvas: {e}"))?;
@@ -58,6 +79,8 @@ impl SurfaceRenderer {
         }
         Ok(Self {
             renderer,
+            tracer,
+            tracing: Arc::new(AtomicBool::new(false)),
             surface,
             config,
             blit,
@@ -66,15 +89,23 @@ impl SurfaceRenderer {
         })
     }
 
+    pub(super) fn trace_error(&self) -> Option<String> {
+        self.tracer.as_ref().err().cloned()
+    }
+
     pub(super) fn draw(
         &mut self,
         scene: &Scene,
         camera: &Camera,
         width: u32,
         height: u32,
-    ) -> Result<(), String> {
+        pass: Pass,
+    ) -> Result<u32, String> {
         if let Some(error) = self.lost.get() {
             return Err(error.clone());
+        }
+        if pass == Pass::Refine && self.tracing.load(Ordering::Acquire) {
+            return Ok(self.tracer.as_ref().map_or(0, |t| t.accumulated_samples()));
         }
         let device = self.renderer.device();
         if width == 0 || height == 0 || width.max(height) > device.limits().max_texture_dimension_2d
@@ -82,6 +113,9 @@ impl SurfaceRenderer {
             return Err(format!("Unsupported canvas size {width}×{height}"));
         }
         if self.target.is_none() || self.config.width != width || self.config.height != height {
+            if pass == Pass::Snapshot {
+                return Err("The viewport has changed. Wait for the next frame.".into());
+            }
             self.config.width = width;
             self.config.height = height;
             // wgpu also updates the canvas width and height attributes.
@@ -96,14 +130,35 @@ impl SurfaceRenderer {
         let (output, resize) = match current {
             CurrentSurfaceTexture::Success(output) => (output, false),
             CurrentSurfaceTexture::Suboptimal(output) => (output, true),
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded
+                if pass != Pass::Snapshot =>
+            {
+                return Ok(self.tracer.as_ref().map_or(0, |t| t.accumulated_samples()));
+            }
             error => return Err(format!("Cannot acquire WebGPU canvas frame: {error:?}")),
         };
         let target = self.target.as_ref().expect("configured canvas");
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.renderer
-            .encode(&mut encoder, scene, camera, &target.color)
-            .map_err(|e| e.to_string())?;
+        let samples = match pass {
+            Pass::Preview => {
+                if let Ok(tracer) = &mut self.tracer {
+                    tracer.reset();
+                }
+                self.renderer
+                    .encode(&mut encoder, scene, camera, &target.color)
+                    .map_err(|e| e.to_string())?;
+                0
+            }
+            Pass::Refine => {
+                let tracer = self.tracer.as_mut().map_err(|e| e.clone())?;
+                tracer
+                    .encode(&mut encoder, scene, camera, &target.color)
+                    .map_err(|e| e.to_string())?;
+                tracer.accumulated_samples()
+            }
+            // Redisplay the converged target for toBlob without touching its samples.
+            Pass::Snapshot => self.tracer.as_ref().map_or(0, |t| t.accumulated_samples()),
+        };
         let view = output.texture.create_view(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -125,11 +180,17 @@ impl SurfaceRenderer {
         }
         let queue = self.renderer.queue();
         queue.submit([encoder.finish()]);
+        if pass == Pass::Refine {
+            // Never build a queue of stale rays behind an interactive drag.
+            let tracing = Arc::clone(&self.tracing);
+            tracing.store(true, Ordering::Release);
+            queue.on_submitted_work_done(move || tracing.store(false, Ordering::Release));
+        }
         queue.present(output);
         if resize {
             self.target = None;
         }
-        Ok(())
+        Ok(samples)
     }
 }
 

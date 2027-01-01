@@ -30,6 +30,39 @@ try {
     console.log(fallback ? "WebGPU disabled" : "Auto", mode);
     if (fallback || process.env.REQUIRE_GPU) assert.equal(mode, fallback ? "cpu" : "gpu");
     assert.equal(await page.textContent("#parts"), "56 parts");
+    await page.click("#studio summary");
+    if (mode === "cpu") assert.ok(await page.isDisabled("#quality"));
+    if (mode === "gpu" && process.env.REQUIRE_GPU) assert.ok(await page.isEnabled("#quality"));
+    await page.setInputFiles("#hdrFile", {
+      name: "dome.hdr",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from(
+        "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x40\x20\x81",
+        "latin1",
+      ),
+    });
+    await page.waitForFunction(() => document.querySelector("#light").value === "hdri");
+    await page.selectOption("#finish", "copper");
+    await page.selectOption("#light", "softbox");
+    await page.check("#floor");
+    await page.locator("#ev").fill("0.5");
+    assert.equal(await page.textContent("#stops"), "0.5 EV");
+    if (mode === "gpu" && (await page.isEnabled("#quality"))) {
+      await page.selectOption("#quality", "128");
+      await page.waitForSelector("#progress:not([hidden])");
+      const exportFrame = page.waitForEvent("download");
+      await page.click("#export");
+      const snapshot = await exportFrame;
+      assert.ok((await readFile(await snapshot.path())).length > 10000);
+      assert.ok(await page.isVisible("#progress"));
+      await page.click("#studio summary");
+      await page.selectOption("#quality", "0");
+      assert.ok(await page.isHidden("#progress"));
+    }
+    await page.click("#restore");
+    assert.equal(await page.inputValue("#finish"), "original");
+    assert.ok(!(await page.isChecked("#floor")));
+    await page.keyboard.press("Escape");
     await page.click("#play");
     await page.waitForFunction(() => Number(document.querySelector("#frame").value) > 2);
     await page.click("#play");

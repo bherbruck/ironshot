@@ -1,0 +1,229 @@
+//! Reversible model-wide surface and studio overrides.
+use super::Shot;
+use crate::{
+    Instance, Material, Mesh, Studio,
+    shading::{AreaLight, Hdri},
+};
+use glam::{Mat4, Quat, Vec3, vec3};
+
+impl Shot {
+    pub(super) fn load_environment(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err("Choose a Radiance HDR file no larger than 16 MiB.".into());
+        }
+        let (width, height) =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Hdr)
+                .into_dimensions()
+                .map_err(|e| e.to_string())?;
+        if width.saturating_mul(height) > 4_194_304 {
+            return Err("Use an HDR environment no larger than four megapixels.".into());
+        }
+        self.environment = Some(Hdri::decode(bytes).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+    pub(super) fn look(
+        &mut self,
+        finish: &str,
+        studio: &str,
+        exposure: f32,
+        angle: f32,
+        floor: bool,
+    ) -> Result<(), String> {
+        if !(-4.0..=4.0).contains(&exposure) || !(-180.0..=180.0).contains(&angle) {
+            return Err("Invalid exposure or rotation".into());
+        }
+        let material = match finish {
+            "original" => None,
+            "aluminum" => Some(Material::brushed_aluminum()),
+            "steel" => Some(Material::steel()),
+            "copper" => Some(Material::copper()),
+            "anodized" => Some(Material::anodized(vec3(0.018, 0.19, 0.49))),
+            "plastic" => Some(Material::plastic(vec3(0.84, 0.115, 0.035))),
+            "rubber" => Some(Material::rubber()),
+            "glass" => Some(Material::glass()),
+            _ => return Err("Unknown material".into()),
+        };
+        let (lo, hi) = match &self.source {
+            super::Source::Animated(_, lo, hi) => (*lo, *hi),
+            _ => self.original.bounds().ok_or("Empty scene")?,
+        };
+        let center = lo * 0.5 + hi * 0.5;
+        let radius = (hi - lo).length() * 0.5;
+        let mut light = self.original.lighting.clone();
+        let yaw = angle.to_radians();
+        let rotate = Quat::from_rotation_y(yaw);
+        match studio {
+            "original" => {}
+            "hdri" => {
+                let image = self.environment.clone().ok_or("Open an HDR file first.")?;
+                light.hdri = Some(image.with_rotation(yaw).map_err(|e| e.to_string())?.into());
+                light.studio = None;
+                light.areas.clear();
+                light.ambient = Vec3::splat(0.02);
+                for key in &mut light.lights {
+                    key.radiance *= 0.12;
+                }
+            }
+            "softbox" | "warm" => {
+                let warm = studio == "warm";
+                light.background = if warm {
+                    vec3(0.067, 0.037, 0.027)
+                } else {
+                    vec3(0.12, 0.14, 0.17)
+                };
+                light.ambient = if warm {
+                    vec3(0.07, 0.048, 0.033)
+                } else {
+                    Vec3::splat(0.085)
+                };
+                light.studio = Some(Studio {
+                    intensity: 0.44,
+                    rotation: 0.,
+                });
+                // A rectangular source supplies a broad highlight and penumbra.
+                for key in &mut light.lights {
+                    key.radiance *= 0.32;
+                }
+                let offset = rotate * vec3(-1.1, 1.65, 1.2);
+                let normal = -offset.normalize();
+                let u = normal.cross(Vec3::Y).normalize();
+                let v = normal.cross(u);
+                let color = if warm {
+                    vec3(7.5, 4.3, 2.1)
+                } else {
+                    vec3(5.8, 6., 6.2)
+                };
+                light.areas = vec![AreaLight::new(
+                    center + radius * offset,
+                    u * (1.8 * radius),
+                    v * (1.25 * radius),
+                    color,
+                )];
+            }
+            _ => return Err("Unknown studio".into()),
+        }
+        if let Some(studio) = &mut light.studio {
+            studio.rotation += yaw;
+        }
+        for lamp in &mut light.lights {
+            lamp.direction = rotate * lamp.direction;
+        }
+        light.exposure += exposure;
+        if !light.is_valid() {
+            return Err("Model scale is outside the studio range".into());
+        }
+
+        let parts = self.original.instances.len();
+        if floor && self.scene.instances.len() == parts {
+            let position = vec3(center.x, lo.y - radius * 0.001, center.z);
+            let span = radius * 30.;
+            let transform =
+                Mat4::from_translation(position) * Mat4::from_scale(vec3(span, 1., span));
+            let mesh = Mesh::new(
+                vec![
+                    vec3(-1., 0., -1.),
+                    vec3(-1., 0., 1.),
+                    vec3(1., 0., 1.),
+                    vec3(1., 0., -1.),
+                ],
+                vec![[0, 1, 2], [0, 2, 3]],
+            )
+            .map_err(|e| e.to_string())?;
+            let slate = Material {
+                albedo: vec3(0.125, 0.147, 0.17),
+                roughness: 0.54,
+                ..Default::default()
+            };
+            self.scene
+                .push(Instance::new(mesh, slate).with_transform(transform));
+        } else if !floor {
+            self.scene.instances.truncate(parts);
+        }
+        self.scene.lighting = light;
+        for (part, original) in self
+            .scene
+            .instances
+            .iter_mut()
+            .zip(&self.original.instances)
+        {
+            part.material = material.unwrap_or(original.material);
+            part.textures = if material.is_some() {
+                None
+            } else {
+                original.textures.clone()
+            };
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::View;
+    const VIEW: View = View {
+        aspect: 1.5,
+        yaw: 0.,
+        pitch: 0.,
+        zoom: 1.,
+        ortho: false,
+    };
+
+    #[test]
+    fn hdr_can_rotate_and_failed_import_keeps_the_previous_environment() {
+        let mut shot = Shot::example("bearing").unwrap();
+        shot.load_environment(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x40\x20\x81")
+            .unwrap();
+        assert!(shot.load_environment(b"invalid").is_err());
+        shot.look("original", "hdri", 0., 60., false).unwrap();
+        let image = shot.scene.lighting.hdri.as_ref().unwrap();
+        assert_eq!(image.dimensions(), (1, 1));
+        assert_eq!(image.rotation(), 60_f32.to_radians());
+    }
+
+    #[test]
+    fn floor_is_excluded_from_fit_and_hidden_below_the_model() {
+        let mut shot = Shot::open("panel.obj", b"v 0 0 0\nv 1 0 0\nv 0 0 2\nf 1 2 3").unwrap();
+        let camera = shot.sample(0., VIEW);
+        shot.look("steel", "softbox", 0., 30., true).unwrap();
+        let on_floor = shot.sample(0., VIEW);
+        assert_eq!(on_floor.eye, camera.eye);
+        assert_eq!(on_floor.target, camera.target);
+        assert!(shot.scene.instances[1].visible);
+        assert_eq!(shot.scene.lighting.areas.len(), 1);
+        shot.sample(
+            0.,
+            View {
+                pitch: -1.2,
+                ..VIEW
+            },
+        );
+        assert!(!shot.scene.instances[1].visible);
+        shot.scene.validate().unwrap();
+    }
+
+    #[test]
+    fn material_changes_are_reversible_and_preserve_pose() {
+        let mut shot = Shot::example("bearing").unwrap();
+        shot.sample(0.42, VIEW);
+        let pose = shot.scene.instances[0].transform;
+        for preset in [
+            "aluminum", "steel", "copper", "anodized", "plastic", "rubber", "glass",
+        ] {
+            shot.look(preset, "warm", -0.2, 75., true).unwrap();
+            shot.scene.validate().unwrap();
+            assert_eq!(
+                shot.scene.instances.len(),
+                shot.original.instances.len() + 1
+            );
+        }
+        assert_eq!(shot.scene.instances[0].material, Material::glass());
+        shot.look("original", "original", 0., 0., false).unwrap();
+        assert_eq!(shot.scene.instances.len(), shot.original.instances.len());
+        assert_eq!(shot.scene.instances[0].transform, pose);
+        assert_eq!(shot.scene.lighting, shot.original.lighting);
+        for (a, b) in shot.scene.instances.iter().zip(&shot.original.instances) {
+            assert_eq!(a.material, b.material);
+        }
+    }
+}

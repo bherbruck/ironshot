@@ -1,0 +1,304 @@
+//! Progressive WebGPU path tracing on native and browser devices.
+//!
+//! Each pixel owns its path sum and RNG stream. Calling [GpuPathTracer::encode]
+//! repeatedly refines a fixed shot. Changing the camera, size, seed, bounce
+//! count or scene starts a new image. Submit each recorded pass in order.
+//! If a host discards a command encoder, call [GpuPathTracer::reset].
+//!
+//! The CPU builds a world-space BVH on scene changes. Camera-only changes
+//! reuse it. Glass supports nested closed solids with consistently oriented
+//! normals, GGX transmission, absorption and homogeneous volume scattering.
+//! Rectangular lights use multiple importance sampling. HDR environments
+//! use RGBE storage and are sampled along the scattered path.
+
+mod atlas;
+mod pipeline;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+mod world;
+
+use super::{Attachments, COLOR, GpuError};
+use crate::{Camera, RenderError, Scene, renderer::validate};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
+    Frame, Renderer,
+    gpu::{readback::Readback, texture},
+};
+use pipeline::{Pass, Pipelines};
+use wgpu::{Buffer, Device, Queue, Texture};
+use world::World;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Settings {
+    camera: Camera,
+    bounces: u32,
+    seed: u32,
+}
+
+struct Image {
+    attachments: Attachments,
+    sum: Buffer,
+    picks: Buffer,
+}
+
+impl Image {
+    fn new(device: &Device, size: wgpu::Extent3d) -> Result<Self, GpuError> {
+        let pixels = u64::from(size.width) * u64::from(size.height);
+        if pixels * 16 > device.limits().max_storage_buffer_binding_size {
+            return Err(GpuError::Limit("trace accumulation buffer"));
+        }
+        let storage = |label, bytes| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: pixels * bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        Ok(Self {
+            attachments: Attachments::new(device, size),
+            sum: storage("Path radiance and center depth", 16),
+            picks: storage("Path center keys", 8),
+        })
+    }
+}
+
+/// One progressive accumulator and BVH cache per viewport.
+pub struct GpuPathTracer {
+    /// New paths per pixel per encode, from 1 through 4096.
+    pub samples: u32,
+    /// Maximum number of secondary rays per path, from 0 through 32.
+    pub bounces: u32,
+    /// Seed shared by all passes in a sequence.
+    pub seed: u32,
+    device: Device,
+    queue: Queue,
+    adapter_name: Option<String>,
+    pipelines: Pipelines,
+    world: Option<World>,
+    image: Option<Image>,
+    settings: Option<Settings>,
+    accumulated: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    export: Option<(Texture, Readback)>,
+}
+
+fn check(samples: u32, bounces: u32) -> Result<(), GpuError> {
+    if !(1..=4096).contains(&samples) {
+        return Err(GpuError::Limit("expected 1..=4096 samples per pass"));
+    }
+    if bounces > 32 {
+        return Err(GpuError::Limit("expected at most 32 bounces"));
+    }
+    Ok(())
+}
+
+impl GpuPathTracer {
+    /// Create a standalone native tracer on the high-performance adapter.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn headless(samples: u32, bounces: u32) -> Result<Self, GpuError> {
+        check(samples, bounces)?;
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))?;
+        let info = adapter.get_info();
+        let mut desc = wgpu::DeviceDescriptor::default();
+        let limits = adapter.limits();
+        desc.required_limits.max_buffer_size = limits.max_buffer_size;
+        desc.required_limits.max_storage_buffer_binding_size =
+            limits.max_storage_buffer_binding_size;
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc))?;
+        let mut tracer = Self::from_device(device, queue, samples, bounces)?;
+        tracer.adapter_name = Some(format!("{} ({:?})", info.name, info.backend));
+        Ok(tracer)
+    }
+
+    /// Share a native host device and its matching queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_device(
+        device: Device,
+        queue: Queue,
+        samples: u32,
+        bounces: u32,
+    ) -> Result<Self, GpuError> {
+        pollster::block_on(Self::from_device_async(device, queue, samples, bounces))
+    }
+
+    /// Compile the compute and resolve pipelines on a native or browser device.
+    pub async fn from_device_async(
+        device: Device,
+        queue: Queue,
+        samples: u32,
+        bounces: u32,
+    ) -> Result<Self, GpuError> {
+        check(samples, bounces)?;
+        if device.limits().max_storage_buffers_per_shader_stage < 8 {
+            return Err(GpuError::Limit(
+                "path tracing requires eight compute storage buffers",
+            ));
+        }
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipelines = Pipelines::new(&device);
+        if let Some(error) = scope.pop().await {
+            return Err(GpuError::Validation(error.to_string()));
+        }
+        Ok(Self {
+            device,
+            queue,
+            pipelines,
+            samples,
+            bounces,
+            seed: 0,
+            adapter_name: None,
+            settings: None,
+            world: None,
+            image: None,
+            accumulated: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            export: None,
+        })
+    }
+
+    pub fn adapter_name(&self) -> Option<&str> {
+        self.adapter_name.as_deref()
+    }
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+    /// Samples recorded, including pending submissions.
+    pub fn accumulated_samples(&self) -> u32 {
+        self.accumulated
+    }
+    /// Discard history while retaining geometry and buffer allocations.
+    pub fn reset(&mut self) {
+        self.accumulated = 0;
+    }
+    pub fn picking_texture(&self) -> Option<&Texture> {
+        self.image.as_ref().map(|i| &i.attachments.ids)
+    }
+    pub fn depth_texture(&self) -> Option<&Texture> {
+        self.image.as_ref().map(|i| &i.attachments.depth)
+    }
+    pub fn linear_texture(&self) -> Option<&Texture> {
+        self.image.as_ref().map(|i| &i.attachments.linear)
+    }
+
+    /// Add one pass, then resolve the running mean to a [COLOR] attachment.
+    /// Pick keys and normalized depth come from the unjittered center ray.
+    pub fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        target: &Texture,
+    ) -> Result<(), RenderError> {
+        validate(scene, camera)?;
+        check(self.samples, self.bounces)?;
+        let size = target.size();
+        if target.format() != COLOR
+            || target.sample_count() != 1
+            || target.mip_level_count() != 1
+            || size.depth_or_array_layers != 1
+            || target.dimension() != wgpu::TextureDimension::D2
+            || !target
+                .usage()
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(GpuError::Target.into());
+        }
+        let settings = Settings {
+            camera: *camera,
+            seed: self.seed,
+            bounces: self.bounces,
+        };
+        if self.settings != Some(settings) {
+            self.settings = Some(settings);
+            self.reset();
+        }
+        if self.world.as_ref().is_none_or(|w| !w.matches(scene)) {
+            self.world = Some(World::new(&self.device, scene)?);
+            self.reset();
+        }
+        if self
+            .image
+            .as_ref()
+            .is_none_or(|i| i.attachments.depth.size() != size)
+        {
+            self.image = Some(Image::new(&self.device, size)?);
+            self.reset();
+        }
+        let total = self
+            .accumulated
+            .checked_add(self.samples)
+            .ok_or(GpuError::Limit("path count overflow"))?;
+        self.pipelines.encode(
+            encoder,
+            Pass {
+                device: &self.device,
+                scene,
+                settings,
+                world: self.world.as_ref().unwrap(),
+                image: self.image.as_ref().unwrap(),
+                target,
+                first: self.accumulated,
+                count: self.samples,
+            },
+        );
+        self.accumulated = total;
+        Ok(())
+    }
+
+    /// Native accumulation with readback. Use [Renderer::render_frame] for
+    /// independent, frame-exact output between animation frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_progressive(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        frame: &mut Frame,
+    ) -> Result<(), RenderError> {
+        let size = wgpu::Extent3d {
+            width: frame.width(),
+            height: frame.height(),
+            depth_or_array_layers: 1,
+        };
+        if self
+            .export
+            .as_ref()
+            .is_none_or(|(color, _)| color.size() != size)
+        {
+            if size.width.max(size.height) > self.device.limits().max_texture_dimension_2d {
+                return Err(GpuError::Limit("maximum texture dimension").into());
+            }
+            let readback = Readback::new(&self.device, size.width, size.height)?;
+            self.export = Some((texture(&self.device, size, COLOR), readback));
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let color = self.export.as_ref().unwrap().0.clone();
+        self.encode(&mut encoder, scene, camera, &color)?;
+        let a = &self.image.as_ref().unwrap().attachments;
+        let readback = &self.export.as_ref().unwrap().1;
+        readback.copy(&mut encoder, &color, &a.linear, &a.ids, &a.depth);
+        self.queue.submit([encoder.finish()]);
+        readback.read(&self.device, frame)?;
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Renderer for GpuPathTracer {
+    fn render_frame(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        frame: &mut Frame,
+    ) -> Result<(), RenderError> {
+        self.reset();
+        self.render_progressive(scene, camera, frame)
+    }
+}

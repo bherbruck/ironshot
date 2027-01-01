@@ -1,17 +1,55 @@
-//! Headless still, sequence, and animated GIF renderer.
+//! Headless still, sequence, and video renderer.
 mod output;
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use ironshot::{
-    Camera, Exposure, Frame, PathTracer, Rasterizer, Renderer,
+    Camera, Exposure, Frame, Material, PathTracer, Rasterizer, Renderer, Scene,
     animation::{FrameRate, Shutter, ShutterKernel},
-    demo, import,
+    demo,
+    denoise::Denoiser,
+    glam::Vec3,
+    import,
+    product::{Rig, ground},
+    shading::Hdri,
+    trace::{AdaptiveSampling, Bvh},
 };
 use std::{
     f32::consts::TAU,
     path::PathBuf,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Set {
+    Softbox,
+    Strip,
+    Catalog,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Finish {
+    Steel,
+    Aluminum,
+    Copper,
+    Anodized,
+    Glass,
+    Rubber,
+    Plastic,
+}
+
+impl Finish {
+    fn material(self) -> Material {
+        match self {
+            Self::Steel => Material::steel(),
+            Self::Aluminum => Material::brushed_aluminum(),
+            Self::Copper => Material::copper(),
+            Self::Anodized => Material::anodized(Vec3::new(0.05, 0.21, 0.5)),
+            Self::Glass => Material::glass(),
+            Self::Rubber => Material::rubber(),
+            Self::Plastic => Material::plastic(Vec3::new(0.83, 0.13, 0.025)),
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,7 +59,7 @@ use std::{
 struct Args {
     /// A GLB, glTF, OBJ or STL file. Omit for the bearing.
     input: Option<PathBuf>,
-    /// Still (.png), animation (.gif), or PNG sequence (directory).
+    /// Still (PNG, EXR), animation (GIF, MP4, MOV), or PNG sequence (directory).
     #[arg(short, long, default_value = "bearing.png")]
     output: PathBuf,
     #[arg(long, default_value_t = 960)]
@@ -36,21 +74,84 @@ struct Args {
     at: u32,
     #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u32).range(1..=240))]
     fps: u32,
+    /// Encode an MP4 with HEVC instead of H.264 (requires FFmpeg with libx265).
+    #[arg(long)]
+    hevc: bool,
     /// Convert a Z-up source model into the renderer's Y-up frame.
     #[arg(long, requires = "input")]
     z_up: bool,
+    /// Use a glTF animation clip (zero-based) instead of a turntable.
+    #[arg(long, requires = "input", conflicts_with = "z_up")]
+    clip: Option<usize>,
     /// Use a parallel projection.
     #[arg(long)]
     ortho: bool,
-    /// Use the headless GPU rasterizer (requires the gpu Cargo feature).
-    #[arg(long, conflicts_with = "trace")]
+    /// Use GPU rasterization or, with --trace, compute path tracing.
+    #[arg(long)]
     gpu: bool,
-    /// Trace this many paths per pixel on the CPU. Zero selects rasterization.
+    /// Trace this many paths per pixel. Zero selects rasterization.
     #[arg(long, default_value_t = 0)]
     trace: u32,
     /// Indirect scattering events per path.
     #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u32).range(0..=32))]
     bounces: u32,
+    /// Stop converged pixels early (CPU path tracing).
+    #[arg(long, conflicts_with = "gpu")]
+    adaptive: bool,
+    /// Apply guided spatial filtering to each frame.
+    #[arg(long, conflicts_with = "temporal")]
+    denoise: bool,
+    /// Accumulate adjacent animation frames with reprojection, then filter.
+    #[arg(long)]
+    temporal: bool,
+    /// Override all model materials.
+    #[arg(long, value_enum)]
+    material: Option<Finish>,
+    /// Place a three-panel studio around the model.
+    #[arg(long, value_enum)]
+    studio: Option<Set>,
+    /// Load a Radiance HDR panorama for lighting and reflections.
+    #[arg(long)]
+    hdri: Option<PathBuf>,
+    /// Rotate the environment in degrees.
+    #[arg(long, requires = "hdri", allow_negative_numbers = true)]
+    rotation: Option<f32>,
+    /// Linear panorama radiance multiplier.
+    #[arg(long, requires = "hdri")]
+    strength: Option<f32>,
+    /// Adjust display exposure in stops. EXR stays scene-linear.
+    #[arg(long, allow_negative_numbers = true)]
+    exposure: Option<f32>,
+    /// Redistribute this fraction of highlight energy into bloom (0..1).
+    #[arg(long, default_value_t = 0.)]
+    bloom: f32,
+    /// Corner light loss (0..1).
+    #[arg(long, default_value_t = 0.)]
+    vignette: f32,
+    /// Monochrome display grain (0..1).
+    #[arg(long, default_value_t = 0.)]
+    grain: f32,
+    /// Apply a display-referred 1D or 3D .cube color table.
+    #[arg(long)]
+    lut: Option<PathBuf>,
+    /// Lens radius in scene units.
+    #[arg(long, conflicts_with = "ortho")]
+    aperture: Option<f32>,
+    /// Axial distance to the focus plane.
+    #[arg(long, requires = "aperture")]
+    focus: Option<f32>,
+    /// Round hard shading edges within this object-space radius (CPU tracer).
+    #[arg(long, conflicts_with = "gpu")]
+    bevel: Option<f32>,
+    /// Add a neutral floor below the subject.
+    #[arg(long, conflicts_with = "shadow_catcher")]
+    ground: bool,
+    /// Export the model and its neutral shadow on a clear background.
+    #[arg(long)]
+    shadow_catcher: bool,
+    /// Clear the camera background. Use --scale for edge coverage.
+    #[arg(long)]
+    transparent: bool,
     /// Spatial supersampling factor along each axis.
     #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u32).range(1..=4))]
     scale: u32,
@@ -68,106 +169,326 @@ struct Args {
     bench: bool,
 }
 
-fn renderer(args: &Args, tracer: PathTracer) -> Result<Box<dyn Renderer>> {
-    if args.gpu {
-        #[cfg(feature = "gpu")]
-        {
-            let gpu = ironshot::gpu::GpuRenderer::headless()
-                .context("initializing the headless GPU renderer")?;
-            if let Some(name) = gpu.adapter_name() {
-                eprintln!("GPU adapter: {name}");
+enum Backend {
+    Preview(Box<dyn Renderer>),
+    Cpu {
+        bvh: Box<Bvh>,
+        adaptive: bool,
+        tracer: PathTracer,
+    },
+    #[cfg(feature = "gpu")]
+    Compute(Box<ironshot::gpu::trace::GpuPathTracer>),
+}
+
+impl Backend {
+    fn new(args: &Args) -> Result<Self> {
+        if args.gpu {
+            #[cfg(feature = "gpu")]
+            {
+                use ironshot::gpu::{GpuRenderer, trace::GpuPathTracer};
+                ensure!(
+                    args.trace <= 4096,
+                    "GPU tracing allows up to 4096 paths per pixel"
+                );
+                if args.trace > 0 {
+                    let gpu = GpuPathTracer::headless(args.trace, args.bounces)?;
+                    eprintln!("GPU tracer: {}", gpu.adapter_name().unwrap_or("unknown"));
+                    return Ok(Self::Compute(Box::new(gpu)));
+                }
+                let gpu = GpuRenderer::headless()?;
+                eprintln!("GPU adapter: {}", gpu.adapter_name().unwrap_or("unknown"));
+                return Ok(Self::Preview(Box::new(gpu)));
             }
-            return Ok(Box::new(gpu));
+            #[cfg(not(feature = "gpu"))]
+            anyhow::bail!("--gpu requires GPU support. Rebuild with --features gpu or omit --gpu");
         }
-        #[cfg(not(feature = "gpu"))]
-        anyhow::bail!(
-            "--gpu requires GPU support. Rebuild with `cargo build --release --features gpu` or omit --gpu"
+        if args.trace > 0 {
+            let mut bvh = Box::<Bvh>::default();
+            if let Some(radius) = args.bevel {
+                ensure!(
+                    radius.is_finite() && radius > 0.,
+                    "bevel radius must be finite and positive"
+                );
+                bvh.set_bevel(radius, 120f32.to_radians());
+            }
+            return Ok(Self::Cpu {
+                bvh,
+                adaptive: args.adaptive,
+                tracer: PathTracer {
+                    samples: args.trace,
+                    bounces: args.bounces,
+                    seed: 0,
+                },
+            });
+        }
+        Ok(Self::Preview(Box::new(Rasterizer::default())))
+    }
+
+    fn draw(&mut self, scene: &Scene, cam: &Camera, target: &mut Frame, seed: u32) -> Result<()> {
+        match self {
+            Self::Preview(renderer) => renderer.render_frame(scene, cam, target)?,
+            #[cfg(feature = "gpu")]
+            Self::Compute(renderer) => {
+                renderer.seed = seed;
+                // Bound the work of each submission on desktop GPUs.
+                let requested = renderer.samples;
+                renderer.reset();
+                let batch = (16_777_216 / (target.width() * target.height())).clamp(1, 64);
+                while renderer.accumulated_samples() < requested {
+                    renderer.samples = (requested - renderer.accumulated_samples()).min(batch);
+                    renderer.render_progressive(scene, cam, target)?;
+                }
+                renderer.samples = requested;
+            }
+            Self::Cpu {
+                tracer,
+                bvh,
+                adaptive,
+            } => {
+                tracer.seed = seed;
+                let prepared = tracer.prepare_cached(scene, bvh);
+                if *adaptive {
+                    prepared.render_adaptive(cam, target, AdaptiveSampling::default());
+                } else {
+                    prepared.render(cam, target);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Shot {
+    scene: Scene,
+    base: Camera,
+    receiver: Option<u32>,
+    motion: Option<import::Motion>,
+}
+
+fn setup(args: &Args, aspect: f32) -> Result<Shot> {
+    ensure!(
+        args.trace > 0
+            || !(args.adaptive
+                || args.aperture.is_some()
+                || args.shadow_catcher
+                || args.bevel.is_some()),
+        "adaptive, aperture, shadow catcher and bevel need --trace N with N > 0"
+    );
+    ensure!(
+        !(args.gpu && args.trace == 0 && (args.studio.is_some() || args.hdri.is_some())),
+        "area lights and HDRI require --trace N on GPU"
+    );
+    let (mut scene, motion) = match (&args.input, args.clip) {
+        (Some(path), Some(clip)) => {
+            let (scene, motion) = import::load_animated(path, clip)?;
+            (scene, Some(motion))
+        }
+        (Some(path), None) => (
+            import::load(path).with_context(|| format!("opening {}", path.display()))?,
+            None,
+        ),
+        _ => (demo::scene()?, None),
+    };
+    if args.input.is_some() {
+        scene.lighting.studio = Some(ironshot::Studio {
+            intensity: 0.35,
+            rotation: 0.,
+        });
+    }
+    for part in &mut scene.instances {
+        if args.z_up {
+            part.transform = ironshot::cad::UpAxis::Z.matrix() * part.transform;
+        }
+        if let Some(finish) = args.material {
+            part.material = finish.material();
+            part.textures = None;
+        }
+    }
+    if args.gpu
+        && scene.instances.iter().any(|p| {
+            args.trace == 0
+                && (p.textures.is_some()
+                    || p.material.anisotropy != 0.
+                    || p.material.subsurface != 0.)
+        })
+    {
+        eprintln!("Omit --gpu for full CPU material shading.");
+    }
+    if args.trace == 0 && scene.instances.iter().any(|p| p.material.transmission > 0.) {
+        eprintln!("Use --trace 32 --bounces 8 for refractive glass.");
+    }
+
+    let (lo, hi) = match &motion {
+        Some(clip) => {
+            let bounds = clip.sampled_bounds(&scene);
+            clip.pose(&mut scene, 0.);
+            bounds
+        }
+        None => scene.bounds(),
+    }
+    .context("no visible geometry")?;
+    let mut camera = if args.input.is_some() {
+        Camera::fit(lo, hi, aspect)
+    } else {
+        demo::camera(aspect)
+    };
+    if args.ortho {
+        camera = camera.orthographic();
+    }
+    if let Some(r) = args.aperture {
+        camera.lens_radius = r;
+        camera.focus_distance = args.focus;
+    }
+    ensure!(
+        camera.is_valid(),
+        "invalid camera, focus distance or lens radius"
+    );
+    if let Some(set) = args.studio {
+        let rig = match set {
+            Set::Strip => Rig::Strip,
+            Set::Catalog => Rig::Catalog,
+            Set::Softbox => Rig::Softbox,
+        };
+        ensure!(
+            rig.apply(&mut scene),
+            "studio requires nondegenerate bounds"
         );
     }
-    if args.trace > 0 {
-        Ok(Box::new(tracer))
-    } else {
-        Ok(Box::new(Rasterizer::default()))
+    if let Some(path) = &args.hdri {
+        let env = Hdri::load(path)?
+            .with_rotation(args.rotation.unwrap_or(0.).to_radians())?
+            .with_strength(args.strength.unwrap_or(1.))?;
+        scene.lighting.hdri = Some(std::sync::Arc::new(env));
+        scene.lighting.lights.clear();
+        scene.lighting.studio = None;
+        scene.lighting.ambient = Vec3::ZERO;
     }
+    if let Some(ev) = args.exposure {
+        scene.lighting.exposure = ev;
+    }
+    let receiver = if args.ground || args.shadow_catcher {
+        let mut floor = Material::srgb(if matches!(args.studio, Some(Set::Catalog)) {
+            [232, 232, 232]
+        } else {
+            [86, 91, 101]
+        });
+        floor.roughness = 0.75;
+        let id = ground(&mut scene, floor).context("failed to position floor")?;
+        args.shadow_catcher.then_some(id)
+    } else {
+        None
+    };
+    scene.validate()?;
+    Ok(Shot {
+        scene,
+        base: camera,
+        receiver,
+        motion,
+    })
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let tracer = PathTracer {
-        samples: args.trace,
-        bounces: args.bounces,
-        ..Default::default()
-    };
-    let mut renderer = renderer(&args, tracer)?;
     let mut frame = Frame::new(args.width, args.height)?;
     if let Some(p) = &args.pick {
         ensure!(
             p[0] < args.width && p[1] < args.height,
             "pick outside viewport"
-        )
+        );
     }
     let rate = FrameRate::new(args.fps, 1)?;
     let period = f64::from(args.frames) / f64::from(args.fps);
     let shutter = Shutter::new(args.shutter, 180, ShutterKernel::Box)?;
+    let Shot {
+        mut scene,
+        base,
+        receiver,
+        motion,
+    } = setup(&args, frame.aspect())?;
+    let lighting = scene.lighting.clone();
+    let mut renderer = Backend::new(&args)?;
     let mut exposure = (args.shutter > 1 || args.scale > 1)
         .then(|| Exposure::new(&frame, args.scale))
         .transpose()?;
-    let mut scene = match &args.input {
-        Some(path) => import::load(path).with_context(|| format!("opening {}", path.display()))?,
-        None => demo::scene()?,
+    let post = ironshot::post::PostProcess {
+        bloom: args.bloom,
+        grain: args.grain,
+        vignette: args.vignette,
+        lut: args
+            .lut
+            .as_ref()
+            .map(|path| -> Result<_> {
+                Ok(ironshot::post::Lut::parse(&std::fs::read_to_string(path)?)?)
+            })
+            .transpose()?,
     };
-    if args.z_up {
-        let basis = ironshot::cad::UpAxis::Z.matrix();
-        for part in &mut scene.instances {
-            part.transform = basis * part.transform;
-        }
-    }
-    if args.input.is_some() {
-        scene.lighting.studio = Some(ironshot::Studio {
-            intensity: 0.35,
-            rotation: 0.0,
-        });
-    }
-    scene.validate()?;
-    let (min, max) = scene.bounds().context("no visible geometry")?;
-    let mut base = if args.input.is_some() {
-        Camera::fit(min, max, frame.aspect())
-    } else {
-        demo::camera(frame.aspect())
-    };
-    if args.ortho {
-        base = base.orthographic()
-    }
-    ensure!(base.is_valid(), "invalid camera for these scene bounds");
-    let lighting = scene.lighting.clone();
-    // A camera-only turntable keeps the same world-space acceleration structure.
-    let model = (args.input.is_some() && args.trace > 0).then(|| std::mem::take(&mut scene));
-    let prepared = model.as_ref().map(|s| tracer.prepare(s));
-    let mut draw = |time: Duration, target: &mut Frame| {
-        let phase = (time.as_secs_f64() / period).fract() as f32;
-        let cam = if args.input.is_some() {
-            base.orbit(TAU * phase, 0.)
-        } else {
-            demo::animate(&mut scene, phase);
-            base
-        };
-        if let Some(static_scene) = &prepared {
-            static_scene.render(&cam, target);
-            Ok(())
-        } else {
-            renderer.render_frame(&scene, &cam, target)
-        }
-    };
+    ensure!(
+        [args.bloom, args.grain, args.vignette]
+            .into_iter()
+            .all(|s| (0.0..=1.0).contains(&s)),
+        "effect amounts must be between 0 and 1"
+    );
+    let grade = args.bloom > 0. || args.grain > 0. || args.vignette > 0. || post.lut.is_some();
     let mut out = output::Output::new(&args)?;
-    let count = if matches!(out, output::Output::Still(_)) {
+    ensure!(
+        !grade || !matches!(out, output::Output::Exr(_)),
+        "EXR stores scene-linear data, use PNG for display effects"
+    );
+    let count = if matches!(out, output::Output::Still(_) | output::Output::Exr(_)) {
         1
     } else {
         args.frames
     };
+    if grade
+        || args.denoise
+        || args.temporal
+        || args.shadow_catcher
+        || matches!(out, output::Output::Exr(_))
+    {
+        frame.enable_linear();
+    }
+    let mut clean = if let Some(id) = receiver {
+        let mut stage = scene.clone();
+        stage.instances.retain(|p| p.id == id);
+        let mut plate = Frame::new(args.width * args.scale, args.height * args.scale)?;
+        plate.enable_linear();
+        Some((stage, plate, id))
+    } else {
+        None
+    };
+    let mut denoiser = Denoiser::default();
+    let pose = |scene: &mut Scene, time: Duration| {
+        let phase = (time.as_secs_f64() / period).fract() as f32;
+        if let Some(clip) = &motion {
+            clip.pose(scene, phase * clip.duration());
+            base
+        } else if args.input.is_some() {
+            base.orbit(TAU * phase, 0.)
+        } else {
+            demo::animate(scene, phase);
+            base
+        }
+    };
+
     let mut elapsed = Duration::ZERO;
     for i in 0..count {
         let index = u64::from(args.at) + u64::from(i);
         let start = Instant::now();
+        let seed = if args.temporal { index as u32 } else { 0 };
+        let mut draw = |time: Duration, target: &mut Frame| -> Result<()> {
+            let cam = pose(&mut scene, time);
+            if motion.is_some() {
+                scene.validate()?;
+            }
+            renderer.draw(&scene, &cam, target, seed)?;
+            if let Some((stage, plate, id)) = &mut clean {
+                renderer.draw(stage, &cam, plate, seed)?;
+                target.shadow_matte(*id, plate)?;
+            } else if args.transparent {
+                target.holdout(|id| id == 0);
+            }
+            Ok(())
+        };
         if let Some(exposure) = &mut exposure {
             exposure.try_render(
                 &mut frame,
@@ -179,6 +500,26 @@ fn main() -> Result<()> {
             draw(rate.time(index), &mut frame)
         }
         .with_context(|| format!("rendering frame {index}"))?;
+        if args.temporal || args.denoise {
+            let center = shutter
+                .samples(rate, index)
+                .nth(usize::from(args.shutter) / 2)
+                .unwrap()
+                .0;
+            let cam = pose(&mut scene, center);
+            if args.temporal {
+                denoiser.temporal(&mut frame, &scene, &cam)?;
+            } else {
+                denoiser.spatial(&mut frame, &scene, &cam)?;
+            }
+        }
+        if grade {
+            post.apply(
+                &mut frame,
+                &lighting,
+                (index % u64::from(args.frames)) as u32,
+            )?;
+        }
         if let Some(id) = args.outline {
             frame.outline(id, [255, 159, 45, 255])
         }

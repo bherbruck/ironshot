@@ -1,0 +1,279 @@
+use super::{Image, Settings, World};
+use crate::{
+    Projection, Scene, ToneMap,
+    gpu::{COLOR, DEPTH, IDS, LINEAR},
+};
+use bytemuck::{Pod, Zeroable};
+use wgpu::{
+    Buffer, Device, Texture,
+    util::{BufferInitDescriptor, DeviceExt},
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    vp: [f32; 16],
+    eye: [f32; 4],
+    forward: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    ambient: [f32; 4],
+    studio: [f32; 4],
+    background: [f32; 4],
+    counts: [u32; 4],
+    image: [u32; 4],
+    panorama: [f32; 4],
+    mean: [f32; 4],
+}
+
+impl Globals {
+    fn new(scene: &Scene, settings: Settings, world: &World, image: &Image) -> Self {
+        let camera = settings.camera;
+        let size = image.attachments.depth.size();
+        let aspect = size.width as f32 / size.height as f32;
+        let light = &scene.lighting;
+        let forward = camera.forward();
+        let right = forward.cross(camera.up).normalize();
+        let up = right.cross(forward);
+        let (scale, focus) = match camera.projection {
+            Projection::Perspective { fov_y } => (
+                (fov_y * 0.5).tan(),
+                camera
+                    .focus_distance
+                    .unwrap_or_else(|| camera.eye.distance(camera.target)),
+            ),
+            Projection::Orthographic { height } => (height * 0.5, 0.),
+        };
+        let profile = match light.tone_map {
+            ToneMap::AgX => 0.,
+            ToneMap::AgXOcio => 1.,
+            ToneMap::Clip => 2.,
+        };
+        Self {
+            vp: camera.view_projection(aspect).to_cols_array(),
+            eye: camera.eye.extend(focus).into(),
+            forward: forward.extend(camera.lens_radius).into(),
+            right: (right * (aspect * scale)).extend(camera.near).into(),
+            up: (up * scale).extend(camera.far).into(),
+            ambient: light.ambient.extend(light.exposure.exp2()).into(),
+            studio: [
+                light.studio.map_or(0., |s| s.intensity),
+                light.studio.map_or(0., |s| s.rotation),
+                profile,
+                0.,
+            ],
+            background: light.background.extend(1.).into(),
+            counts: [
+                (light.lights.len() + light.areas.len()) as u32,
+                world.node_count,
+                settings.bounces,
+                settings.seed,
+            ],
+            image: [size.width, size.height, 0, 0],
+            panorama: light.hdri.as_ref().map_or([0.; 4], |d| {
+                let (w, h) = d.dimensions();
+                [w as f32, h as f32, d.rotation(), d.strength()]
+            }),
+            mean: light
+                .hdri
+                .as_ref()
+                .map_or([0.; 4], |d| d.mean().extend(0.).into()),
+        }
+    }
+}
+
+pub(super) struct Pipelines {
+    integrate: wgpu::ComputePipeline,
+    resolve: wgpu::RenderPipeline,
+}
+
+impl Pipelines {
+    pub fn new(device: &Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Ironshot path tracing"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("geometry.wgsl"),
+                    "\n",
+                    include_str!("../lighting.wgsl"),
+                    "\n",
+                    include_str!("atlas.wgsl"),
+                    "\n",
+                    include_str!("scatter.wgsl"),
+                    "\n",
+                    include_str!("bsdf.wgsl"),
+                    "\n",
+                    include_str!("glass.wgsl"),
+                    "\n",
+                    include_str!("cards.wgsl"),
+                    "\n",
+                    include_str!("integrate.wgsl")
+                )
+                .into(),
+            ),
+        });
+        let integrate = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Trace paths"),
+            layout: None,
+            module: &module,
+            entry_point: Some("integrate"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Resolve accumulated radiance"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("resolve"),
+                compilation_options: Default::default(),
+                targets: &[COLOR, LINEAR, IDS].map(|format| {
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })
+                }),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                depth_write_enabled: Some(true),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { integrate, resolve }
+    }
+
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, pass: Pass<'_>) {
+        let Pass {
+            device,
+            scene,
+            settings,
+            world,
+            image,
+            target,
+            first,
+            count,
+        } = pass;
+        let mut globals = Globals::new(scene, settings, world, image);
+        let [width, height, _, _] = globals.image;
+        let end = first + count;
+        // Bound invocation time and preserve the sum between dispatches.
+        // Every dispatch has its own uniform snapshot, including when the
+        // caller records several frames before a single queue submission.
+        for start in (first..end).step_by(4) {
+            globals.image[2] = start;
+            globals.image[3] = (end - start).min(4);
+            let uniform = device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("Path settings"),
+                contents: bytemuck::bytes_of(&globals),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Trace inputs"),
+                layout: &self.integrate.get_bind_group_layout(0),
+                entries: &[
+                    entry(0, &uniform),
+                    entry(1, &world.objects),
+                    entry(2, &world.lights),
+                    entry(3, &world.nodes),
+                    entry(4, &world.triangles),
+                    entry(5, &image.sum),
+                    entry(6, &image.picks),
+                    entry(9, &world.atlas),
+                    entry(10, &world.dome),
+                ],
+            });
+            let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Integrate"),
+                ..Default::default()
+            });
+            compute.set_pipeline(&self.integrate);
+            compute.set_bind_group(0, &bindings, &[]);
+            compute.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            drop(compute);
+            if end - start <= 4 {
+                self.display(encoder, device, &uniform, image, target);
+            }
+        }
+    }
+
+    fn display(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &Device,
+        uniform: &Buffer,
+        image: &Image,
+        target: &Texture,
+    ) {
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Trace result"),
+            layout: &self.resolve.get_bind_group_layout(0),
+            entries: &[
+                entry(0, uniform),
+                entry(7, &image.sum),
+                entry(8, &image.picks),
+            ],
+        });
+        let a = &image.attachments;
+        let [color, linear, ids, depth] =
+            [target, &a.linear, &a.ids, &a.depth].map(|t| t.create_view(&Default::default()));
+        let colors = [&color, &linear, &ids].map(|view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Resolve"),
+            color_attachments: &colors,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.resolve);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+fn entry(binding: u32, buffer: &Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
+
+pub(super) struct Pass<'a> {
+    pub device: &'a Device,
+    pub scene: &'a Scene,
+    pub settings: Settings,
+    pub world: &'a World,
+    pub image: &'a Image,
+    pub target: &'a Texture,
+    pub first: u32,
+    pub count: u32,
+}

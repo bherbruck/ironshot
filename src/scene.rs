@@ -1,5 +1,5 @@
-use crate::{Lighting, Material};
-use glam::{Mat4, Quat, Vec3, Vec4};
+use crate::{Lighting, Material, texture::TextureSet};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -9,6 +9,8 @@ pub struct Mesh {
     positions: Vec<Vec3>,
     indices: Vec<[u32; 3]>,
     normals: Option<Vec<Vec3>>,
+    uvs: Option<Vec<Vec2>>,
+    tangents: Option<Vec<Vec4>>,
     faces: Option<Vec<u32>>,
     min: Vec3,
     max: Vec3,
@@ -28,6 +30,10 @@ pub enum MeshError {
     NormalCount,
     #[error("normal {0} is zero or not finite")]
     Normal(usize),
+    #[error("expected one finite UV coordinate per position")]
+    Uvs,
+    #[error("expected one finite tangent with handedness +1 or -1 per position")]
+    Tangents,
 }
 
 impl Mesh {
@@ -56,6 +62,8 @@ impl Mesh {
             positions,
             indices,
             normals: None,
+            uvs: None,
+            tangents: None,
             faces: None,
             min,
             max,
@@ -96,6 +104,33 @@ impl Mesh {
     pub fn normals(&self) -> Option<&[Vec3]> {
         self.normals.as_deref()
     }
+    /// Top-left texture origin. UVs outside the unit square follow each map's wrap mode.
+    pub fn with_uvs(mut self, uvs: Vec<Vec2>) -> Result<Self, MeshError> {
+        if uvs.len() != self.positions.len() || uvs.iter().any(|uv| !uv.is_finite()) {
+            return Err(MeshError::Uvs);
+        }
+        self.uvs = Some(uvs);
+        Ok(self)
+    }
+    pub fn uvs(&self) -> Option<&[Vec2]> {
+        self.uvs.as_deref()
+    }
+    /// Tangents use glTF's convention, xyz direction and w handedness.
+    /// Normal maps without this attribute derive a basis from the triangle UVs.
+    pub fn with_tangents(mut self, tangents: Vec<Vec4>) -> Result<Self, MeshError> {
+        if tangents.len() != self.positions.len()
+            || tangents
+                .iter()
+                .any(|t| t.w.abs() != 1.0 || t.truncate().try_normalize().is_none())
+        {
+            return Err(MeshError::Tangents);
+        }
+        self.tangents = Some(tangents);
+        Ok(self)
+    }
+    pub fn tangents(&self) -> Option<&[Vec4]> {
+        self.tangents.as_deref()
+    }
     pub fn bounds(&self) -> (Vec3, Vec3) {
         (self.min, self.max)
     }
@@ -131,6 +166,8 @@ pub struct Instance {
     pub mesh: Arc<Mesh>,
     pub transform: Mat4,
     pub material: Material,
+    /// Optional shared PBR maps. The scalar material remains editable per instance.
+    pub textures: Option<Arc<TextureSet>>,
     /// Stable picking key. Zero is reserved for the background.
     pub id: u32,
     pub visible: bool,
@@ -141,6 +178,7 @@ impl Instance {
         Self {
             mesh: mesh.into(),
             material,
+            textures: None,
             transform: Mat4::IDENTITY,
             id: 0,
             visible: true,
@@ -149,6 +187,11 @@ impl Instance {
     #[must_use]
     pub fn with_transform(mut self, transform: Mat4) -> Self {
         self.transform = transform;
+        self
+    }
+    #[must_use]
+    pub fn with_textures(mut self, textures: impl Into<Arc<TextureSet>>) -> Self {
+        self.textures = Some(textures.into());
         self
     }
 }
@@ -197,6 +240,11 @@ impl Scene {
             if !object.material.is_valid() {
                 return Err(SceneError::Material(id));
             }
+            if let Some(maps) = object.textures.as_deref()
+                && (!maps.is_valid() || (!maps.is_empty() && object.mesh.uvs().is_none()))
+            {
+                return Err(SceneError::Textures(id));
+            }
             let m = object.transform;
             if !m.is_finite()
                 || m.row(3) != Vec4::W
@@ -218,6 +266,8 @@ pub enum SceneError {
     Id(u32),
     #[error("invalid material on instance {0}")]
     Material(u32),
+    #[error("instance {0} needs finite texture transforms, normal scale and UV coordinates")]
+    Textures(u32),
     #[error("instance {0} needs a finite invertible affine transform")]
     Transform(u32),
 }

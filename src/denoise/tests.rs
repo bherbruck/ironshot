@@ -1,0 +1,203 @@
+use super::*;
+use crate::{Instance, Material, Projection, geometry};
+use glam::Mat4;
+
+// The camera sees one world unit per pixel. Depth 0.5 is the z=0 plane.
+fn fixture(w: u32, h: u32) -> (Frame, Scene, Camera) {
+    let mut frame = Frame::new(w, h).unwrap();
+    frame.enable_linear();
+    frame.rgba.fill(255);
+    frame.ids.fill(1);
+    frame.depth.fill(0.5);
+    let mut scene = Scene::default();
+    let part = Instance::new(geometry::cuboid(Vec3::ONE).unwrap(), Material::default());
+    scene.push(part.clone());
+    scene.push(part);
+    let camera = Camera {
+        eye: Vec3::Z * 5.,
+        target: Vec3::ZERO,
+        near: 1.,
+        far: 9.,
+        projection: Projection::Orthographic { height: h as f32 },
+        ..Camera::default()
+    };
+    (frame, scene, camera)
+}
+
+#[test]
+fn spatial_reduces_noise_preserving_hdr_and_surface_boundaries() {
+    let (mut frame, scene, camera) = fixture(24, 16);
+    let mut noise = 0.;
+    for i in 0..frame.ids.len() {
+        let x = i % frame.width;
+        let y = i / frame.width;
+        let error = if (x + y) % 2 == 0 { 0.25 } else { -0.25 };
+        if x >= 16 {
+            frame.ids[i] = 2;
+            frame.linear[i] = Vec3::splat(1.75);
+        } else if x >= 8 {
+            frame.depth[i] = 0.85;
+            frame.linear[i] = Vec3::splat(2.);
+        } else {
+            frame.linear[i] = Vec3::splat(2.5 + error);
+            noise += error * error;
+        }
+        frame.faces[i] = i as u32;
+    }
+    let original = frame.clone();
+    Denoiser::default()
+        .spatial(&mut frame, &scene, &camera)
+        .unwrap();
+    assert_eq!(frame.ids, original.ids);
+    assert_eq!(frame.depth, original.depth);
+    assert_eq!(frame.faces, original.faces);
+    let mut residual = 0.;
+    for (i, &value) in frame.linear.iter().enumerate() {
+        let x = i % frame.width;
+        if x >= 8 {
+            assert!(value.abs_diff_eq(original.linear[i], 1e-5));
+        } else {
+            residual += (value.x - 2.5).powi(2);
+        }
+        assert!(value.min_element() > 1.);
+        assert_eq!(frame.rgba[4 * i..4 * i + 4], scene.lighting.rgba(value));
+    }
+    assert!(residual < 0.25 * noise);
+}
+
+#[test]
+fn static_average_is_linear_and_reset_drops_history() {
+    let (mut frame, scene, camera) = fixture(1, 1);
+    let mut filter = Denoiser::default();
+    for (input, expected) in [(4., 4.), (0., 2.), (5., 3.)] {
+        frame.linear[0] = Vec3::splat(input);
+        filter.temporal(&mut frame, &scene, &camera).unwrap();
+        assert!(frame.linear[0].abs_diff_eq(Vec3::splat(expected), 1e-6));
+    }
+    filter.reset();
+    frame.linear[0] = Vec3::ZERO;
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    assert_eq!(frame.linear[0], Vec3::ZERO);
+}
+
+#[test]
+fn rigid_motion_and_camera_pan_follow_the_same_surface() {
+    for pan in [true, false] {
+        let (mut frame, mut scene, mut camera) = fixture(5, 1);
+        let mut filter = Denoiser::new(0);
+        frame.linear[1] = Vec3::splat(4.);
+        filter.temporal(&mut frame, &scene, &camera).unwrap();
+        if pan {
+            camera = camera.pan(-Vec3::X);
+        } else {
+            scene.instances[0].transform = Mat4::from_translation(Vec3::X);
+        }
+        frame.linear.fill(Vec3::ZERO);
+        frame.linear[3] = Vec3::splat(6.);
+        filter.temporal(&mut frame, &scene, &camera).unwrap();
+        // The object under x=2 was at x=1. The current neighborhood
+        // includes 4 so the previous sample survives clamping unchanged.
+        assert!(frame.linear[2].abs_diff_eq(Vec3::splat(2.), 1e-5));
+    }
+}
+
+#[test]
+fn fractional_motion_blends_valid_perspective_taps() {
+    let (mut frame, mut scene, mut camera) = fixture(5, 1);
+    camera.projection = Projection::Perspective {
+        fov_y: 2. * 0.1_f32.atan(),
+    };
+    let depth = camera
+        .view_projection(frame.aspect())
+        .project_point3(Vec3::ZERO)
+        .z;
+    frame.depth.fill(depth);
+    let mut filter = Denoiser::new(0);
+    frame.linear[1] = Vec3::splat(2.);
+    frame.linear[2] = Vec3::splat(4.);
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+
+    scene.instances[0].transform = Mat4::from_translation(Vec3::X * 0.5);
+    frame.linear.fill(Vec3::ZERO);
+    frame.linear[3] = Vec3::splat(6.);
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    // At z=0 the half-unit shift places the old point halfway between
+    // columns 1 and 2. Average their interpolated color with this frame.
+    assert!(frame.linear[2].abs_diff_eq(Vec3::splat(1.5), 1e-5));
+}
+
+#[test]
+fn moving_history_cannot_leave_a_highlight_trail() {
+    let (mut frame, mut scene, camera) = fixture(5, 1);
+    let mut filter = Denoiser::new(0);
+    frame.linear[1] = Vec3::splat(100.);
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    scene.instances[0].transform = Mat4::from_translation(Vec3::X);
+    frame.linear.fill(Vec3::ZERO);
+    frame.linear[3] = Vec3::splat(2.);
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    assert!(frame.linear[2].abs_diff_eq(Vec3::ONE, 1e-5));
+}
+
+#[test]
+fn disocclusion_rejects_wrong_instance_face_and_depth() {
+    for change in 0..3 {
+        let (mut frame, mut scene, camera) = fixture(5, 1);
+        let mut filter = Denoiser::new(0);
+        frame.linear.fill(Vec3::ONE);
+        match change {
+            0 => frame.ids[1] = 2,
+            1 => frame.faces[1] = 8,
+            _ => frame.depth[1] = 0.2,
+        }
+        filter.temporal(&mut frame, &scene, &camera).unwrap();
+        scene.instances[0].transform = Mat4::from_translation(Vec3::X);
+        frame.ids.fill(1);
+        frame.faces.fill(0);
+        frame.depth.fill(0.5);
+        frame.linear.fill(Vec3::ZERO);
+        frame.linear[3] = Vec3::ONE;
+        filter.temporal(&mut frame, &scene, &camera).unwrap();
+        assert_eq!(frame.linear[2], Vec3::ZERO);
+    }
+}
+
+#[test]
+fn display_exposure_preserves_linear_history_alpha_and_transparent_background() {
+    let (mut frame, mut scene, camera) = fixture(2, 1);
+    frame.rgba[3] = 91;
+    frame.rgba[7] = 0;
+    frame.ids[1] = 0;
+    frame.depth[1] = f32::INFINITY;
+    frame.linear[0] = Vec3::ONE;
+    let mut filter = Denoiser::default();
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    scene.lighting.exposure = 1.;
+    frame.linear[0] = Vec3::ZERO;
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    assert_eq!(frame.linear[0], Vec3::splat(0.5));
+    assert_eq!(frame.rgba[3], 91);
+    assert_eq!(frame.rgba[4..], [0, 0, 0, 0]);
+}
+
+#[test]
+fn missing_linear_and_invalid_inputs_leave_history_intact() {
+    let (mut frame, scene, camera) = fixture(1, 1);
+    let mut filter = Denoiser::default();
+    frame.linear.fill(Vec3::splat(4.));
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    let mut empty = Frame::new(1, 1).unwrap();
+    assert!(matches!(
+        filter.temporal(&mut empty, &scene, &camera),
+        Err(DenoiseError::MissingLinear)
+    ));
+    frame.depth[0] = f32::NAN;
+    assert!(matches!(
+        filter.temporal(&mut frame, &scene, &camera),
+        Err(DenoiseError::InvalidPixel(0))
+    ));
+    frame.depth[0] = 0.5;
+    frame.linear[0] = Vec3::ZERO;
+    filter.temporal(&mut frame, &scene, &camera).unwrap();
+    assert_eq!(frame.linear[0], Vec3::splat(2.));
+}

@@ -1,0 +1,259 @@
+//! World-space BVH serialized in depth-first order. Internal nodes carry
+//! an escape index, so traversal requires no fixed-size stack in WGSL.
+use super::{GpuError, atlas::Atlas};
+use crate::Scene;
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat3, Vec3};
+use std::sync::Arc;
+use wgpu::{
+    Buffer, BufferUsages, Device,
+    util::{BufferInitDescriptor, DeviceExt},
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Triangle {
+    p: [f32; 3],
+    object: u32,
+    e: [f32; 3],
+    face: u32,
+    f: [f32; 3],
+    attributes: u32,
+    normals: [[f32; 4]; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Node {
+    lo: [f32; 3],
+    first: u32,
+    hi: [f32; 3],
+    end: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Object {
+    albedo: [f32; 4],
+    emission: [f32; 4],
+    surface: [f32; 4],
+    axis: [f32; 4],
+    medium: [f32; 4],
+    glass: [f32; 4],
+    keys: [u32; 4],
+    maps: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Light {
+    direction: [f32; 4],
+    radiance: [f32; 4],
+    u: [f32; 4],
+    v: [f32; 4],
+}
+
+fn build(nodes: &mut Vec<Node>, triangles: &mut [Triangle], first: u32) {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = -lo;
+    for tri in triangles.iter() {
+        let p = Vec3::from(tri.p);
+        for corner in [p, p + Vec3::from(tri.e), p + Vec3::from(tri.f)] {
+            lo = lo.min(corner);
+            hi = hi.max(corner);
+        }
+    }
+    let slot = nodes.len();
+    nodes.push(Node {
+        lo: lo.into(),
+        hi: hi.into(),
+        first,
+        end: first + triangles.len() as u32,
+    });
+    if triangles.len() <= 4 {
+        return;
+    }
+    let axis = (hi - lo).max_position();
+    let mid = triangles.len() / 2;
+    let center = |t: &Triangle| t.p[axis] + (t.e[axis] + t.f[axis]) / 3.;
+    triangles.select_nth_unstable_by(mid, |a, b| center(a).total_cmp(&center(b)));
+    let (left, right) = triangles.split_at_mut(mid);
+    build(nodes, left, first);
+    build(nodes, right, first + mid as u32);
+    nodes[slot].first = u32::MAX;
+    nodes[slot].end = nodes.len() as u32;
+}
+
+pub(super) struct World {
+    scene: Scene,
+    pub nodes: Buffer,
+    pub triangles: Buffer,
+    pub objects: Buffer,
+    pub lights: Buffer,
+    pub atlas: Buffer,
+    pub dome: Buffer,
+    pub node_count: u32,
+}
+
+fn upload<T: Pod + Zeroable>(
+    device: &Device,
+    label: &'static str,
+    data: &[T],
+) -> Result<Buffer, GpuError> {
+    let fallback = [T::zeroed()];
+    let contents = bytemuck::cast_slice(if data.is_empty() { &fallback } else { data });
+    if contents.len() as u64 > device.limits().max_storage_buffer_binding_size {
+        return Err(GpuError::Limit(label));
+    }
+    Ok(device.create_buffer_init(&BufferInitDescriptor {
+        label: Some(label),
+        contents,
+        usage: BufferUsages::STORAGE,
+    }))
+}
+
+// One RGBE word per texel keeps an 8K lat-long dome within the default
+// WebGPU 128 MiB storage binding. The exponent is shared by all channels.
+fn rgbe(pixel: Vec3) -> u32 {
+    let peak = pixel.max_element();
+    if peak == 0. {
+        return 0;
+    }
+    let e = peak.log2().ceil().clamp(-126., 127.);
+    let rgb = (pixel / e.exp2() * 255.).round().as_uvec3();
+    u32::from_le_bytes([
+        rgb.x.min(255) as u8,
+        rgb.y.min(255) as u8,
+        rgb.z.min(255) as u8,
+        (e + 128.) as u8,
+    ])
+}
+
+fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+impl World {
+    pub fn matches(&self, scene: &Scene) -> bool {
+        let (a, b) = (&self.scene.lighting, &scene.lighting);
+        same(&a.hdri, &b.hdri)
+            && a.areas == b.areas
+            && a.lights == b.lights
+            && a.background == b.background
+            && a.ambient == b.ambient
+            && a.studio == b.studio
+            && a.exposure == b.exposure
+            && a.tone_map == b.tone_map
+            && self.scene.instances.len() == scene.instances.len()
+            && self
+                .scene
+                .instances
+                .iter()
+                .zip(&scene.instances)
+                .all(|(a, b)| {
+                    Arc::ptr_eq(&a.mesh, &b.mesh)
+                        && same(&a.textures, &b.textures)
+                        && a.transform == b.transform
+                        && a.id == b.id
+                        && a.visible == b.visible
+                        && a.material == b.material
+                })
+    }
+
+    pub fn new(device: &Device, scene: &Scene) -> Result<Self, GpuError> {
+        let mut triangles = Vec::new();
+        let mut objects = Vec::new();
+        let limit = device.limits().max_storage_buffer_binding_size as usize;
+        let mut atlas = Atlas::new(limit);
+        let max_triangles =
+            device.limits().max_storage_buffer_binding_size as usize / size_of::<Triangle>();
+        for inst in scene.instances.iter().filter(|i| i.visible) {
+            let mesh = &inst.mesh;
+            if mesh.indices().len() > max_triangles - triangles.len() {
+                return Err(GpuError::Limit("world-space triangle buffer"));
+            }
+            let model = inst.transform;
+            let mirrored = model.determinant() < 0.;
+            let normal = Mat3::from_mat4(model).inverse().transpose();
+            let m = inst.material;
+            let object = objects.len() as u32;
+            let (keys, maps) = atlas.maps(inst)?;
+            objects.push(Object {
+                albedo: m.albedo.extend(m.metallic).into(),
+                emission: m.emission.extend(m.roughness).into(),
+                surface: [m.base_ior, m.clearcoat, m.coat_roughness, m.coat_ior],
+                axis: m.tangent.extend(m.anisotropy).into(),
+                medium: [m.subsurface, m.scattering, m.phase_g, 0.],
+                glass: m.absorption.extend(m.transmission).into(),
+                keys,
+                maps,
+            });
+            for (i, mut indices) in mesh.indices().iter().copied().enumerate() {
+                // Preserve the exterior of mirrored CAD solids. Apply the
+                // permutation to normals, UVs and tangent attributes too.
+                if mirrored {
+                    indices.swap(1, 2);
+                }
+                let [p, b, c] =
+                    indices.map(|j| model.transform_point3(mesh.positions()[j as usize]));
+                let (e, f) = (b - p, c - p);
+                if !e.cross(f).length_squared().is_normal() {
+                    continue;
+                }
+                let normals = mesh.normals().map_or([[0.; 4]; 3], |ns| {
+                    indices.map(|j| (normal * ns[j as usize]).extend(0.).into())
+                });
+                triangles.push(Triangle {
+                    p: p.into(),
+                    e: e.into(),
+                    f: f.into(),
+                    object,
+                    face: mesh.face(i),
+                    attributes: atlas.attributes(inst, indices)?,
+                    normals,
+                });
+            }
+        }
+        let mut nodes = Vec::new();
+        if !triangles.is_empty() {
+            build(&mut nodes, &mut triangles, 0);
+        }
+        let mut lights: Vec<_> = scene
+            .lighting
+            .lights
+            .iter()
+            .map(|l| Light {
+                direction: l.direction.extend(0.).into(),
+                radiance: l.radiance.extend(0.).into(),
+                ..Light::zeroed()
+            })
+            .collect();
+        lights.extend(scene.lighting.areas.iter().map(|l| Light {
+            direction: l.center.extend(1.).into(),
+            radiance: l.radiance.extend(if l.two_sided { 1. } else { 0. }).into(),
+            u: l.u.extend(0.).into(),
+            v: l.v.extend(0.).into(),
+        }));
+        let mut dome = Vec::new();
+        if let Some(hdri) = &scene.lighting.hdri {
+            if hdri.pixels().len() > limit / 4 {
+                return Err(GpuError::Limit("HDR panorama"));
+            }
+            dome.extend(hdri.pixels().iter().copied().map(rgbe));
+        }
+        Ok(Self {
+            atlas: upload(device, "trace texture atlas", &atlas.data)?,
+            dome: upload(device, "trace HDR dome", &dome)?,
+            scene: scene.clone(),
+            nodes: upload(device, "trace BVH", &nodes)?,
+            node_count: nodes.len() as u32,
+            triangles: upload(device, "trace triangles", &triangles)?,
+            objects: upload(device, "trace objects", &objects)?,
+            lights: upload(device, "trace lights", &lights)?,
+        })
+    }
+}

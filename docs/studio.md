@@ -1,0 +1,51 @@
+# Product rendering and animation
+
+Open the [browser studio](https://bherbruck.github.io/ironshot/) for interactive work. For repeatable exports, build with `cargo build --release --locked --features gpu` and use the executable in `target/release`. The examples below assume that executable is on PATH. The [container](../README.md#run-with-docker) also includes FFmpeg.
+
+## Render the bearing
+
+[![Steel and bronze thrust bearing in strip lighting](studio.png)](bearing.mp4)
+
+```sh
+ironshot --gpu --trace 128 --bounces 6 --denoise --studio strip --vignette .45 --bloom .05 --width 1920 --height 1080 --at 19 -o studio.png
+ironshot --gpu --trace 32 --bounces 5 --temporal --studio strip --vignette .45 --bloom .05 --shutter 2 --width 1280 --height 720 --frames 96 --fps 24 -o bearing.mp4
+```
+
+The first command produced the still above. The linked movie used the same animation settings with a PNG sequence encoded separately as H.264. On one RTX 4090 via Vulkan, rendering the still took 1.27 seconds excluding encoding. This measures one scene and device. Compare other scenes with `--bench`, which renders an entire loop.
+
+## Light a part
+
+```sh
+ironshot bracket.stl --z-up --ortho --material aluminum --studio softbox --trace 128 --adaptive --bevel .2 --denoise --shadow-catcher --scale 2 -o bracket.png
+ironshot lens.glb --gpu --trace 256 --bounces 12 --material glass --studio strip --ground --denoise -o glass.png
+ironshot housing.glb --trace 256 --adaptive --hdri workshop.hdr --rotation 45 --strength .8 --transparent -o plate.exr
+```
+
+- **Lighting.** Try `softbox` for broad highlights, `strip` for long reflections or `catalog` for a light background. Supply a Radiance HDR panorama for reflected light. The backdrop can be independent of the lighting. The CPU tracer importance samples both the panorama and rectangular emitters. The GPU uses multiple importance sampling for rectangles and looks up the RGBE environment along scattered rays. Small, bright features in a panorama can take longer to converge on the GPU.
+- **Materials.** Keep the source materials or override the assembly with steel, aluminum, copper, anodized aluminum, glass, rubber or plastic. Use closed, consistently wound solids for refraction. Allow enough bounces to cross both sides of each nested shell. In Rust, set `Material::absorption` and `scattering` in inverse scene units, and `phase_g` for scattering direction.
+- **Optics.** Set `--aperture` to the lens radius and `--focus` to the distance along the optical axis in scene units. Use `--shutter N` for N exposures across a 180° shutter. Spatial supersampling with `--scale N` multiplies the number of pixels by N². Each exposure receives the full path budget.
+- **Edges.** CPU tracing supports a shading bevel in object units. It softens highlights without changing silhouettes or CAD face IDs. Use real geometry for rounded silhouettes.
+- **Compositing.** Use `--transparent` for a cutout or `--shadow-catcher` to compare against a clean floor and retain a neutral shadow. The latter costs a second render. Camera coverage uses center hits, so supersample for cleaner alpha edges. Use PNG for display color or EXR for premultiplied linear RGBA plus `Depth.NDC`, `Part.ID` and `Face.ID`. Depth is projected, not distance in scene units. The two IDs are uint channels. Alpha comes from the 8-bit coverage plane.
+- **Finishing.** Use `--exposure` in stops, `--bloom`, `--vignette`, `--grain` and a display-referred 1D or 3D `.cube` file with `--lut`. Display effects and outlines are excluded from EXR.
+
+## Animate an assembly
+
+```sh
+ironshot assembly.glb --clip 0 --gpu --trace 16 --temporal --shutter 3 --frames 144 --fps 24 -o assembly.mov
+ironshot assembly.glb --clip 0 --gpu --frames 144 --fps 24 --hevc -o preview.mp4
+```
+
+The CLI fits the camera to the rest bounds and 33 sampled poses, then maps the selected clip to the requested loop length. Fast excursions between samples can leave the frame. Use `--at` to seek. Without a clip the camera orbits the imported model. MP4 defaults to H.264. HEVC requires libx265 and MOV uses ProRes 422 HQ. Use even dimensions. The CLI exports silent video.
+
+For isolated frames use `--denoise`. For sequential frames use `--temporal` to reuse history through rigid motion reprojection and spatial filtering. Temporal results depend on preceding frames. For independent distributed rendering, keep temporal filtering off.
+
+The [Rust API](backends.md) also provides joint animation and skinning, seekable particle and cloth simulation, a multi-track [timeline](../src/edit.rs) with time remapping, linear compositing and mixing of supplied stereo PCM. These are library tools. The viewer and CLI do not expose a timeline editor or audio mixer.
+
+## Scope
+
+Ironshot focuses on CAD previews and product shots. It implements a subset of Bloodshot in Rust with its own scene and renderer APIs. It has no compatibility layer for Blood programs or Blender files.
+
+- The GPU preview draws material factors. Use GPU tracing or the CPU renderers for texture maps. GLB and glTF support the first UV set, normal maps, metallic/roughness, base color, emission and transmission. Imported skins, morph animation, transparency modes, thickness maps and sparse accessors are unsupported.
+- Both tracers use software BVH traversal. CPU tracing adds adaptive sampling and a two-level cache for moving instances. GPU tracing uses portable WGSL compute. The browser falls back to CPU rasterization without WebGPU.
+- The material model includes anisotropic GGX, clearcoat, nested dielectrics and homogeneous volume scattering. Subsurface shading is a local approximation. Overlapping media, specialized caustic solving, full OpenPBR and Cycles shader graphs are outside this implementation.
+- Procedural tools include meshed SDF booleans, Loop subdivision, displacement and strand geometry. The simulation tools cover particles and cloth. Bloodshot's full fluid, fire, fracture, hair dynamics, typography, tracking, sound synthesis and mastering workflows remain unimplemented.
