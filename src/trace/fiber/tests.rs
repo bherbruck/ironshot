@@ -109,6 +109,49 @@ fn transmission_skips_exactly_one_exit_and_retains_neighbour_shadows() {
 }
 
 #[test]
+fn terminal_fibre_dome_respects_opaque_and_partial_sky_blockers() {
+    let (mut scene, camera) = test_scene(StrandProfile::Tube { sides: 12 }, false);
+    scene.lighting.lights.clear();
+    let sky = vec3(0.8, 0.4, 0.2);
+    scene.lighting.ambient = sky;
+    // The camera and guide are both inside the box. Every direction
+    // leaving the guide crosses exactly one wall on its way to the sky.
+    scene.push(Instance::new(
+        geometry::cuboid(Vec3::splat(12.)).unwrap(),
+        Material::default(),
+    ));
+    let clear = Fiber {
+        absorption: Vec3::ZERO,
+        ..Default::default()
+    };
+    let tracer = PathTracer {
+        samples: 64,
+        bounces: 0,
+        seed: 14,
+    };
+    let mut frame = Frame::new(1, 1).unwrap();
+    let mut groups = LightGroups::default();
+    groups.assign("Sky", LightSource::Environment).unwrap();
+    for opacity in [1., 0.75, 0.] {
+        let wall = &mut scene.instances[1].material;
+        if opacity < 1. {
+            wall.alpha_mode = crate::shading::AlphaMode::Blend;
+        }
+        wall.opacity = opacity;
+        let passes = tracer
+            .prepare(&scene)
+            .with_fiber(0, clear)
+            .unwrap()
+            .render_grouped(&camera, &mut frame, None, &groups)
+            .unwrap();
+        let expected = sky * (1. - opacity);
+        assert!(frame.linear().unwrap()[0].abs_diff_eq(expected, 1e-5));
+        assert!(passes.pixels()[0].beauty().abs_diff_eq(expected, 1e-5));
+        assert!(passes.group_pixel(0)[1].abs_diff_eq(expected, 1e-5));
+    }
+}
+
+#[test]
 fn continuation_preserves_clear_fibre_energy_and_group_reconstruction() {
     let (mut scene, camera) = test_scene(StrandProfile::Tube { sides: 16 }, false);
     scene.lighting.ambient = vec3(0.7, 0.35, 0.12);

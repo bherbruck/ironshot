@@ -3,6 +3,25 @@ use crate::{Mesh, Projection};
 use glam::vec3;
 use std::{sync::Arc, time::Instant};
 
+#[test]
+fn query_feature_also_requires_acceleration_structure_limits() {
+    let feature = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    let mut limits = wgpu::Limits {
+        max_acceleration_structures_per_shader_stage: 1,
+        max_blas_geometry_count: 1,
+        max_blas_primitive_count: 1,
+        max_tlas_instance_count: 1,
+        ..Default::default()
+    };
+    assert!(!crate::gpu::trace::hardware::supported(
+        wgpu::Features::empty(),
+        &limits
+    ));
+    assert!(crate::gpu::trace::hardware::supported(feature, &limits));
+    limits.max_acceleration_structures_per_shader_stage = 0;
+    assert!(!crate::gpu::trace::hardware::supported(feature, &limits));
+}
+
 fn portable(device: &GpuPathTracer) -> GpuPathTracer {
     let tracer = GpuPathTracer::from_device(
         device.device().clone(),

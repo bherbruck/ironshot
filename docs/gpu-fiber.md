@@ -74,6 +74,10 @@ Multiple importance sampling combines these paths with HDR, area and
 emissive mesh samples. For a tube, the competing light density includes
 the distance crossed inside the fibre.
 
+At the bounce limit, both tracers test whether the last scattered ray
+can reach ambient or studio light. This keeps a dense lock from receiving
+unoccluded sky light through neighbouring strands.
+
 Native `render_lighting` records these contributions in one integration.
 Paths leaving the first hit on the view side enter glossy passes. Paths
 crossing the surface enter transmission passes. [Light groups](light-groups.md)

@@ -720,10 +720,18 @@ impl PreparedScene<'_> {
             }
             if terminal {
                 if fiber.is_some() {
-                    // As for the GGX terminal approximation, only the
-                    // analytic dome remains. The HDRI was sampled above.
-                    if let Some((dir, factor, _)) = surface.scatter(sample, dim) {
-                        let value = weight * factor * lights.dome(dir);
+                    // The HDRI was sampled above. The last fibre event
+                    // can see the analytic dome only through a clear path.
+                    if (lights.studio.is_some() || lights.ambient.max_element() > 0.)
+                        && let Some((dir, factor, _)) = surface.scatter(sample, dim)
+                    {
+                        let sky = surface.spawn(self, dir);
+                        let visibility = self.bvh.visibility(self.scene, &sky, f32::INFINITY, None);
+                        let value = weight
+                            * factor
+                            * lights.dome(dir)
+                            * visibility
+                            * self.grid_transmission(&sky, 0., f32::INFINITY, true);
                         sum += value;
                         if let Some(out) = passes.as_deref_mut() {
                             out.source(LightSource::Environment, value);

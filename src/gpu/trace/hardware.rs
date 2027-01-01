@@ -8,18 +8,24 @@ use wgpu::{
     util::{BufferInitDescriptor, DeviceExt},
 };
 
+pub(super) fn supported(features: wgpu::Features, limits: &wgpu::Limits) -> bool {
+    features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        && limits.max_acceleration_structures_per_shader_stage > 0
+        && limits.max_blas_geometry_count > 0
+        && limits.max_blas_primitive_count > 0
+        && limits.max_tlas_instance_count > 0
+}
+
 pub(super) fn request(adapter: &wgpu::Adapter, desc: &mut wgpu::DeviceDescriptor<'_>) -> bool {
-    if !adapter
-        .features()
-        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-    {
+    let limits = adapter.limits();
+    if !supported(adapter.features(), &limits) {
         return false;
     }
     desc.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
     desc.required_limits = desc
         .required_limits
         .clone()
-        .using_acceleration_structure_values(adapter.limits());
+        .using_acceleration_structure_values(limits);
     // SAFETY: This explicit opt-in acknowledges wgpu's experimental API
     // risks, including possible soundness bugs. Report any such bugs to
     // gfx-rs/wgpu. Only request ray queries when advertised by the adapter.

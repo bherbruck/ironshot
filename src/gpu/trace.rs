@@ -202,14 +202,7 @@ impl GpuPathTracer {
         samples: u32,
         bounces: u32,
     ) -> Result<Self, GpuError> {
-        let limits = device.limits();
-        let enabled = device
-            .features()
-            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && limits.max_acceleration_structures_per_shader_stage > 0
-            && limits.max_blas_geometry_count > 0
-            && limits.max_blas_primitive_count > 0
-            && limits.max_tlas_instance_count > 0;
+        let enabled = hardware::supported(device.features(), &device.limits());
         Self::init_native(device, queue, samples, bounces, enabled)
     }
 

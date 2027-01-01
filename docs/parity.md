@@ -43,13 +43,13 @@ Run the portable tests first. The second command exercises build configurations 
 cargo test --locked --release
 cargo test --locked --release --no-default-features
 cargo clippy --locked --release --all-features --all-targets -- -D warnings
-node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs web/tests/audio.test.mjs
+node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs web/tests/audio.test.mjs web/tests/plate.test.mjs
 ```
 
-For the integration suite install Blender and FFmpeg, provide local fonts in `IRONSHOT_LATIN_FONT` and `IRONSHOT_RTL_FONT`, and use a supported GPU. Run GPU workloads sequentially. See [browser checks](browser.md) for the Playwright test and [matched shots](cycles.md) for the exact sample settings.
+For the integration suite install Blender, FFmpeg and the optional [STEP worker](step.md), provide local fonts in `IRONSHOT_LATIN_FONT` and `IRONSHOT_RTL_FONT`, and use a supported GPU. Run GPU workloads sequentially. See [browser checks](browser.md) for the Playwright test and [matched shots](cycles.md) for the exact sample settings.
 
 ```sh
 cargo test --locked --release --all-features -- --include-ignored --test-threads=1
 ```
 
-The comparison includes three original Cycles references, two emissive triangles and a [fan assembly with transparent filters](compare/airflow.md). Inspect the worst pixels as well as means. Keep a record of the system, device, driver, sample count and filtering when adding measurements. The full-image and foreground-only errors use different masks and should be compared separately.
+The comparison includes three original Cycles references, two emissive triangles, a [fan assembly with transparent filters](compare/airflow.md) and a [frame of an animated STEP model](compare/coupling.md). Inspect the worst pixels as well as means. Keep a record of the system, device, driver, sample count and filtering when adding measurements. Report full-frame and cropped measurements separately.
