@@ -1,10 +1,11 @@
-// Run against the generated file without a web server. See docs/browser.md.
+// Run against the offline file or a local container. See docs/browser.md.
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readFile } from "node:fs/promises";
-const source = pathToFileURL(resolve(process.argv[2] ?? "target/viewer/index.html")).href;
+const input = process.argv[2] ?? "target/viewer/index.html";
+const source = /^https?:/.test(input) ? new URL(input).href : pathToFileURL(resolve(input)).href;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
 try {
   for (const fallback of [true, false]) {
@@ -18,7 +19,7 @@ try {
       if (event.type() === "error") errors.push(event.text());
     });
     page.on("request", (r) => {
-      if (/^https?:/.test(r.url())) errors.push(r.url());
+      if (r.url() !== source && /^https?:/.test(r.url())) errors.push(r.url());
     });
     if (fallback)
       await page.addInitScript(() => Object.defineProperty(navigator, "gpu", { value: undefined }));

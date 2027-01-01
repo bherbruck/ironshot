@@ -58,4 +58,4 @@ npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 ```
 
-Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Set `REQUIRE_GPU=1` to require WebGPU in the second run. The first run always hides WebGPU and exercises the CPU fallback. Both runs validate local imports, failure recovery, timeline controls, resizing, PNG contents and the absence of HTTP requests. Tests ran on Chromium under Windows, including a simulated portrait viewport.
+To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Set `REQUIRE_GPU=1` to require WebGPU in the second run. The first run always hides WebGPU and exercises the CPU fallback. Both runs validate local imports, failure recovery, timeline controls, resizing, PNG contents and the absence of additional HTTP requests from the page. Tests ran on Chromium under Windows, including a simulated portrait viewport.
