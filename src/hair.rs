@@ -11,6 +11,8 @@
 //! swept, tapered segment contacts between fibres and within each guide.
 //! [Clump] constraints tether fibres along their rest arc length.
 //! Tube and ribbon frames come from [geometry::strands].
+//! Use [Fiber] with [crate::trace::PreparedScene::with_fiber] for
+//! cylinder scattering on animated guides in the CPU tracer.
 //!
 //! ```
 //! use ironshot::{geometry::StrandPoint, glam::Vec3, hair::Groom};
@@ -33,10 +35,12 @@ use thiserror::Error;
 
 mod clump;
 mod contact;
+mod fiber;
 mod playback;
 mod solver;
 pub use clump::Clump;
 pub use contact::{ContactStats, FiberContacts};
+pub use fiber::{Fiber, FiberBsdf, FiberError, FiberResponse, FiberSample};
 pub use playback::Playback;
 use solver::Guide;
 

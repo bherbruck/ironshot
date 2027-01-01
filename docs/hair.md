@@ -11,6 +11,123 @@ cargo run --release --example groom -- lamp.png 18
 
 The lamp uses 56 tapered guides in eight locks, with animated airflow, contacts, clump constraints and a glowing tip on each fibre. It settles for one cycle before recording 64 frames at 25 fps. Selecting a still frame evaluates the same fixed animation steps as the GIF.
 
+## Render a fibre material on the CPU
+
+The [interleaved braid example](../examples/fiber.rs) uses three locks
+with different absorption spectra. The first number is samples per
+pixel and the second is image width.
+
+```sh
+cargo run --release --example fiber -- braid.png 32 720
+```
+
+Use the same `geometry::strands` or `Groom::mesh` output for preview and
+final frames. Attach a `Fiber` to each strand instance on the prepared
+CPU scene. The argument is the zero-based position in `scene.instances`.
+The stable picking ID returned by `Scene::push` has a different meaning.
+
+```rust
+use ironshot::{
+    Camera, Frame, Instance, Material, PathTracer, Scene,
+    geometry::StrandOptions, glam::Vec3, hair::{Fiber, Groom},
+};
+
+fn render_lock(groom: &Groom, camera: &Camera, frame: &mut Frame)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut scene = Scene::default();
+    let strand = Fiber::pigment(0.42, 0.75, Vec3::ONE, 0.3)?;
+    let preview = Material {
+        albedo: strand.bundle_color(),
+        ..Material::default()
+    };
+    let index = scene.instances.len();
+    scene.push(Instance::new(groom.mesh(StrandOptions::default())?, preview));
+    scene.validate()?;
+    let tracer = PathTracer { samples: 32, bounces: 3, seed: 9 };
+    let shot = tracer.prepare(&scene).with_fiber(index, strand)?;
+    shot.render(camera, frame);
+    Ok(())
+}
+```
+
+For animation, update the mesh from the current guide pose before
+preparation. `prepare_cached` also supports `with_fiber`. Apply bindings
+to each newly prepared shot. Multiple calls can assign different
+materials to different instances. Each mesh can contain many guides.
+Rebinding the same index replaces the previous settings.
+
+### Control the appearance
+
+| Control | Meaning |
+| --- | --- |
+| `absorption` | Linear RGB optical depth through a full diameter. A value of 1 leaves about 37% of that channel before interface losses. Zero gives a clear fibre. |
+| `ior` | Relative refractive index from 1.01 to 3. The default is 1.55. |
+| `longitudinal` | Width of the highlight along the fibre, 0.02 to 1. |
+| `azimuthal` | Width around the cross section, 0.02 to 1. |
+| `tilt` | Signed cuticle tilt in radians, −0.3 to +0.3. The default is 3 degrees. Reversing guide direction also reverses this effect. |
+
+Use `Fiber::melanin(eumelanin, pheomelanin)` for nonnegative pigment
+concentrations. `Fiber::pigment(load, redness, dye, azimuthal)` accepts
+normalized pigment load, red pigment fraction and a linear RGB dye.
+White dye leaves the pigment unchanged. To start from a bundle colour,
+set the load to zero and use that colour as the dye. The reflectance fit
+depends on azimuthal roughness. `bundle_color()` gives a corresponding
+preview swatch.
+
+### Scattering, sampling and passes
+
+The model follows Bloodshot's CPU cylinder scattering and pigment
+conventions. The optical depth here is per diameter, twice the
+per-radius coefficient. Scattering combines surface reflection (R),
+transmission (TT), one internal reflection (TRT) and the remaining
+orders. Each term uses dielectric Fresnel factors and exponential
+absorption along refracted chords. A spherical exponential supplies
+longitudinal spread. The three resolved paths have wrapped, truncated
+logistic azimuths. Higher orders use a uniform azimuth.
+
+For a custom integrator, call `Fiber::scattering(tangent, view, h)` once
+per intersection. Both directions point away from the hit, with the
+tangent running from root to tip. The signed width coordinate `h` runs
+from −1 to 1 along the normalized cross product of tangent and view.
+
+- `evaluate(direction)` returns projected RGB and a PDF per steradian.
+  Multiply by incident radiance directly. A surface cosine is already
+  accounted for in the solid-angle measure.
+- `sample(u)` takes four independent variates in [0, 1) and returns a
+  unit direction, PDF and throughput multiplier. All four lobes
+  contribute to the returned density.
+- `albedo()` integrates the response over the full sphere. A colourless
+  fibre without absorption returns one per channel. This is a
+  single-intersection quantity, distinct from the bundle swatch.
+
+The CPU tracer uses the same kernel for direct lights and secondary
+paths, including multiple importance sampling of area lights, emissive
+triangles and HDR environments. Light groups keep their original source
+assignments. At the first hit, outgoing paths on the view side enter
+the glossy passes. Paths crossing the geometric surface enter the
+transmission passes. The ten lighting passes still sum to beauty.
+
+### Geometry and limits
+
+- Use the original row layout, UVs and guide labels from the strand
+  builder. The tracer interpolates the root-to-tip axis and measures
+  the projected span of each tube section. Ribbons approximate one
+  cylinder across their width. They do not model a thick fibre bundle.
+- A ray travelling through a tube skips the immediate exit wall of
+  that guide once. Other guides still cast shadows and scatter light.
+  More bounces improve light transport in dense locks. An individual
+  cylinder's internal reflections count as one interaction.
+- The underlying material supplies emission and alpha coverage. Leave
+  its glass transmission at zero. Fibre scattering replaces GGX,
+  coatings and subsurface response on the CPU. The rasterizer and GPU
+  continue to use the underlying material.
+- The cylinder model assumes local circular sections. Tight bends,
+  intersecting guides, extreme nonuniform scaling and nearby lights
+  comparable in size to a fibre can expose this approximation.
+  Dedicated photon caustics and directional guiding are bypassed at
+  fibre interactions. Other surfaces retain those features.
+
 ## Enable contacts
 
 ```rust

@@ -32,7 +32,9 @@ fn cards(ray:Ray,far:f32,pdf:f32,absorption:vec3f)->vec3f {
            abs(dot(cross(light.u.xyz,offset),area))>half_area {continue;}
         let light_pdf=t*t/projected;
         let weight=select(1.,mis(pdf,light_pdf),pdf>0.);
-        sum+=light.radiance.rgb * weight * exp(-absorption*t);
+        let value=light.radiance.rgb * weight * exp(-absorption*t);
+        sum+=value;
+        // @capture aov_light(2u+i,value);
     }
     return sum;
 }
@@ -94,7 +96,9 @@ fn direct(s:Surface,m:Material,b:Lobe)->vec3f {
             if gain<=0. {continue;}
             intensity*=gain;
         }
-        result+=intensity*light_transfer(s,m,b,l,distance_to_light,pdf,MISS);
+        let value=intensity*light_transfer(s,m,b,l,distance_to_light,pdf,MISS);
+        result+=value;
+        // @capture aov_light(2u+i,value);
     }
     return result;
 }

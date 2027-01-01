@@ -91,8 +91,8 @@ struct Args {
     /// Write native surface, motion and Cryptomatte passes or authored .blend passes.
     #[arg(long)]
     multilayer: bool,
-    /// Include additive direct and indirect lighting in a raw CPU multilayer EXR.
-    #[arg(long, requires = "multilayer", conflicts_with_all=["denoise","temporal","gpu","cycles"])]
+    /// Include additive direct and indirect lighting in a raw CPU or GPU multilayer EXR.
+    #[arg(long, requires = "multilayer", conflicts_with_all=["denoise","temporal","cycles"])]
     lighting_passes: bool,
     /// Group a light by name for EXR relighting. Repeat for each source, e.g. Key=area:0.
     #[arg(long, requires = "lighting_passes", value_name = "NAME=SOURCE")]
@@ -412,6 +412,20 @@ impl Backend {
             Self::Compute(renderer) => {
                 renderer.transparent = transparent;
                 renderer.seed = seed;
+                match capture {
+                    Capture::Beauty => {}
+                    Capture::Lighting => {
+                        return Ok(Some(renderer.render_lighting(scene, cam, target, None)?));
+                    }
+                    Capture::Grouped(groups) => {
+                        return Ok(Some(renderer.render_lighting(
+                            scene,
+                            cam,
+                            target,
+                            Some(groups),
+                        )?));
+                    }
+                }
                 // Bound the work of each submission on desktop GPUs.
                 let requested = renderer.samples;
                 renderer.reset();
@@ -890,6 +904,9 @@ fn main() -> Result<()> {
         motion,
     } = setup(&args, frame.aspect(), false)?;
     let capture = Capture::new(&args, &scene)?;
+    let materials = args
+        .multilayer
+        .then(|| ironshot::trace::passes::MaterialIds::from_scene(&scene));
     let pose = |scene: &mut Scene, time: Duration| -> Result<Camera> {
         let phase = (time.as_secs_f64() / period).fract() as f32;
         if let Some(clip) = &motion {
@@ -1151,8 +1168,8 @@ fn main() -> Result<()> {
         if let Some(qa) = &mut report {
             qa.push(&frame, index)?;
         }
-        if args.multilayer {
-            use ironshot::trace::passes::{Passes, View};
+        if let Some(materials) = &materials {
+            use ironshot::trace::passes::View;
             let mut at = |time| -> Result<_> {
                 let camera = pose(&mut scene, time)?;
                 Ok((scene.clone(), camera))
@@ -1172,13 +1189,17 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|((scene, camera), weight)| (View::new(scene, camera), *weight))
                 .collect::<Vec<_>>();
-            let passes = Passes::render(
+            let passes = capture::surfaces(
+                &renderer,
                 [frame.width(), frame.height()],
                 View::new(&center.0, &center.1),
-                Some(View::new(&before.0, &before.1)),
-                Some(View::new(&after.0, &after.1)),
+                [
+                    View::new(&before.0, &before.1),
+                    View::new(&after.0, &after.1),
+                ],
                 &views,
                 args.matte_samples.unwrap_or(8),
+                materials,
             )?;
             out.layers(&frame, index, &passes, lights.as_ref())?;
         } else {

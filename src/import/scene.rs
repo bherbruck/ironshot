@@ -1,7 +1,7 @@
 use super::{
     GltfScene,
     ImportError::{self, Invalid},
-    Instance, Mesh, Motion, Scene,
+    Mesh, Motion, Scene,
     budget::Budget,
     deform::Deformation,
     materials,
@@ -16,7 +16,7 @@ use gltf::{
     mesh::Mode,
 };
 use std::{
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{HashMap, VecDeque, btree_map, hash_map::Entry},
     sync::Arc,
 };
 
@@ -24,50 +24,6 @@ pub(super) struct Resources<'a> {
     pub surfaces: &'a [materials::Surface],
     pub buffers: &'a [Vec<u8>],
     pub root: Option<&'a std::path::Path>,
-}
-
-#[derive(Default)]
-struct Bindings(HashMap<(usize, usize, Option<usize>), uv::Binding>);
-
-impl Bindings {
-    fn apply(
-        &mut self,
-        primitive: &Primitive<'_>,
-        key: (usize, usize, Option<usize>),
-        source: uv::SourceMaps,
-        instance: &mut Instance,
-        maps: &mut super::images::Maps<'_>,
-        budget: &mut Budget,
-    ) -> Result<Option<uv::Layout>, ImportError> {
-        if source.maps.is_some() && instance.mesh.uvs().is_none() {
-            return Err(ImportError::MissingUv(source.channels.primary()));
-        }
-        if !source.channels.mixed() && primitive.get(&Semantic::Colors(0)).is_none() {
-            instance.textures = source.maps;
-            return Ok(None);
-        }
-        // UV selections and vertex colors depend on both the primitive and
-        // material. Repeated nodes share the same bake across all variants.
-        let binding = match self.0.entry(key) {
-            Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) => {
-                let buffers = maps.buffers();
-                slot.insert(uv::resolve(
-                    primitive,
-                    &instance.mesh,
-                    &source,
-                    buffers,
-                    maps,
-                    budget,
-                )?)
-            }
-        };
-        instance.mesh = binding.mesh.clone();
-        instance.textures = binding.maps.clone();
-        instance.material.albedo *= binding.factor.truncate();
-        instance.material.opacity *= binding.factor.w;
-        Ok(binding.layout)
-    }
 }
 
 /// Breadth-first order keeps IDs stable and avoids recursion on deep assemblies.
@@ -96,7 +52,7 @@ pub(super) fn assemble(
     let mut deformers = Vec::new();
     let mut out = Scene::default();
     let mut meshes = HashMap::new();
-    let mut bindings = Bindings::default();
+    let mut bindings = HashMap::new();
     let mut variants = Vec::new();
     for variant in document.variants().into_iter().flatten() {
         budget.bytes(1, size_of::<String>() + variant.name().len())?;
@@ -170,49 +126,61 @@ pub(super) fn assemble(
             budget.instance(vertices, indices)?;
             let mat = primitive.material();
             let surface = mat.index().map(|i| surfaces[i]).unwrap_or_default();
-            let source = maps.get(&mat, surface.normal)?;
-            let primary = source.channels.primary();
-            // Blender can emit separate meshes that differ only by material.
-            let key = (
-                positions.index(),
-                normals.as_ref().map(Accessor::index),
-                primitive
-                    .get(&Semantic::TexCoords(primary))
-                    .map(|a| a.index()),
-                primitive.get(&Semantic::Tangents).map(|a| a.index()),
-                primitive.indices().map(|a| a.index()),
-            );
-            let key_uv = key.2;
-            let geometry = match meshes.entry(key) {
-                Entry::Occupied(slot) => Arc::clone(slot.get()),
+            // Resolve a primitive once across all requested finishes. The
+            // render mesh and atlas must remain identical when a host swaps
+            // materials, seeks an animation or reuses an instanced part.
+            let binding = match bindings.entry((mesh.index(), primitive.index())) {
+                Entry::Occupied(slot) => slot.into_mut(),
                 Entry::Vacant(slot) => {
-                    budget.bytes(vertices, 48)?;
-                    budget.bytes(indices, 4)?;
-                    Arc::clone(slot.insert(Arc::new(decode(
-                        &primitive, positions, normals, buffers, primary,
-                    )?)))
+                    let mut sources = uv::Sources::new(maps.get(&mat, surface.normal)?);
+                    if alternatives.is_some() {
+                        for mapping in primitive.mappings() {
+                            let alt = mapping.material();
+                            let index = alt
+                                .index()
+                                .ok_or(Invalid("missing glTF variant material"))?;
+                            if let btree_map::Entry::Vacant(slot) = sources.variants.entry(index) {
+                                budget.bytes(1, size_of::<uv::SourceMaps>() + 256)?;
+                                slot.insert(maps.get(&alt, surfaces[index].normal)?);
+                            }
+                        }
+                    }
+                    let primary = sources.primary();
+                    // Blender can emit separate meshes that differ only by material.
+                    let key = (
+                        positions.index(),
+                        normals.as_ref().map(Accessor::index),
+                        primitive
+                            .get(&Semantic::TexCoords(primary))
+                            .map(|a| a.index()),
+                        primitive.get(&Semantic::Tangents).map(|a| a.index()),
+                        primitive.indices().map(|a| a.index()),
+                    );
+                    let geometry = match meshes.entry(key) {
+                        Entry::Occupied(slot) => Arc::clone(slot.get()),
+                        Entry::Vacant(slot) => {
+                            budget.bytes(vertices, 48)?;
+                            budget.bytes(indices, 4)?;
+                            Arc::clone(slot.insert(Arc::new(decode(
+                                &primitive, positions, normals, buffers, primary,
+                            )?)))
+                        }
+                    };
+                    slot.insert(uv::resolve(
+                        &primitive, geometry, sources, &mut maps, budget,
+                    )?)
                 }
             };
-            let mut instance =
-                Instance::new(geometry.clone(), surface.material).with_transform(world);
-            let key = |id| (mesh.index(), primitive.index(), id);
-            let layout = bindings.apply(
-                &primitive,
-                key(mat.index()),
-                source,
-                &mut instance,
-                &mut maps,
-                budget,
-            )?;
+            let mut instance = binding.instance(surface.material, None, world);
             if target_count > 0 || node.skin().is_some() {
                 let deformation = Deformation::read(
                     &primitive,
                     node.skin(),
                     rest,
-                    &geometry,
+                    &binding.original,
                     buffers,
                     budget,
-                    layout,
+                    binding.layout,
                 )?;
                 deformers.push((out.instances.len(), deformation, surface.rotation));
             } else if let Some(rotation) = surface.rotation {
@@ -231,35 +199,8 @@ pub(super) fn assemble(
                         .index()
                         .ok_or(Invalid("missing glTF variant material"))?;
                     let finish = surfaces[index];
-                    let source = maps.get(&alt, finish.normal)?;
-                    let channel = source.channels.primary();
-                    if source.maps.is_some()
-                        && channel != primary
-                        && primitive
-                            .get(&Semantic::TexCoords(channel))
-                            .map(|a| a.index())
-                            != key_uv
-                    {
-                        return Err(Invalid(
-                            "material variants use different UV channels, load one finish at a time",
-                        ));
-                    }
-                    let mut part =
-                        Instance::new(geometry.clone(), finish.material).with_transform(world);
+                    let mut part = binding.instance(finish.material, Some(index), world);
                     part.id = id;
-                    let alt_layout = bindings.apply(
-                        &primitive,
-                        key(Some(index)),
-                        source,
-                        &mut part,
-                        &mut maps,
-                        budget,
-                    )?;
-                    if part.textures.is_some() && alt_layout != layout {
-                        return Err(Invalid(
-                            "material variants need different UV atlases, load one finish at a time",
-                        ));
-                    }
                     if let Some(angle) = finish.rotation {
                         materials::orient(&mut part, angle);
                     }

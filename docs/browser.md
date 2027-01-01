@@ -15,6 +15,7 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Studio → Model scene or Model camera | Choose a glTF scene or view through an authored camera when available |
 | Sequence | Arrange shots on picture tracks, trim, change speed and add transitions |
 | Sequence → Layers | Overlay a scene, reorder tracks, adjust opacity and add gaps or fades |
+| Sequence → Audio | Place WAV files, trim and mix clips, preview sound or include it in a WebM |
 | Clip time | Enter seconds and press Enter to inspect an exact pose |
 | Loop | Repeat the clip or stop at its final key |
 | Drag or touch | Orbit relative to the image |
@@ -61,6 +62,8 @@ The reader checks all section lengths before allocating their contents. Single s
 
 Sequences use version 2 with the same header. JSON holds the source, edit state, ordered shots and byte lengths for the pooled assets. The model and HDR sections contain the corresponding concatenated files. Multiple shots from the same loaded file share one copy. Limits are 4 MiB of settings, 64 MiB of models and 32 MiB of HDR data, with the same per-file limits as version 1. The viewer stages each shot in turn before switching projects. During playback it caches at most two decoded shots alongside the source.
 
+Sequences containing audio use version 3. An additional little-endian 32-bit length after the CRC brings the header to 32 bytes. The original WAV files follow the HDR section and participate in the checksum. The JSON manifest stores file sizes, names and each clip's reference into this pool. Copied clips share one file. **Saving includes the entire WAV file, even for trimmed clips.**
+
 ## Edit a sequence
 
 1. Click **Sequence** in the header. In **Source**, choose a scene, animation clip, view and studio settings. Record any pending camera adjustment with **K**. Select **Add shot** to capture this source, including its entire camera track.
@@ -82,9 +85,21 @@ Sequences support up to eight picture tracks, 32 shots in total and 72,000 frame
 
 Transitions mix within each track before the result covers lower tracks. CPU rendering applies each shot's exposure, composites premultiplied scene-linear colors and applies the first active shot's tone map once. WebGPU returns graded 8-bit pixels, which the viewer converts back to linear display light for compositing. Traced layers each complete their sample budget before the viewer displays the refined composite. Preview can skip frames while decoding assets. PNG preserves uncovered pixels and partial opacity. The preview, WebM and GIF show uncovered areas over black.
 
+### Edit sequence audio
+
+1. Add a picture shot, switch to **Sequence**, then move the playhead to the first frame where you want sound. Choose **Audio → + WAV** or drop a WAV onto the viewer. The waveform appears below the picture tracks. Select a clip from the menu, click its waveform to seek or drag it to move the whole clip.
+2. **Start** is the first audible sequence frame. **End** is the first frame after the clip. **Offset** trims seconds from the beginning of the WAV. **Gain** is in decibels. **Fade in** and **Out** use sequence frames. Leave **Pan** blank to preserve stereo or enter a value from −1 to 1 to place the mono mix between left and right. Scroll the controls sideways on a narrow screen.
+3. **Copy** places the selected clip at the playhead. New clips go on the first free track. Overlapping clips on separate tracks add together. Move them to the same track for a linear crossfade. Use separate tracks for nested clips or three simultaneous sounds. **Undo** in the audio row restores the previous sound edit.
+4. Press **Play** to listen with the picture. Seeking pauses playback. Play again from the new position. Picture length determines the exported duration. The sequence rate and speed determine when clip boundaries fall. An unretimed WAV plays at its original pitch between those boundaries. The preview uses the audio clock, so skipped picture frames do not accumulate drift.
+5. In **Studio**, choose **WebM movie** to export stereo audio. The viewer mixes at 48 kHz, limits samples to the output range and uses the browser's Opus encoder at 128 kb/s. A missing encoder produces an error. GIF has no audio. For an editable copy use **Save project** or **Film + assets ZIP**.
+
+To automate a clip, click **Keys** in its audio row. Seek inside the clip, enter additional gain in dB and stereo balance from −1 to 1, then click **Set key**. Repeat at another position. Gain and balance interpolate linearly between keys and hold beyond the first and last keys. Balance attenuates the opposite channel while keeping stereo separation. Use **Jump to** to edit a key or **Clear keys** to return to the clip's base gain and pan.
+
+The viewer supports eight audio tracks, 32 sound clips, up to 32 MiB per file and 64 MiB of WAV data per sequence. Use mono or stereo PCM at 8–192 kHz with 8, 16, 24 or 32 bits per sample, or 32-bit floating-point WAV. For an audio movie over ten minutes use the native renderer.
+
 ## Exchange films with the native CLI
 
-Open **Studio → Native film JSON** and choose **Open film**. Select the JSON and its local models together. You can also drop those files onto the viewer. Try [showreel.json](../examples/showreel.json) on its own for a three-shot edit with camera motion and a dissolve.
+Open **Studio → Native film JSON** and choose **Open film**. Select the JSON, local models and WAV files together. You can also drop those files onto the viewer. Try [showreel.json](../examples/showreel.json) on its own for a three-shot edit with camera motion and a dissolve.
 
 For models in subdirectories, **Open folder** resolves paths relative to the JSON within the selected directory. Select a folder containing one film JSON. In browsers without directory selection, select the JSON and all referenced models together by filename. Duplicate names require a directory selection. The viewer reads only selected local files and never fetches a URL. Embed glTF buffers and textures in each model. A missing file, unsupported edit or model error leaves the current project open.
 
@@ -105,7 +120,9 @@ MP4 rendering requires FFmpeg. The JSON records the sequence frame rate multipli
 - The viewer supports image-relative and world-relative camera angles, orthographic projection, zoom from 0.35 to 4.5, shifts up to 75% of the frame, roll up to 180°, aperture ratios through 0.12 and focus ratios from 0.1 to 2. Each shot supports 2,048 camera keys and 8,192 motion keys. A film can have up to 4 MiB of JSON and 64 MiB of model data.
 - Assembly finishes, ground planes, clip or AgX tone mapping and native strip, softbox and catalog studios transfer. Choose the **Native film** group in the lighting menu for the CLI rigs. Viewer strip lights map to the native strip rig. Viewer softbox and warm presets map to native softbox. Differences in lighting, display transforms and the stage at which layers are blended can change pixel values.
 
-Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty tracks are omitted. Audio, plates and tracking pins need the native renderer. Native JSON export rejects per-part finish overrides, active HDR lighting and nondefault environment strength, rotation or exposure. Use **Save project** to keep all viewer-specific settings, original key timing, assets and the editable source in a portable `.ironshot` file.
+Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Local WAV strips in `sound` retain their track, `start`, `end`, `offset`, `gain_db`, `fade_in`, `fade_out`, `pan`, `gain_keys`, `pan_keys` and time remapping `keys`. Each curve accepts up to 8,192 keys. A remap spans the entire strip. Use **Clear remap** to return to normal playback before changing its duration. Advanced audio routing, triggers, effects, plates and tracking pins need the native renderer.
+
+Native JSON export rejects per-part finish overrides, active HDR lighting and nondefault environment strength, rotation or exposure. Use **Save project** to keep all viewer-specific settings, original key timing, assets and the editable source in a portable `.ironshot` file.
 
 ## Part finishes
 
@@ -146,7 +163,7 @@ The larger sizes pause playback. With WebGPU path tracing enabled, the renderer 
 
 Open **Studio** and choose an animation format under **Export**.
 
-- **WebM movie** saves a silent, seekable VP8 video. Choose a long edge of 320, 640, 1280 or 1920 pixels. The short edge rounds up to an even number. This option requires the browser's WebCodecs VP8 encoder. If it shows **WebM unavailable**, use a compatible browser or choose GIF. Both formats work offline.
+- **WebM movie** saves a seekable VP8 video and includes an Opus track when the sequence has sound. Choose a long edge of 320, 640, 1280 or 1920 pixels. The short edge rounds up to an even number. This option requires the browser's WebCodecs VP8 encoder. If it shows **WebM unavailable**, use a compatible browser or choose GIF. Both formats work offline.
 - **Looping GIF** saves a repeating animation with a long edge of 320, 640 or 960 pixels.
 
 Choose **Fast preview** for rasterization on either backend. With WebGPU path tracing enabled you can also choose 4, 16 or 32 samples per pixel for each frame. Use tracing for glass, depth of field and indirect lighting. The sample count for the interactive viewport is independent.
@@ -222,14 +239,17 @@ For video export load [movie.js](../web/movie.js) as a classic script and check 
 ## Verify
 
 ```sh
-node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs
+node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs web/tests/audio.test.mjs
 npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
+node web/tests/audio.mjs dist/ironshot.html
 ```
 
 To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run or `CPU_ONLY=1` to disable GPU acceleration and skip that run.
 
 The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, glTF scenes, placed cameras, clip selection, exact seeking, failure recovery, camera editing, project and JSON round trips, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page.
+
+The separate audio test runs on CPU, schedules and inspects actual Web Audio buffers, reopens the local film and portable project, then decodes the exported WebM to verify stereo sample count, active interval and silence.
 
 The sequence test edits three shots, reverses a clip, reorders shots, scrubs a dissolve, restores the edit from a portable project and decodes the exported GIF. The CPU run verifies pixel equality after reopening both a single scene with an HDR panorama and a sequence paused during a transition. It also compares a decoded GIF frame to the keyed preview.
 

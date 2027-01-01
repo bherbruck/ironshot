@@ -24,7 +24,8 @@ struct Face {
 
 #[derive(Debug)]
 pub(super) struct Hull {
-    points: Vec<Vec3>,
+    pub(super) points: Vec<Vec3>,
+    pub(super) triangles: Vec<[usize; 3]>,
     faces: Vec<Face>,
     edges: Vec<[usize; 2]>,
     pub inertia: Mat3,
@@ -69,6 +70,7 @@ impl Hull {
             return Err(RigidError::Hull);
         }
         let mut points = Vec::new();
+        let mut triangles = Vec::with_capacity(mesh.indices().len());
         let mut vertices = HashMap::new();
         let mut directed = HashSet::new();
         let mut planes: Vec<(Vec3, f32)> = Vec::new();
@@ -90,6 +92,7 @@ impl Hull {
                 }
             }
             let [a, b, c] = [i, j, k].map(|t| points[t].as_dvec3());
+            triangles.push([i, j, k]);
             let six = a.dot(b.cross(c));
             if six <= 0. {
                 return Err(RigidError::Hull);
@@ -158,6 +161,7 @@ impl Hull {
                 .fold(f32::INFINITY, f32::min),
             outer: points.iter().map(|p| p.length()).fold(0., f32::max),
             points,
+            triangles,
             faces,
             edges,
             inertia,

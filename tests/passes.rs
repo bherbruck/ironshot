@@ -23,6 +23,117 @@ fn cube(position: Vec3) -> Scene {
     scene
 }
 #[test]
+fn material_mattes_reduce_after_merging_all_contributing_objects() {
+    use ironshot::trace::passes::{Coverage, MaterialIds};
+    let camera = camera();
+    let mut scene = cube(Vec3::ZERO);
+    for _ in 1..9 {
+        scene.push(scene.instances[0].clone());
+    }
+    let mut ids = MaterialIds::from_scene(&scene);
+    assert_eq!(ids.get(9), 1);
+    for i in 1..=6 {
+        ids.assign(i, i + 10).unwrap();
+    }
+    assert!(ids.assign(0, 10).is_err());
+    assert!(ids.assign(9, 0).is_err());
+    let poses: Vec<_> = (1..=9)
+        .map(|part| {
+            let mut pose = scene.clone();
+            for instance in &mut pose.instances {
+                instance.visible = instance.id == part;
+            }
+            pose
+        })
+        .collect();
+    let views: Vec<_> = poses
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (View::new(p, &camera), if i < 6 { 2. } else { 1. }))
+        .collect();
+    let center = View::new(&poses[0], &camera);
+    let passes =
+        Passes::render_with_materials([1, 1], center, None, None, &views, 1, &ids).unwrap();
+    // The three smallest object weights together form the largest material.
+    assert!(
+        passes.coverage()[0]
+            .0
+            .iter()
+            .all(|&(id, _)| (1..=6).contains(&id))
+    );
+    let finish = passes.material_coverage().unwrap()[0];
+    assert_eq!(finish.0[0].0, 1);
+    assert!((finish.0[0].1 - 0.2).abs() < 1e-6);
+    let rebuilt = |matte| {
+        Passes::from_coverage(
+            [1, 1],
+            center,
+            None,
+            None,
+            passes.coverage().to_vec(),
+            matte,
+            &ids,
+        )
+    };
+    let replay = rebuilt(vec![finish]).unwrap();
+    assert_eq!(replay.material_coverage().unwrap()[0].0, finish.0);
+    assert_eq!(replay.surfaces()[0].part, 1);
+    assert!(rebuilt(vec![]).is_err());
+    let mut bad = Coverage::default();
+    bad.0[0] = (1, f32::NAN);
+    assert!(rebuilt(vec![bad]).is_err());
+    bad.0[0] = (1, 0.5);
+    bad.0[1] = (1, 0.25);
+    assert!(rebuilt(vec![bad]).is_err());
+    assert!(
+        Passes::render_with_materials(
+            [1, 1],
+            center,
+            None,
+            None,
+            &views,
+            1,
+            &MaterialIds::from_scene(poses.first().unwrap())
+        )
+        .is_ok()
+    );
+    assert!(
+        Passes::render_with_materials(
+            [1, 1],
+            center,
+            None,
+            None,
+            &views,
+            1,
+            &MaterialIds::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn shared_sampler_identity_is_stable_across_instance_order() {
+    use ironshot::{
+        texture::{Texture, TextureMap, TextureSet},
+        trace::passes::MaterialIds,
+    };
+    let mut scene = cube(Vec3::ZERO);
+    let mut map = TextureMap::new(Texture::from_rgba8(1, 1, vec![0, 31, 12, 255]).unwrap());
+    for i in 0..3 {
+        if i == 2 {
+            map.transform.translation.x = 0.5;
+        }
+        scene.push(scene.instances[0].clone().with_textures(TextureSet {
+            base_color: Some(map.clone()),
+            ..Default::default()
+        }));
+    }
+    scene.instances.reverse();
+    let ids = MaterialIds::from_scene(&scene);
+    assert_eq!([1, 2, 3, 4].map(|part| ids.get(part)), [1, 2, 2, 4]);
+}
+
+#[test]
 fn deformation_and_camera_motion_follow_the_same_surface() {
     let camera = camera();
     let mut scene = Scene::default();
@@ -107,13 +218,15 @@ fn matched_blender_vector_and_cryptomatte() {
         cube(Vec3::ZERO),
         cube(vec3(0.75, 0.5, 0.)),
     );
-    let passes = Passes::render(
+    let ids = ironshot::trace::passes::MaterialIds::from_scene(&b);
+    let passes = Passes::render_with_materials(
         [64, 48],
         View::new(&b, &c),
         Some(View::new(&a, &c)),
         Some(View::new(&d, &c)),
         &[],
         16,
+        &ids,
     )
     .unwrap();
     let mut frame = Frame::new(64, 48).unwrap();
@@ -123,6 +236,9 @@ fn matched_blender_vector_and_cryptomatte() {
     let path = root.path().join("cube.exr");
     let mut out = Multilayer::new(&frame, &passes).unwrap();
     out.name(1, "Cube").unwrap();
+    out.material_name(1, "Material").unwrap();
+    assert!(out.material_name(0, "Reserved").is_err());
+    assert!(out.value("IndexMA", |_| 1.).is_err());
     out.value("Mask", |p| if p.part == 1 { 0.75 } else { 0. })
         .unwrap();
     out.color("Tint", |p| p.normal.abs()).unwrap();
@@ -149,6 +265,9 @@ fn matched_blender_vector_and_cryptomatte() {
     }
     assert_eq!(pixel("CryptoObject00.r").to_bits(), 0xa8fce865);
     assert_eq!(pixel("CryptoObject00.g"), 1.);
+    assert_eq!(pixel("CryptoMaterial00.r").to_bits(), 0x3913209d);
+    assert_eq!(pixel("CryptoMaterial00.g"), 1.);
+    assert_eq!(pixel("IndexMA.X"), 1.);
     assert_eq!(pixel("Tint.B"), 1.);
     assert_eq!(pixel("Mask.X"), 0.75);
     assert_eq!(pixel("Position.Z"), 1.);
@@ -200,7 +319,7 @@ t=scene.node_tree
 t.nodes.clear()
 n=t.nodes.new("CompositorNodeImage")
 n.image=img
-for name in ["Combined","Normal","UV","Vector","CryptoObject00","CryptoObject02","Position"]:
+for name in ["Combined","Normal","UV","Vector","CryptoObject00","CryptoObject02","CryptoMaterial00","CryptoMaterial02","Position"]:
     assert name in n.outputs, name
 crypt=t.nodes.new("CompositorNodeCryptomatteV2")
 crypt.source="IMAGE"
@@ -219,6 +338,10 @@ out=t.nodes.new("CompositorNodeComposite")
 t.links.new(crypt.outputs["Matte"],out.inputs[0])
 scene.render.image_settings.file_format="PNG"
 scene.render.filepath=f+".mask.png"
+bpy.ops.render.render(write_still=True)
+crypt.layer_name="ViewLayer.CryptoMaterial"
+crypt.matte_id="Material.1"
+scene.render.filepath=f+".finish.png"
 bpy.ops.render.render(write_still=True)
 
 "#,
@@ -246,10 +369,22 @@ bpy.ops.render.render(write_still=True)
         "{}",
         String::from_utf8_lossy(&result.stdout)
     );
+    let finish = image::open(dir.path().join("layers.exr.finish.png"))
+        .unwrap()
+        .into_luma8()
+        .into_raw();
     let data = image::open(dir.path().join("layers.exr.mask.png"))
         .unwrap()
         .into_luma8()
         .into_raw();
+    assert!(
+        finish
+            .iter()
+            .zip(&data)
+            .all(|(&m, &o)| m.saturating_add(1) >= o)
+    );
+    assert!(finish.contains(&0) && finish.contains(&255));
+    assert!(finish.iter().any(|&x| (2..=253).contains(&x)));
     assert!(data.iter().filter(|&&x| x == 255).count() > 1000);
     assert!(data.iter().filter(|&&x| x == 0).count() > 40000);
     assert!(data.iter().any(|&x| (2..=253).contains(&x)));

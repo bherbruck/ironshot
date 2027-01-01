@@ -1,7 +1,7 @@
 // The browser encodes VP8 frames. This small WebM writer places each frame
 // in its own cluster so timestamps can use exact WebCodecs microseconds
 // without overflowing the signed 16-bit offset in a SimpleBlock.
-function webm(width, height, fps, frames) {
+function webm(width, height, fps, frames, audio) {
   const uint = (value, bytes = 1) => {
     while (value >= 256 ** bytes) bytes++;
     const out = new Uint8Array(bytes);
@@ -48,12 +48,42 @@ function webm(width, height, fps, frames) {
     element(0x86, "V_VP8"),
     element(0xe0, number(0xb0, width), number(0xba, height)),
   );
-  const tracks = element(0x1654ae6b, track);
+  const entries = [track];
+  if (audio) {
+    const frequency = new DataView(new ArrayBuffer(8));
+    frequency.setFloat64(0, 48000);
+    entries.push(
+      element(
+        0xae,
+        number(0xd7, 2),
+        number(0x73c5, 2),
+        number(0x83, 2),
+        number(0x9c, 0),
+        element(0x86, "A_OPUS"),
+        element(0x63a2, audio.header),
+        number(0x56aa, Math.round((audio.skip * 1e9) / 48000)),
+        number(0x56bb, 80000000),
+        element(0xe1, element(0xb5, frequency), number(0x9f, 2)),
+      ),
+    );
+  }
+  const tracks = element(0x1654ae6b, ...entries);
   const keys = [];
   let offset = info.size + tracks.size;
-  const clusters = frames.map(({ timestamp, key, data }) => {
-    if (key) keys.push({ timestamp, offset });
-    const block = element(0xa3, Uint8Array.of(0x81, 0, 0, key ? 0x80 : 0), data);
+  const packets = audio
+    ? [...frames, ...audio.packets].sort((a, b) => a.timestamp - b.timestamp)
+    : frames;
+  const clusters = packets.map(({ timestamp, key, data, sound, padding }) => {
+    if (key && !sound) keys.push({ timestamp, offset });
+    // The last audio packet may extend past the last picture. Matroska's
+    // signed DiscardPadding field trims this tail with nanosecond precision.
+    const block = padding
+      ? element(
+          0xa0,
+          element(0xa1, Uint8Array.of(0x82, 0, 0, 0), data),
+          element(0x75a2, uint(padding, 4)),
+        )
+      : element(0xa3, Uint8Array.of(sound ? 0x82 : 0x81, 0, 0, key ? 0x80 : 0), data);
     const cluster = element(0x1f43b675, number(0xe7, timestamp), block);
     offset += cluster.size;
     return cluster;
@@ -71,8 +101,106 @@ function webm(width, height, fps, frames) {
         ),
       ),
     );
-  const segment = element(0x18538067, info, tracks, cues(cues(0).size), ...clusters);
+  const segment = element(0x18538067, info, tracks, cues(cues(0).size), new Blob(clusters));
   return new Blob([header, segment], { type: "video/webm" });
+}
+
+class OpusTrack {
+  #encoder;
+  #source;
+  #written = 0;
+  #packets = [];
+  #header;
+  #total;
+
+  constructor(source, fps, record, error) {
+    if (!globalThis.AudioEncoder || !globalThis.AudioData)
+      throw Error(
+        "WebM with audio needs WebCodecs Opus support. Keep the audio in a project or film ZIP.",
+      );
+    this.#source = source;
+    this.#total = Math.ceil((source.frames * 48000) / fps);
+    if (this.#total > 600 * 48000)
+      throw Error("For audio exports longer than ten minutes use the native renderer.");
+    this.#encoder = new AudioEncoder({
+      output: (chunk, metadata) => {
+        const desc = metadata?.decoderConfig?.description;
+        if (desc && !this.#header) {
+          const data = ArrayBuffer.isView(desc)
+            ? new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength)
+            : new Uint8Array(desc);
+          this.#header = data.slice();
+        }
+        const data = record(chunk);
+        if (data)
+          this.#packets.push({
+            data,
+            key: true,
+            sound: true,
+            timestamp: this.#packets.length * 20000,
+          });
+      },
+      error: (e) => error(Error("Opus encoding failed. " + e.message)),
+    });
+    this.#encoder.configure({
+      codec: "opus",
+      sampleRate: 48000,
+      numberOfChannels: 2,
+      bitrate: 128000,
+      opus: { format: "opus", frameDuration: 20000 },
+    });
+  }
+  get busy() {
+    return this.#encoder.encodeQueueSize >= 32;
+  }
+
+  // Feed one packet at a time as pictures arrive. Never materialize the
+  // full stereo mix, even on a long render.
+  through(end) {
+    const { track, fps, length } = this.#source;
+    while (this.#written < end) {
+      const data = track.render(this.#written, 960, fps, length);
+      const block = new AudioData({
+        format: "f32",
+        numberOfFrames: 960,
+        numberOfChannels: 2,
+        sampleRate: 48000,
+        timestamp: Math.round((this.#written * 1e6) / 48000),
+        data,
+      });
+      try {
+        this.#encoder.encode(block);
+      } finally {
+        block.close();
+      }
+      this.#written += 960;
+    }
+  }
+
+  async finish() {
+    // Supply the encoder's lookahead even if the stream ends at an exact
+    // packet boundary. Trim to the number of packets actually needed.
+    this.through(this.#total + 960);
+    await this.#encoder.flush();
+    const header = this.#header;
+    if (
+      !header ||
+      header.length < 19 ||
+      String.fromCharCode(...header.subarray(0, 8)) !== "OpusHead"
+    )
+      throw Error("This browser did not supply an Opus header.");
+    const skip = header[10] + header[11] * 256;
+    const samples = this.#total + skip;
+    const count = Math.ceil(samples / 960);
+    if (this.#packets.length < count) throw Error("Incomplete Opus audio stream.");
+    this.#packets.length = count;
+    this.#packets.at(-1).padding = Math.round(((count * 960 - samples) * 1e9) / 48000);
+    return { header, skip, packets: this.#packets };
+  }
+  free() {
+    if (this.#encoder.state !== "closed") this.#encoder.close();
+    this.#packets = [];
+  }
 }
 
 class WebMovie {
@@ -81,6 +209,7 @@ class WebMovie {
   #error = null;
   #encoder;
   #config;
+  #audio;
 
   static async supported() {
     if (!globalThis.VideoEncoder || !globalThis.VideoFrame) return false;
@@ -98,7 +227,7 @@ class WebMovie {
     }
   }
 
-  constructor(width, height, fps) {
+  constructor(width, height, fps, sound) {
     this.#config = {
       codec: "vp8",
       width,
@@ -107,30 +236,43 @@ class WebMovie {
       bitrate: Math.min(24000000, Math.max(800000, Math.round(width * height * fps * 0.22))),
       latencyMode: "quality",
     };
-    this.#encoder = new VideoEncoder({
-      output: (chunk) => {
-        if (this.#error) return;
-        this.#bytes += chunk.byteLength;
-        if (this.#bytes > 128 * 1024 * 1024) {
-          this.#error = Error("WebM exceeded 128 MiB. Choose a smaller movie size.");
-          return;
-        }
-        const data = new Uint8Array(chunk.byteLength);
-        chunk.copyTo(data);
-        this.#frames.push({ data, timestamp: chunk.timestamp, key: chunk.type === "key" });
-      },
-      error: (error) => (this.#error = error),
-    });
-    this.#encoder.configure(this.#config);
+    const record = (chunk) => {
+      if (this.#error) return;
+      this.#bytes += chunk.byteLength;
+      if (this.#bytes > 128 * 1024 * 1024) {
+        this.#error = Error("WebM exceeded 128 MiB. Choose a smaller movie size.");
+        return;
+      }
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      return data;
+    };
+    if (sound) this.#audio = new OpusTrack(sound, fps, record, (e) => (this.#error = e));
+    try {
+      this.#encoder = new VideoEncoder({
+        output: (chunk) => {
+          const data = record(chunk);
+          if (data)
+            this.#frames.push({ data, timestamp: chunk.timestamp, key: chunk.type === "key" });
+        },
+        error: (error) => (this.#error = error),
+      });
+      this.#encoder.configure(this.#config);
+    } catch (error) {
+      this.#audio?.free();
+      if (this.#encoder && this.#encoder.state !== "closed") this.#encoder.close();
+      throw error;
+    }
   }
 
   get busy() {
     if (this.#error) throw this.#error;
-    return this.#encoder.encodeQueueSize >= 4;
+    return this.#encoder.encodeQueueSize >= 4 || Boolean(this.#audio?.busy);
   }
 
   push(canvas, index) {
     const fps = this.#config.framerate;
+    this.#audio?.through(Math.ceil(((index + 1) * 48000) / fps));
     const timestamp = Math.round((index * 1e6) / fps);
     const duration = Math.round(((index + 1) * 1e6) / fps) - timestamp;
     const frame = new VideoFrame(canvas, { timestamp, duration });
@@ -142,7 +284,7 @@ class WebMovie {
   }
 
   async finish(count) {
-    await this.#encoder.flush();
+    const [, audio] = await Promise.all([this.#encoder.flush(), this.#audio?.finish()]);
     if (this.#error) throw this.#error;
     const { width, height, framerate } = this.#config;
     if (
@@ -151,10 +293,11 @@ class WebMovie {
       this.#frames.some((frame, i) => frame.timestamp !== Math.round((i * 1e6) / framerate))
     )
       throw Error("The VP8 encoder skipped a frame. Try a smaller movie size.");
-    return webm(width, height, framerate, this.#frames);
+    return webm(width, height, framerate, this.#frames, audio);
   }
 
   free() {
+    this.#audio?.free();
     if (this.#encoder.state !== "closed") this.#encoder.close();
     this.#frames = [];
   }

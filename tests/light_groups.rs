@@ -417,3 +417,277 @@ fn invalid_bindings_fail_before_rendering() {
         Err(Error::GroupLimit)
     ));
 }
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+mod gpu {
+    use super::*;
+    use ironshot::{Renderer, gpu::trace::GpuPathTracer};
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn camera_inside_cloudy_glass_records_mesh_light_as_direct_volume() {
+        let mut scene = dark();
+        scene.push(Instance::new(
+            geometry::cuboid(vec3(4., 4., 2.)).unwrap(),
+            Material {
+                scattering: 0.4,
+                base_ior: 1.,
+                roughness: 0.,
+                ..Material::glass()
+            },
+        ));
+        let lamp = scene.push(
+            plane(
+                Vec3::ZERO,
+                0.05,
+                Material {
+                    emission: Vec3::splat(100.),
+                    ..Default::default()
+                },
+            )
+            .with_transform(
+                Mat4::from_translation(Vec3::X)
+                    * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            ),
+        );
+        let config = groups(&[("Lamp", LightSource::Mesh(lamp))]);
+        let camera = Camera {
+            eye: 0.999 * Vec3::Z,
+            ..camera()
+        };
+        let mut gpu = GpuPathTracer::headless(128, 1).unwrap();
+        let mut frame = Frame::new(24, 24).unwrap();
+        let layers = gpu
+            .render_lighting(&scene, &camera, &mut frame, Some(&config))
+            .unwrap();
+        check(&frame, &layers);
+        let expected = (0..512)
+            .map(|i| {
+                let z = 0.999 - (i as f32 + 0.5) * 1.999 / 512.;
+                let r = (1. + z * z).sqrt();
+                0.4 * (-0.4 * (0.999 - z + r)).exp() / (4. * std::f32::consts::PI * r.powi(3))
+            })
+            .sum::<f32>()
+            * 1.999
+            / 512.;
+        let mut measured = 0.;
+        for (i, p) in layers.pixels().iter().enumerate() {
+            let value = p[LightPass::VolumeDirect];
+            assert!(value.abs_diff_eq(layers.group_pixel(i)[1], 1e-5));
+            measured += value.x / 576.;
+        }
+        assert!(
+            (measured / expected - 1.).abs() < 0.03,
+            "measured {measured} expected {expected}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn light_groups_match_analytic_lamps_and_independent_relighting() {
+        let mut gpu = GpuPathTracer::headless(8, 0).unwrap();
+        let mut scene = dark();
+        let mat = Material {
+            emission: vec3(0.06, 0.07, 0.08),
+            ..Default::default()
+        };
+        scene.push(plane(Vec3::ZERO, 1., mat));
+        scene.lighting.lights = vec![
+            DirectionalLight::new(Vec3::Z, Vec3::X),
+            DirectionalLight::new(Vec3::Z, Vec3::Y),
+        ];
+        scene
+            .lighting
+            .punctual
+            .push(PunctualLight::point(Vec3::Z * 2., Vec3::Z * 4.));
+        let bindings = groups(&[
+            ("Key", LightSource::Directional(0)),
+            ("Fill", LightSource::Directional(1)),
+            ("Key", LightSource::Punctual(0)),
+        ]);
+        let mut frame = Frame::new(19, 11).unwrap();
+        let layers = gpu
+            .render_lighting(&scene, &camera(), &mut frame, Some(&bindings))
+            .unwrap();
+        check(&frame, &layers);
+        let brdf = mat.brdf(Vec3::Z, Vec3::Z, Vec3::Z);
+        let p = layers.group_pixel(103);
+        assert!(p[0].abs_diff_eq(mat.emission, 1e-6));
+        assert!(
+            p[1].abs_diff_eq(brdf * (Vec3::X + Vec3::Z), 0.0001),
+            "{p:?}"
+        );
+        assert!(p[2].abs_diff_eq(brdf * Vec3::Y, 0.0001));
+        let gain = vec3(1.5, 0.1, 0.4);
+        scene.lighting.lights[0] = DirectionalLight::new(Vec3::Z, Vec3::X * gain);
+        scene.lighting.punctual[0] = PunctualLight::point(Vec3::Z * 2., Vec3::Z * 4. * gain);
+        let plain = gpu
+            .render_lighting(&scene, &camera(), &mut frame, None)
+            .unwrap();
+        assert!(plain.group_names().is_empty());
+        for (i, &rgb) in frame.linear().unwrap().iter().enumerate() {
+            let src = layers.group_pixel(i);
+            assert!(rgb.abs_diff_eq(src[0] + src[1] * gain + src[2], 1e-5));
+            assert!(rgb.abs_diff_eq(plain.pixels()[i].beauty(), 1e-5));
+        }
+        let invalid = groups(&[("Missing", LightSource::Mesh(991))]);
+        assert!(
+            gpu.render_lighting(&scene, &camera(), &mut frame, Some(&invalid))
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn spectral_transmission_mesh_and_sky_reconstruct_the_ordinary_render() {
+        let mut scene = dark();
+        scene.lighting.background = vec3(0.05, 0.07, 0.12);
+        scene.lighting.hdri = Some(Hdri::new(4, 2, vec![Vec3::Z; 8]).unwrap().into());
+        scene.lighting.areas.push(AreaLight::new(
+            vec3(0.8, 0.9, 2.),
+            Vec3::X,
+            -Vec3::Y,
+            Vec3::Y * 4.,
+        ));
+        let glass = Material {
+            abbe: 30.,
+            scattering: 0.2,
+            ..Material::glass()
+        };
+        scene.push(Instance::new(
+            geometry::sphere(0.52, 32, 16).unwrap(),
+            glass,
+        ));
+        let mut lamp = plane(
+            -Vec3::Z,
+            0.78,
+            Material {
+                emission: Vec3::X * 2.,
+                ..Default::default()
+            },
+        );
+        lamp.visible = false;
+        scene.push(lamp.clone());
+        lamp.visible = true;
+        scene.push(lamp);
+        scene.instances[2].id = 0x12345678;
+        let config = groups(&[
+            ("Emitter", LightSource::Mesh(0x12345678)),
+            ("Card", LightSource::Area(0)),
+            ("Sky", LightSource::Environment),
+            ("Backdrop", LightSource::Background),
+            ("Hidden", LightSource::Mesh(2)),
+        ]);
+        let mut camera = camera();
+        camera.projection = Projection::Orthographic { height: 2. };
+        let mut frame = Frame::new(36, 27).unwrap();
+        for hardware in [false, true] {
+            let mut gpu = if hardware {
+                GpuPathTracer::headless_with_ray_query(24, 6).unwrap()
+            } else {
+                GpuPathTracer::headless(24, 6).unwrap()
+            };
+            if hardware && !gpu.uses_ray_query() {
+                continue;
+            }
+            let layers = gpu
+                .render_lighting(&scene, &camera, &mut frame, Some(&config))
+                .unwrap();
+            check(&frame, &layers);
+            assert!(
+                layers
+                    .pixels()
+                    .iter()
+                    .any(|p| p[LightPass::TransmissionIndirect].x > 0.2)
+            );
+            assert!(
+                layers
+                    .pixels()
+                    .iter()
+                    .any(|p| p[LightPass::Emission].x > 0.2)
+            );
+            assert!(
+                layers
+                    .pixels()
+                    .iter()
+                    .any(|p| p[LightPass::GlossyDirect].y > 0.001)
+            );
+            let mut totals = [Vec3::ZERO; 6];
+            for i in 0..layers.pixels().len() {
+                let colors = layers.group_pixel(i);
+                for (dst, value) in totals.iter_mut().zip(colors) {
+                    *dst += value;
+                }
+                assert_eq!(colors[0], Vec3::ZERO);
+                assert_eq!(colors[5], Vec3::ZERO);
+                for (c, &value) in colors[1..4].iter().enumerate() {
+                    assert_eq!(value[(c + 1) % 3] + value[(c + 2) % 3], 0.);
+                }
+            }
+            assert!(
+                totals[1..5].iter().all(|s| s.max_element() > 0.),
+                "{totals:?}"
+            );
+            let mut ordinary = Frame::new(36, 27).unwrap();
+            ordinary.enable_linear();
+            gpu.render_frame(&scene, &camera, &mut ordinary).unwrap();
+            assert_eq!(ordinary.ids(), frame.ids());
+            let mae = ordinary
+                .linear()
+                .unwrap()
+                .iter()
+                .zip(frame.linear().unwrap())
+                .map(|(a, b)| (*a - *b).abs().element_sum())
+                .sum::<f32>()
+                / (36. * 27. * 3.);
+            assert!(mae < 0.001, "ordinary vs lighting MAE {mae}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn all_group_slots_survive_multiple_bands_and_sample_chunks() {
+        let mut scene = dark();
+        let mut config = LightGroups::default();
+        for i in 1..=31 {
+            let mut part = plane(
+                Vec3::ZERO,
+                0.25,
+                Material {
+                    emission: Vec3::Y,
+                    ..Default::default()
+                },
+            );
+            part.visible = i == 31;
+            let id = scene.push(part);
+            config
+                .assign(&format!("M{i}"), LightSource::Mesh(id))
+                .unwrap();
+        }
+        let mut gpu = GpuPathTracer::headless(1, 0).unwrap();
+        let mut cam = camera();
+        cam.projection = Projection::Orthographic { height: 1. };
+        // 401 × 251 × 43 records at 16 bytes exceeds the 64 MiB staging band.
+        let mut frame = Frame::new(401, 251).unwrap();
+        let layers = gpu
+            .render_lighting(&scene, &cam, &mut frame, Some(&config))
+            .unwrap();
+        check(&frame, &layers);
+        assert_eq!(layers.group_pixel(125 * 401 + 200)[31], Vec3::Y);
+        assert_eq!(layers.group_pixel(251 * 401 - 1)[31], Vec3::ZERO);
+        gpu.transparent = true;
+        gpu.samples = 259;
+        scene.instances[30].material.alpha_mode = AlphaMode::Blend;
+        scene.instances[30].material.opacity = 0.5;
+        let mut frame = Frame::new(27, 13).unwrap();
+        let layers = gpu
+            .render_lighting(&scene, &cam, &mut frame, Some(&config))
+            .unwrap();
+        check(&frame, &layers);
+        let center = 6 * 27 + 13;
+        assert!((80..=180).contains(&frame.rgba()[4 * center + 3]));
+        assert_eq!(layers.group_pixel(center)[31], Vec3::Y);
+        assert_eq!(layers.group_pixel(0)[31], Vec3::ZERO);
+        assert_eq!(gpu.accumulated_samples(), 259);
+    }
+}

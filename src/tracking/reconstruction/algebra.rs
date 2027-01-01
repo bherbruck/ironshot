@@ -93,9 +93,9 @@ pub(super) fn bases(m: DMat3) -> Option<(DMat3, DMat3, f64)> {
     Some((left, right, (mid / hi).sqrt()))
 }
 
-/// Solve an SPD system in place by Cholesky factorization.
-pub(super) fn solve(a: &mut [f64], rhs: &mut [f64]) -> bool {
-    let n = rhs.len();
+/// Replace the lower triangle with L such that A = L L^T.
+pub(super) fn cholesky(a: &mut [f64], n: usize) -> bool {
+    debug_assert_eq!(a.len(), n * n);
     for i in 0..n {
         for j in 0..=i {
             let mut sum = a[i * n + j];
@@ -111,11 +111,28 @@ pub(super) fn solve(a: &mut [f64], rhs: &mut [f64]) -> bool {
                 a[i * n + j] = sum / a[j * n + j];
             }
         }
-        for j in 0..i {
+    }
+    true
+}
+
+/// Solve L x = rhs, skipping known leading zeros in the right-hand side.
+pub(super) fn forward(a: &[f64], rhs: &mut [f64], start: usize) {
+    let n = rhs.len();
+    for i in start..n {
+        for j in start..i {
             rhs[i] -= a[i * n + j] * rhs[j];
         }
         rhs[i] /= a[i * n + i];
     }
+}
+
+/// Solve an SPD system in place by Cholesky factorization.
+pub(super) fn solve(a: &mut [f64], rhs: &mut [f64]) -> bool {
+    let n = rhs.len();
+    if !cholesky(a, n) {
+        return false;
+    }
+    forward(a, rhs, 0);
     for i in (0..n).rev() {
         for j in i + 1..n {
             rhs[i] -= a[j * n + i] * rhs[j];

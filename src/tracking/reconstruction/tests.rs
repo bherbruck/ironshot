@@ -1,6 +1,8 @@
 use super::*;
 use glam::{vec2, vec3};
 
+mod tangential;
+
 #[test]
 fn decoded_plate_sequence_recovers_a_lateral_dolly_without_pins() {
     // A pinhole camera traveling along X sees each front-facing tile
@@ -336,13 +338,7 @@ fn self_calibration_rejects_parallel_motion() {
 #[test]
 fn radial_fit_uses_raw_pixels_and_recovers_a_surveyed_trajectory() {
     let real = points();
-    let ground = Calibration {
-        size: lens().size,
-        focal_px: 480. / (0.5 * lens().fov_y as f64).tan(),
-        k1: -0.17,
-        focal_sigma_px: None,
-        k1_sigma: None,
-    };
+    let ground = Calibration::new(lens().size, 480. / (0.5 * lens().fov_y as f64).tan(), -0.17);
     let mut tracks = noisy();
     for (k, t) in tracks.iter_mut().enumerate() {
         if [0, 2, 4, 6].contains(&k) {

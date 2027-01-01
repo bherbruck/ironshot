@@ -271,6 +271,7 @@ class SequenceEditor {
     this.$ = $;
     this.switchView = switchView;
     this.notify = notify;
+    this.sound = new SoundEditor($, this);
     $("filmFps").onchange = () => {
       this.#commit(this.sequence.items, this.selected, $("filmFps").valueAsNumber, this.frame);
     };
@@ -405,8 +406,9 @@ class SequenceEditor {
     document.body.toggleAttribute("data-editor", open);
   }
 
-  restore({ sequence = new ShotSequence(), edit }) {
+  restore({ sequence = new ShotSequence(), edit, soundtrack }) {
     this.sequence = sequence;
+    this.sound.restore(soundtrack, edit?.audio);
     this.#layersOpen =
       sequence.tracks.length > 1 ||
       sequence.items.some(
@@ -429,11 +431,17 @@ class SequenceEditor {
       preview,
       open: !this.$("editor").hidden,
       fps: this.sequence.fps,
+      audio: this.sound.state(),
     };
   }
 
   sourceMode() {
     if (this.preview) this.#mode(false);
+  }
+
+  jumpTo(frame) {
+    this.frame = Math.max(0, Math.min(frame, this.sequence.length - 1));
+    this.#mode(true);
   }
 
   #mode(preview) {
@@ -482,6 +490,8 @@ class SequenceEditor {
 
   #commit(items, selected, fps = this.sequence.fps, frame) {
     try {
+      if (!items.length && this.sound.track.clips.length)
+        throw Error("Remove the audio clips before deleting the last picture shot.");
       const next = new ShotSequence(items, fps);
       this.#previous = { sequence: this.sequence, selected: this.selected, frame: this.frame };
       this.sequence = next;
@@ -496,6 +506,7 @@ class SequenceEditor {
 
   #paint() {
     const $ = this.$;
+    this.sound.refresh();
     const entry = this.sequence.entries[this.selected];
     $("filmRate").hidden = !entry;
     $("filmFps").value = this.sequence.fps;
@@ -505,7 +516,8 @@ class SequenceEditor {
     $("addShot").hidden = this.preview;
     $("updateShot").hidden = !entry || this.preview;
     $("loadShot").hidden = !entry || !this.preview;
-    $("undoShot").disabled = !this.#previous;
+    $("undoShot").disabled =
+      !this.#previous || Boolean(this.sound.track.clips.length && !this.#previous.sequence.length);
     $("sequenceTime").value = entry
       ? (this.sequence.length / this.sequence.fps / Number(this.speed)).toFixed(2) + " s"
       : "";
@@ -608,6 +620,7 @@ class SequenceEditor {
   }
 
   show(frame, speed) {
+    this.sound.show(frame);
     const layers = this.sequence.sample(frame).layers;
     const $ = this.$;
     const labels = layers.map(

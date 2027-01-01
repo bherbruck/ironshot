@@ -1,7 +1,7 @@
 //! Swept collision intervals, adapted from Bloodshot's sim/rigid/ccd.
 //! The broad phase sweeps both bodies. The narrow phase uses their
 //! relative velocity, so the result is independent of insertion order.
-use super::{Body, Shape, World, collision::Bounds, convex::Posed};
+use super::{Body, RigidError, Shape, World, collision::Bounds, convex::Posed, mesh};
 use glam::{DVec3, Vec3};
 
 /// Continuous collision detection settings for [`World::ccd`].
@@ -39,6 +39,10 @@ fn radii(world: &World, shape: Shape) -> (f32, f32) {
     match shape {
         Shape::Sphere { radius } => (radius, 0.), // Spin cannot move a sphere's surface.
         Shape::Box { half } => (half.min_element(), half.length()),
+        Shape::Mesh(id) => {
+            let solid = &world.solids[id.0];
+            (solid.inner, solid.outer)
+        }
         Shape::Convex(id) => {
             let hull = &world.hulls[id.0];
             (hull.inner, hull.outer)
@@ -223,9 +227,9 @@ pub(super) fn interval(
     tick: u64,
     options: CcdOptions,
     remaining: f32,
-    poses: &mut [Option<Posed>],
+    cache: &mut mesh::Cache,
     bounds: &mut Vec<Bounds>,
-) -> f32 {
+) -> Result<f32, RigidError> {
     let bodies = &bodies[..world.bodies.len()];
     let mut horizon = remaining;
     let gravity = world.gravity.length();
@@ -254,10 +258,7 @@ pub(super) fn interval(
     let mut earliest = horizon;
     bounds.clear();
     for (i, &b) in bodies.iter().enumerate() {
-        let mut swept = match poses[i].as_mut() {
-            Some(pose) => pose.update(b, i),
-            None => Bounds::new(i, b),
-        };
+        let mut swept = cache.bounds(world, i, b);
         if free(world, b, tick) {
             let (inner, outer) = radii(world, b.shape);
             if let Some(floor) = world.floor
@@ -276,7 +277,7 @@ pub(super) fn interval(
             swept.min += delta.min(Vec3::ZERO) - margin;
             swept.max += delta.max(Vec3::ZERO) + margin;
         }
-        bounds.push(swept);
+        bounds.push(mesh::pair_bounds(world, b, swept));
     }
     bounds.sort_unstable_by(|a, b| a.min.x.total_cmp(&b.min.x).then(a.index.cmp(&b.index)));
     for (k, a) in bounds.iter().enumerate() {
@@ -290,7 +291,24 @@ pub(super) fn interval(
             let (i, j) = (a.index, b.index);
             let (left, right) = (bodies[i], bodies[j]);
             let (va, vb) = (velocity(left), velocity(right));
-            if let Some(time) = pair_time(left, right, va, vb, poses[i].as_ref(), poses[j].as_ref())
+            if !free(world, left, tick) && !free(world, right, tick) {
+                continue;
+            }
+            if matches!(left.shape, Shape::Mesh(_)) || matches!(right.shape, Shape::Mesh(_)) {
+                if let Some(time) = cache.time(world, bodies, [i, j], va - vb, horizon)? {
+                    earliest = earliest.min(time as f32);
+                }
+                continue;
+            }
+            let hit = pair_time(
+                left,
+                right,
+                va,
+                vb,
+                cache.poses[i].as_ref(),
+                cache.poses[j].as_ref(),
+            );
+            if let Some(time) = hit
                 && time < f64::from(earliest)
             {
                 let scale = left.position.abs().max(right.position.abs()).max_element();
@@ -304,7 +322,7 @@ pub(super) fn interval(
             }
         }
     }
-    earliest
+    Ok(earliest)
 }
 
 #[cfg(test)]

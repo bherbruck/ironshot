@@ -8,6 +8,7 @@ use super::{
     bvh::{Hit, Ray},
     dielectric::{self, Media},
     dispersion::Band,
+    fiber::Event,
     guiding::{self, Observation, Proposal},
     passes::{LightPass, LightSource, Recorder},
     sampling::{self, Sample},
@@ -33,6 +34,7 @@ struct Surface<'a> {
     eta: Option<f32>,
     diffuse_exit: bool,
     guide: Option<Proposal<'a>>,
+    fiber: Option<&'a Event>,
 }
 
 /// Explicit samples of finite lights are available at both surfaces
@@ -51,7 +53,9 @@ struct DirectOutput<'a, 'b> {
 impl Vertex<'_> {
     fn accepts(&self, dir: Vec3) -> bool {
         match self {
-            Self::Surface(s) => s.normal.dot(dir) > 0.0 && s.geometric.dot(dir) > 0.0,
+            Self::Surface(s) => {
+                s.fiber.is_some() || (s.normal.dot(dir) > 0.0 && s.geometric.dot(dir) > 0.0)
+            }
             Self::Volume { .. } => true,
         }
     }
@@ -65,13 +69,30 @@ impl Vertex<'_> {
             }
         }
     }
+
+    fn spawn(&self, scene: &PreparedScene<'_>, dir: Vec3) -> Ray {
+        match self {
+            Self::Surface(s) => s.spawn(scene, dir),
+            Self::Volume { position, .. } => Ray::new(*position, dir),
+        }
+    }
 }
 
 impl Surface<'_> {
+    fn spawn(&self, scene: &PreparedScene<'_>, dir: Vec3) -> Ray {
+        match self.fiber {
+            Some(fiber) => fiber.spawn(scene, self.origin, dir),
+            None => Ray::new(self.origin, dir),
+        }
+    }
+
     // The reflection evaluator multiplies only the diffuse lobe by
     // (1 - transmission). Suppress it to isolate GGX and clearcoat,
     // including metallic tint, anisotropy and Fresnel attenuation.
     fn glossy_share(&self, dir: Vec3) -> Vec3 {
+        if self.fiber.is_some() {
+            return Vec3::splat(f32::from(dir.dot(self.geometric) >= 0.));
+        }
         if self.diffuse_exit {
             return Vec3::ZERO;
         }
@@ -88,6 +109,10 @@ impl Surface<'_> {
     }
 
     fn response(&self, dir: Vec3) -> (Vec3, f32) {
+        if let Some(fiber) = self.fiber {
+            let response = fiber.kernel.evaluate(dir);
+            return (response.value, response.pdf);
+        }
         let m = &self.material;
         let n = self.normal;
         if self.diffuse_exit {
@@ -107,6 +132,17 @@ impl Surface<'_> {
 
     fn scatter(&self, sample: Sample, base: usize) -> Option<(Vec3, Vec3, f32)> {
         let dim = base + 4;
+        if let Some(fiber) = self.fiber {
+            // The opaque fibre leaves the glass selection dimension free.
+            let u = glam::Vec4::new(
+                sample.draw(base),
+                sample.draw(dim),
+                sample.draw(dim + 1),
+                sample.draw(dim + 2),
+            );
+            let event = fiber.kernel.sample(u)?;
+            return Some((event.direction, event.weight, event.pdf));
+        }
         if self.diffuse_exit {
             let dir = subsurface::cosine(self.normal, sample.disk(dim));
             let pdf = dir.dot(self.normal) * std::f32::consts::FRAC_1_PI;
@@ -202,9 +238,9 @@ impl PreparedScene<'_> {
             if !vertex.accepts(dir) {
                 return Vec3::ZERO;
             }
-            let visibility = self
-                .bvh
-                .visibility(self.scene, &Ray::new(origin, dir), max, None);
+            let shadow = vertex.spawn(self, dir);
+            let remaining = max - (shadow.origin - origin).dot(dir);
+            let visibility = self.bvh.visibility(self.scene, &shadow, remaining, None);
             if visibility == 0.0 {
                 return Vec3::ZERO;
             }
@@ -213,6 +249,7 @@ impl PreparedScene<'_> {
             if proposal.is_none()
                 && let Vertex::Surface(surface) = &vertex
                 && surface.eta.is_none()
+                && surface.fiber.is_none()
                 && !surface.diffuse_exit
             {
                 let n = surface.normal;
@@ -299,7 +336,7 @@ impl PreparedScene<'_> {
         {
             // Test the actual first primitive. A fixed shadow-ray shortening
             // bias can either hit the emitter itself or skip a close blocker.
-            let ray = Ray::new(origin, light.direction);
+            let ray = vertex.spawn(self, light.direction);
             let visibility = self
                 .bvh
                 .visibility(self.scene, &ray, f32::INFINITY, Some(light.key));
@@ -471,27 +508,31 @@ impl PreparedScene<'_> {
             }
             let eta = glass.then(|| media.eta(&material, hit.front_face));
             let terminal = depth == self.settings.bounces;
+            let fiber = self.fiber_event(&hit, view, offset);
             // The component-selection variate is free only on an opaque
             // surface with no subsurface walk. Glass keeps its own PDF.
             let eligible = (self.guide.is_some() || training.is_some())
                 && !terminal
                 && glass_fraction == 0.0
+                && fiber.is_none()
                 && guiding::eligible(&material);
             let mut surface = Surface {
                 material,
                 normal,
                 geometric: hit.normal,
-                origin,
+                origin: if fiber.is_some() { p } else { origin },
                 view,
                 eta,
                 diffuse_exit: false,
+                fiber: fiber.as_ref(),
                 guide: self
                     .guide
                     .as_ref()
                     .filter(|_| eligible)
                     .and_then(|g| g.proposal(origin, normal)),
             };
-            if material.subsurface > 0.0
+            if fiber.is_none()
+                && material.subsurface > 0.0
                 && material.scattering > 0.0
                 && glass_fraction == 0.0
                 && material.metallic < 1.0
@@ -505,7 +546,11 @@ impl PreparedScene<'_> {
                 weight *= gain;
             }
             if let Some(map) = &self.caustics {
-                if glass_fraction == 0.0 && material.metallic < 1.0 && !media.inside() {
+                if fiber.is_none()
+                    && glass_fraction == 0.0
+                    && material.metallic < 1.0
+                    && !media.inside()
+                {
                     let point = if surface.diffuse_exit {
                         surface.origin
                     } else {
@@ -571,14 +616,40 @@ impl PreparedScene<'_> {
                 sum += value;
                 if let Some(out) = passes.as_deref_mut() {
                     if depth == 0 {
-                        out.split(value, weight * glossy, true);
+                        if fiber.is_some() {
+                            let reflected = (weight * glossy).min(value);
+                            out.primary(LightPass::GlossyDirect, reflected);
+                            out.primary(LightPass::TransmissionDirect, value - reflected);
+                        } else {
+                            out.split(value, weight * glossy, true);
+                        }
                     } else {
                         out.deposit(value, false);
                     }
                 }
             }
             if terminal {
-                if !glass {
+                if fiber.is_some() {
+                    // As for the GGX terminal approximation, only the
+                    // analytic dome remains. The HDRI was sampled above.
+                    if let Some((dir, factor, _)) = surface.scatter(sample, dim) {
+                        let value = weight * factor * lights.dome(dir);
+                        sum += value;
+                        if let Some(out) = passes.as_deref_mut() {
+                            out.source(LightSource::Environment, value);
+                            if depth == 0 {
+                                let pass = if dir.dot(surface.geometric) < 0. {
+                                    LightPass::TransmissionDirect
+                                } else {
+                                    LightPass::GlossyDirect
+                                };
+                                out.primary(pass, value);
+                            } else {
+                                out.deposit(value, false);
+                            }
+                        }
+                    }
+                } else if !glass {
                     let mut local = surface.material;
                     if local.transmission > 0.0 {
                         local.albedo *= 1.0 - local.transmission;
@@ -659,7 +730,7 @@ impl PreparedScene<'_> {
                 let Some((dir, factor, pdf)) = surface.scatter(sample, dim) else {
                     break;
                 };
-                if dir.dot(surface.geometric) <= 0.0 {
+                if fiber.is_none() && dir.dot(surface.geometric) <= 0.0 {
                     break;
                 }
                 if eligible && let Some(records) = training.as_deref_mut() {
@@ -668,11 +739,15 @@ impl PreparedScene<'_> {
                 if depth == 0
                     && let Some(out) = passes.as_deref_mut()
                 {
-                    out.reflection(surface.glossy_share(dir));
+                    if fiber.is_some() && dir.dot(surface.geometric) < 0. {
+                        out.transmission();
+                    } else {
+                        out.reflection(surface.glossy_share(dir));
+                    }
                 }
                 weight *= factor;
                 continuation = Some(pdf);
-                ray = Ray::new(surface.origin, dir);
+                ray = surface.spawn(self, dir);
             }
             if !weight.is_finite() || weight.max_element() <= 0.0 {
                 break;

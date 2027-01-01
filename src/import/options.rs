@@ -78,8 +78,9 @@ impl GltfOptions {
     }
 
     /// Load the default scene together with all its alternative finishes.
-    /// All surfaces on each primitive must share one final UV layout.
-    /// For independent layouts, select one finish with [Self::load_variant].
+    /// Independent texture coordinates are resolved together, using a shared
+    /// atlas when affine transforms cannot represent every finish. Select
+    /// one finish with [Self::load_variant] to limit texture memory.
     pub fn load_variants(
         self,
         path: impl AsRef<Path>,

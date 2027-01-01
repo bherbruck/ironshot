@@ -6,7 +6,7 @@ use glam::{DVec3, Mat4, Vec4};
 use std::{collections::BTreeSet, sync::Arc};
 
 mod bvh;
-mod ccd;
+pub(crate) mod ccd;
 mod surface;
 use ccd::Motion;
 use surface::Surface;

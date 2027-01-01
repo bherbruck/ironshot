@@ -1,13 +1,16 @@
-//! Local isotropic remeshing of closed CAD surfaces.
+//! Local isotropic remeshing of CAD solids and trimmed sheets.
 mod operations;
 mod reference;
+mod sheet;
+
+pub use sheet::{remesh_sheet, remesh_sheet_adaptive, validate_sheet};
 
 use super::{GeometryError, Invalid, Mesh, Vec2, Vec3, check_grid, validate_solid};
 use glam::DVec3;
 use reference::Reference;
 use std::collections::{HashMap, HashSet};
 
-/// Quality and resource controls for [`remesh`] and [`remesh_adaptive`].
+/// Quality and resource controls shared by solid and sheet remeshing.
 #[derive(Debug, Clone, Copy)]
 pub struct RemeshOptions {
     /// Number of split, collapse, flip and relaxation sweeps, from 1 to 32.
@@ -15,6 +18,10 @@ pub struct RemeshOptions {
     /// Pin edges whose dihedral angle reaches this threshold in degrees.
     /// At 180 degrees only explicit seams and CAD boundaries are pinned.
     pub crease_degrees: f32,
+    /// Permit midpoint insertion on open sheet boundaries. Set to false
+    /// when a neighboring part needs the original trim segmentation.
+    /// Existing trim vertices stay fixed in both modes.
+    pub split_boundary_edges: bool,
     /// Hard limit, including temporary triangles during a refinement sweep.
     pub max_triangles: usize,
     /// Reject results exceeding this sampled, bidirectional surface distance.
@@ -28,6 +35,7 @@ impl Default for RemeshOptions {
         Self {
             iterations: 5,
             crease_degrees: 45.,
+            split_boundary_edges: true,
             max_triangles: 1_000_000,
             max_deviation: None,
         }
@@ -88,6 +96,20 @@ pub fn remesh_adaptive(
     options: RemeshOptions,
     target: impl Fn(Vec3) -> f32,
 ) -> Result<Remeshed, GeometryError> {
+    rebuild(mesh, options, target, Domain::Solid)
+}
+
+enum Domain {
+    Solid,
+    Sheet,
+}
+
+fn rebuild(
+    mesh: &Mesh,
+    options: RemeshOptions,
+    target: impl Fn(Vec3) -> f32,
+    domain: Domain,
+) -> Result<Remeshed, GeometryError> {
     if !(1..=32).contains(&options.iterations)
         || !(0.0..=180.).contains(&options.crease_degrees)
         || options
@@ -100,19 +122,35 @@ pub fn remesh_adaptive(
         ));
     }
     check_grid(mesh.positions().len(), 1)?;
-    validate_solid(mesh)?;
-    let source = Surface::read(mesh, options.crease_degrees)?;
+    if matches!(domain, Domain::Solid) {
+        // Release the solid validator's working buffers before constructing
+        // the editable surface and its adjacency.
+        validate_solid(mesh)?;
+    }
+    let mut source = Surface::welded(mesh);
+    let topology = Topology::new(&source)?;
+    let signature = match domain {
+        Domain::Solid => None,
+        Domain::Sheet => Some(sheet::inspect(mesh, &source, &topology)?),
+    };
+    source.partition(options.crease_degrees, topology);
     let reference = Reference::new(&source);
     let mut work = source.clone();
     let mut stats = RemeshStats::default();
     for _ in 0..options.iterations {
-        stats.splits += work.split(&target, options.max_triangles, &reference)?;
+        stats.splits += work.split(&target, options, &reference)?;
         stats.collapses += work.collapse(&target, &reference)?;
         stats.flips += work.flip()?;
         stats.relaxed_vertices += work.relax(&reference)?;
     }
     let output = work.write(mesh)?;
-    validate_solid(&output)?;
+    if let Some(expected) = signature {
+        if sheet::signature(&output)? != expected {
+            return Err(Invalid("remeshing changed sheet topology"));
+        }
+    } else {
+        validate_solid(&output)?;
+    }
     let inverse = Reference::new(&work);
     stats.sampled_deviation = reference.deviation(&work)?.max(inverse.deviation(&source)?);
     if options
@@ -193,7 +231,7 @@ struct Surface {
 }
 
 impl Surface {
-    fn read(mesh: &Mesh, degrees: f32) -> Result<Self, GeometryError> {
+    fn welded(mesh: &Mesh) -> Self {
         let mut points = Vec::new();
         let mut ids = HashMap::new();
         let mut faces = Vec::with_capacity(mesh.indices().len());
@@ -219,20 +257,20 @@ impl Surface {
                 label,
             });
         }
-        let mut surface = Self {
+        Self {
             points,
             faces,
             features: HashSet::new(),
             patches: 0,
-        };
-        surface.partition(degrees)?;
-        Ok(surface)
+        }
     }
 
-    fn partition(&mut self, degrees: f32) -> Result<(), GeometryError> {
+    fn partition(&mut self, degrees: f32, topology: Topology) {
         let threshold = f64::from(degrees).to_radians().cos();
         let mut adjacent = vec![Vec::new(); self.faces.len()];
-        for ([a, b], [i, j]) in Topology::new(self)?.edges {
+        self.features
+            .extend(topology.boundary.iter().map(|&([a, b], _)| edge(a, b)));
+        for ([a, b], [i, j]) in topology.edges {
             let (f, g) = (self.faces[i], self.faces[j]);
             let [u, v, _] = f.from(a);
             let [y, x, _] = g.from(b);
@@ -265,7 +303,6 @@ impl Surface {
             }
             self.patches += 1;
         }
-        Ok(())
     }
 
     fn write(&self, source: &Mesh) -> Result<Mesh, GeometryError> {
@@ -312,6 +349,8 @@ impl Surface {
 // candidate selection. Each edge stores its forward and reverse face.
 struct Topology {
     edges: Vec<(Edge, [usize; 2])>,
+    /// Directed according to the sole incident triangle.
+    boundary: Vec<(Edge, usize)>,
     neighbors: Vec<Vec<usize>>,
     star: Vec<Vec<usize>>,
     pinned: Vec<bool>,
@@ -322,6 +361,7 @@ impl Topology {
         let count = surface.points.len();
         let mut topo = Self {
             edges: Vec::new(),
+            boundary: Vec::new(),
             neighbors: vec![Vec::new(); count],
             star: vec![Vec::new(); count],
             pinned: vec![false; count],
@@ -344,13 +384,20 @@ impl Topology {
                 *slot = i;
             }
         }
-        if topo
-            .edges
-            .iter()
-            .any(|(_, pair)| pair.contains(&usize::MAX))
-        {
-            return Err(Invalid("open remeshing neighborhood"));
-        }
+        // Keep only two-sided edges in the collapse and flip candidates.
+        // Each boundary edge needs its missing reverse neighbor explicitly.
+        topo.edges.retain(|&([a, b], pair)| {
+            let (u, v, face) = match pair {
+                [usize::MAX, i] => (b, a, i),
+                [i, usize::MAX] => (a, b, i),
+                _ => return true,
+            };
+            topo.boundary.push(([u, v], face));
+            topo.neighbors[v].push(u);
+            topo.pinned[u] = true;
+            topo.pinned[v] = true;
+            false
+        });
         for &[a, b] in &surface.features {
             topo.pinned[a] = true;
             topo.pinned[b] = true;

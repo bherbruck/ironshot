@@ -63,3 +63,53 @@ cargo test --release --locked --no-default-features --features gpu --test gpu_al
 ```
 
 At 128 samples per pixel, the test's two sheets should contribute approximately 0.251 red and 0.375 green. On an RTX 4090 running Vulkan, both traversal modes measured 0.249 red and 0.374 green. The preview test compares straight color, graded RGBA and picking against the CPU rasterizer.
+
+## GPU object and material mattes
+
+On native builds, `--gpu --multilayer` computes `CryptoObject` and `CryptoMaterial` on the GPU. Set `--matte-samples` independently of the beauty sample count. The default is eight samples per shutter pose.
+
+```sh
+ironshot --gpu --multilayer --matte-samples 16 -o preview.exr
+ironshot --gpu --trace 64 --multilayer --matte-samples 32 -o traced.exr
+```
+
+Each camera sample follows all visible layers. A sheet with 25% coverage in front of a second sheet with 50% coverage contributes 0.25 to its object matte. The second sheet contributes 0.375. If both use the same material ID, the material matte receives 0.625. The remaining background coverage stays unassigned.
+
+The shader accumulates object and material IDs independently across the shutter. Each pixel keeps the six largest contributions in each category, breaking ties by ascending integer ID. A finish shared by many parts can lead the material ranks even if none of the individual parts makes the object ranks. The EXR writer converts these IDs to Cryptomatte hashes and embeds both manifests.
+
+The Rust API accepts a matching device and queue from either native GPU renderer. Build the material assignments once per shot. Use `MaterialIds::assign` for IDs from a CAD or animation asset library.
+
+```rust
+use ironshot::{
+    Camera, Scene,
+    gpu::{GpuRenderer, mattes},
+    trace::passes::{MaterialIds, Passes, View},
+};
+
+fn data_passes(
+    gpu: &GpuRenderer,
+    scene: &Scene,
+    camera: &Camera,
+    size: [u32; 2],
+    ids: &MaterialIds,
+) -> Result<Passes, Box<dyn std::error::Error>> {
+    let view = View::new(scene, camera);
+    let (objects, materials) = mattes::render(
+        gpu.device(), gpu.queue(), size, view, &[], 16,
+        |part| ids.get(part.id),
+    )?;
+    Ok(Passes::from_coverage(
+        size, view, None, None, objects, materials, ids,
+    )?)
+}
+```
+
+For a static frame, pass `&MaterialIds::from_scene(scene)`. For motion blur, replace the empty exposure slice with up to 16 weighted views. The GPU uses the CPU pass sampler's Sobol sequence, pixel jitter and lens sampling. One spatial sample uses the pinhole center. Visibility runs on the GPU's software BVH even when the beauty pass uses hardware ray queries. Floating-point differences at shared edges and texture cutoffs can change a sample. `Passes::from_coverage` still computes center-ray attributes and optional motion vectors on the CPU.
+
+The native call blocks for readback. It requires six compute storage buffers per shader stage. Different shutter scenes each need their geometry and base-color maps resident. Camera poses sharing one scene reuse those buffers. The initial histogram has eight entries per category. A pixel needing more entries triggers a retry of the affected span with twice as many entries per pixel. Histogram storage stays within 32 MiB per batch. A pixel that cannot fit returns `GpuError::Limit`.
+
+Run the [matte tests](../tests/gpu_mattes.rs) on a native adapter.
+
+```sh
+cargo test --release --locked --no-default-features --features gpu --test gpu_mattes -- --ignored --test-threads 1
+```

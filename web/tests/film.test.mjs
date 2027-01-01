@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
-const source = ["timeline", "sequence", "film"]
+const source = ["timeline", "sequence", "audio", "film"]
   .map((name) => readFileSync(new URL("../" + name + ".js", import.meta.url), "utf8"))
   .join("\n");
 const { FilmProject, FilmTimeline, CameraTrack, ShotSequence, filmArchive, ViewerProject } =
@@ -157,7 +157,10 @@ test("unsupported native features fail with actionable errors", async () => {
     await assert.rejects(read({ tracks: [[{ ...spec, ...partial }]] }), pattern);
   await assert.rejects(read({ tracks: Array(9).fill([spec]) }), /picture track/);
   await assert.rejects(read({ tracks: [[spec, { start: 8, end: 18, transition: "cut" }]] }), /cut/);
-  await assert.rejects(read({ tracks: [[spec]], sound: [[{ input: "tone.wav" }]] }), /Audio/);
+  await assert.rejects(
+    read({ tracks: [[spec]], sound: [[{ input: "tone.wav" }]] }),
+    /Missing audio/,
+  );
 });
 
 test("independent track overlaps, gaps, alpha and fades survive film and project round trips", async () => {

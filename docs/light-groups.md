@@ -1,10 +1,11 @@
-# Relight a CPU render with light groups
+# Relight a CPU or GPU render with light groups
 
 Light groups let you change a lamp's intensity or tint after rendering.
 Each group contains the light from its assigned sources, including
 reflections, refraction, indirect bounces, volume scattering and caustics.
-The CPU tracer records those contributions on the same paths that produce
-the beauty image. It traces the scene once regardless of the group count.
+The native CPU and GPU tracers record these contributions on the same paths
+that produce the beauty image. Each path is traced once regardless of the
+group count. Photon-map caustics are CPU-only.
 
 ## Render the three panels of the softbox rig
 
@@ -31,6 +32,21 @@ floating-point rounding. The EXR channels already include coverage.
 Keep `ViewLayer.Combined.A` unchanged. The ten lighting passes provide
 a separate reconstruction by interaction type. Adding both sets would
 double the light. See [film compositing](film.md) for animated EXR gains.
+
+## GPU capture and offline viewer
+
+Build with `cargo build --release --locked --features gpu`. With the resulting executable on your path, render and open a standalone mixer.
+
+```sh
+ironshot --gpu --trace 128 --bounces 8 --studio strip --width 960 --height 540 --at 19 --multilayer --lighting-passes --light-group Key=area:0 --light-group Rim=area:1 --light-group Top=area:2 --light-group World=environment --matte-samples 16 -o assembly.exr
+ironshot relight assembly.exr --mattes -o assembly.html
+```
+
+Add `--ray-query` for [Vulkan hardware traversal](ray-query.md). Keep denoising and temporal filtering off. To isolate a part, click the render. Choose **Material** and click a ball to include all matching steel balls. [Matte controls and limits](passes.md) apply to both this browser export and the native project.
+
+In a native Rust host, call `let layers = gpu.render_lighting(scene, camera, frame, Some(&config))?;` on a [GpuPathTracer](../src/gpu/trace/capture.rs). Use `None` for interaction passes alone. Both the returned layers and the frame’s linear plane contain 32-bit floats. The capture shader compiles lazily for each traversal, transparency, scattering and dispersion combination. A staging buffer of up to 64 MiB holds one band. Device limits must accommodate the picking plane, source table and at least one band. The whole CPU-side image remains resident for EXR encoding.
+
+[Tests](../tests/light_groups.rs) compare assigned RGB lamps to their analytic values and independently tinted renders. They also check the 32-group limit across row bands, multi-batch transparency, glass dispersion and mesh emission on both traversal paths. The self-contained mixer opens in a browser. Creating the EXR requires a native build.
 
 ## Select a light
 
@@ -86,6 +102,6 @@ Each group adds 12 bytes per pixel, about 24 MiB at 1920 × 1080. The
 default CPU beauty and lighting renderers allocate no group image.
 The grouped API works with default features disabled. Native EXR export
 uses the `cycles` feature and runs in Rust. The CLI accepts light groups
-on raw CPU multilayer renders. Changing light position, shape or shadow
+on raw CPU and GPU multilayer renders. Changing light position, shape or shadow
 geometry requires another render. Large gain increases may expose noise
 in lights that received few samples in the original render.

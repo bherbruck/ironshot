@@ -43,6 +43,72 @@ solid via `world.convex_shape(&mesh)?`. Its mesh must be closed, outward
 wound and centered at its center of mass. A fracture shard already provides
 that mesh through `shard.body(&mut world)?`.
 
+## Moving parts with holes and recesses
+
+When the clearance through a bore matters, register the triangle boundary
+of the actual solid. Both parts can rotate and translate. A mesh can meet
+another mesh, a sphere, a box, a convex hull or the horizontal floor.
+
+```rust
+use ironshot::{Scene, rigid::{CcdOptions, RigidError, World}};
+use std::time::Duration;
+
+// The first instance is a 2 kg moving tool. The second is a 0.5 kg part.
+fn assemble(scene: &mut Scene) -> Result<(), RigidError> {
+    let mut world = World::default();
+    world.floor = None;
+    world.ccd = Some(CcdOptions::default());
+    for (part, mass, speed) in [(0, 2., -1.5), (1, 0.5, 0.25)] {
+        let instance = &scene.instances[part];
+        let mut body = world.mesh_body(instance, mass)?;
+        body.velocity.y = speed;
+        world.attach(instance, body)?;
+    }
+    let mut solver = world.solver()?;
+    solver.seek(Duration::from_millis(200))?;
+    solver.apply(scene)
+}
+```
+
+`mesh_body` bakes the instance's full linear transform into the collision
+mesh, including nonuniform scale, shear and reflection. It places the
+rotation center at the volume centroid. For many copies of a part with
+identical geometry and scale, register one `world.mesh_shape(&mesh)?`
+and reuse that shape with each body's own rotation and position. Place
+each body at its center of mass. `world.mesh_properties(shape)` exposes
+the source centroid offset, volume and inertia tensor per kilogram for
+uniform density. Shape handles belong to the world that created them.
+
+Supply a closed, non-self-intersecting boundary with outward winding.
+The collision copy welds identical positions across shading seams, checks
+for opposite directed edges and rejects degenerate triangles and invalid
+mass properties. Small gaps in exports need repair before registration.
+The loader cannot verify self-intersections or the orientation of every
+nested shell. Use [mesh contact](mesh-contact.md) for cloth and particles
+against open triangle sheets.
+
+### Follow an impact through a frame
+
+```sh
+cargo run --release --features cli --example rigid_mesh -- collar.gif
+cargo run --release --features cli --example rigid_mesh -- collar.png 12
+```
+
+The blue probe passes through the moving collar. The orange probe hits
+its rim at about 402.28 ms and transfers 1.662 N·s. The off-center strike
+tilts the collar. The graduation marks are separate visual instances
+linked to the same body with `world.bind`. The GIF shows 22 frames at
+25 fps, starting at 120 ms. The PNG uses a zero-based frame number.
+
+`solver.impacts()` returns contacts with penetration or positive normal
+impulse for the last completed tick. A fractional CCD seek reports the
+partial tick instead. The slice is replaced on the next seek. To collect
+every impact, sample every physics tick, as the example does. Filter on
+`normal_impulse` to ignore weak resting contacts. Each record provides an
+absolute time, world point and normal, overlap depth and the resolved
+normal and friction impulses. `impact.impulse()` acts on body `a`. Its
+negative acts on `b`, which is `None` for the floor.
+
 ## Reproduce a sub-tick bounce
 
 ```sh
@@ -71,8 +137,14 @@ following geometry.
 - Sphere casts against boxes and convex meshes test offset faces, finite
   edge cylinders, and spherical vertex caps. This distinguishes a corner
   near miss from a hit on the expanded bounding box.
-- Two polyhedra use a moving separating-axis test. The overlap intervals
+- Two convex polyhedra use a moving separating-axis test. The overlap intervals
   along face normals and edge cross products must have a common time.
+- Triangle solids use a shared local-space bounding volume hierarchy.
+  The sweep tests vertices against faces in both directions and pairs
+  of sharp edges. The discrete solver uses signed surface distances
+  and samples edge intervals between boundary crossings, so long thin
+  bars can meet even when all endpoints stay outside. Each body pair
+  involving a triangle solid contributes at most 24 contacts per solve.
 - Floor impacts use the lowest point of the current shape and solve the
   constant-acceleration height equation.
 
@@ -89,19 +161,28 @@ Rewinding replays the fixed ticks from the initial state.
 
 ## Accuracy and cost
 
-- Rotation and curved paths use adaptive intervals. Each interval freezes
-  orientation for the sweep and integrates actual rotation before the
-  contact solve. Body pairs approximate gravity with a chord. These
+- Rotation and curved paths use adaptive intervals. Convex casts freeze
+  orientation during each sweep. Triangle casts approximate relative
+  rotation with endpoint chords. Both integrate actual rotation before
+  the contact solve. Body pairs approximate gravity with a chord. These
   approximations can miss grazing contacts, especially for a rapidly
   spinning thin part.
 - `motion_fraction` defaults to 0.2 and accepts values in (0, 0.5]. It
   limits estimated rotational travel at the outer radius and the gravity
   chord error relative to a moving shape's inner radius. Reduce it or
-  increase the tick rate for finer resolution.
+  increase the tick rate for finer resolution. Meshes use volume divided
+  by surface area as a thickness estimate. A thin local feature can be
+  much smaller than that estimate. Start parts separated, since deep
+  intersections can have several competing exit directions.
 - `max_substeps` defaults to 256 per tick. A crowded chute or a spinning
   slender part can hit this limit. The solver returns `RigidError::CcdBudget`
   if it cannot finish a tick. Increase the budget or the tick rate.
 - The most restrictive moving part sets the interval for the entire world.
   Detailed convex meshes cost more because pairs test edge cross products.
-  Use a box where it describes the part well. Concave triangle meshes
-  require convex decomposition outside the solver.
+  Use a box where it describes the part well.
+- `mesh_margin` adds clearance in meters to body pairs involving a
+  triangle solid. It defaults to zero. `mesh_test_limit` bounds the
+  number of triangle visits across pairs and sweeps within a tick
+  (default 2,000,000). On `RigidError::MeshBudget`, simplify dense
+  collision meshes or raise that limit. Bind the full render geometry
+  to a simpler solid when small features have no effect on clearance.

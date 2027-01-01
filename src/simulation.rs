@@ -30,6 +30,7 @@ use thiserror::Error;
 use crate::{Mesh, MeshError};
 
 mod contact;
+pub(crate) use contact::ccd;
 pub use contact::{ContactStats, MeshCollider};
 
 #[derive(Debug, Error)]

@@ -4,7 +4,7 @@
 
 use super::{
     Input, Model, ReconstructionError,
-    algebra::{outer, solve},
+    algebra::{cholesky, forward, outer, solve},
 };
 use glam::{DMat3, DQuat, DVec3};
 
@@ -85,7 +85,7 @@ impl Bundle<'_> {
             let mut h = DMat3::ZERO;
             let mut g = DVec3::ZERO;
             let mut cross = Vec::new();
-            let mut lens_cross = [DVec3::ZERO; 2];
+            let mut lens_cross = [DVec3::ZERO; 4];
             for (i, &uv) in self.data.obs[k].iter().enumerate() {
                 let Some(uv) = uv else { continue };
                 if !self.mask[k][i] {
@@ -95,7 +95,7 @@ impl Bundle<'_> {
                 let pose = model.poses[i]?;
                 let q = pose.local(point);
                 let p = q.truncate() / q.z;
-                let prediction = lens.distort(p)?;
+                let (prediction, jacobian, lens_columns) = lens.derivatives(p)?;
                 let r = uv - prediction;
                 let weight = if self.robust {
                     1. / (1. + r.length_squared() / scale2)
@@ -104,14 +104,9 @@ impl Bundle<'_> {
                 };
                 let mut coupling = [DVec3::ZERO; 6];
                 let base = 6 * i;
-                // The distortion derivative is gain * ((1 + k*r^2)I + 2k pp^T).
-                // Two additional columns encode log focal length and k1.
-                let radius2 = p.length_squared();
-                let diagonal = lens.gain * (1. + lens.k1 * radius2);
                 for axis in 0..2 {
                     let residual = r[axis];
-                    let mut grad = p * (2. * lens.gain * lens.k1 * p[axis]);
-                    grad[axis] += diagonal;
+                    let grad = jacobian.row(axis);
                     let v = grad.extend(-grad.dot(p)) / q.z;
                     let w = q.cross(v);
                     let row = [
@@ -121,8 +116,10 @@ impl Bundle<'_> {
                         w.x,
                         w.y,
                         w.z,
-                        prediction[axis],
-                        lens.gain * radius2 * p[axis],
+                        lens_columns[0][axis],
+                        lens_columns[1][axis],
+                        lens_columns[2][axis],
+                        lens_columns[3][axis],
                     ];
                     let index = |u: usize| if u < 6 { base + u } else { offset + u - 6 };
                     let active = (if camera { 0 } else { 6 })..6 + shared;
@@ -202,6 +199,10 @@ impl Bundle<'_> {
         if let Some(&log_gain) = shared.first() {
             next.intrinsics.gain *= log_gain.exp();
             next.intrinsics.k1 += shared.get(1).copied().unwrap_or_default();
+            if let [_, _, dp1, dp2] = shared {
+                next.intrinsics.p1 += dp1;
+                next.intrinsics.p2 += dp2;
+            }
             if !next.intrinsics.valid(self.data) {
                 return None;
             }
@@ -292,7 +293,7 @@ pub(super) fn uncertainty(
     data: &Input,
     mask: &[Vec<bool>],
     error: f64,
-) -> Option<[f64; 2]> {
+) -> Option<[f64; 4]> {
     let anchored = data.anchors.iter().any(Option::is_some);
     let problem = Bundle {
         data,
@@ -300,7 +301,11 @@ pub(super) fn uncertainty(
         mask: mask.to_vec(),
         robust: false,
     };
-    let System { mut a, b, blocks } = problem.linearize(model, 0.)?;
+    let System {
+        mut a,
+        mut b,
+        blocks,
+    } = problem.linearize(model, 0.)?;
     let n = b.len();
     let mut unknowns = n + blocks.len() * 3;
     if !anchored {
@@ -324,15 +329,23 @@ pub(super) fn uncertainty(
     }
     // Perfect synthetic correspondences still need an observability test.
     let variance = (error / (observed - unknowns) as f64).max((0.25 / data.focal).powi(2));
-    let mut sigma = [0.; 2];
+    // Factor once for all four coefficients. For A = L L^T, the ith
+    // diagonal entry of A^-1 equals the squared norm of L^-1 e_i. Only
+    // the trailing lens block of that triangular system is nonzero.
+    if !cholesky(&mut a, n) {
+        return None;
+    }
+    let mut sigma = [0.; 4];
     for (j, s) in sigma.iter_mut().enumerate().take(data.fit.parameters()) {
         let i = data.views * 6 + j;
-        let mut rhs = vec![0.; n];
-        rhs[i] = 1.;
-        if !solve(&mut a.clone(), &mut rhs) || rhs[i] <= 0. {
+        b[i..].fill(0.);
+        b[i] = 1.;
+        forward(&a, &mut b, i);
+        let marginal = b[i..].iter().map(|x| x * x).sum::<f64>();
+        if !marginal.is_finite() || marginal <= 0. {
             return None;
         }
-        *s = (variance * rhs[i]).sqrt();
+        *s = (variance * marginal).sqrt();
     }
     Some(sigma)
 }

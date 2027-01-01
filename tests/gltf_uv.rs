@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ironshot::{
     Camera, Frame, Lighting, Projection, Rasterizer, Scene, export,
     glam::{Affine2, Vec2, Vec3},
-    import::{self, ImportError},
+    import::{self, GltfOptions, ImportError},
     texture::{Texture, TextureMap, Wrap},
 };
 use serde_json::{Value, json};
@@ -277,6 +277,26 @@ fn vertex_tint_and_base_alpha_multiply_before_atlas_quantization() {
     let material = &mut doc["materials"][0];
     material["alphaMode"] = json!("BLEND");
     material["pbrMetallicRoughness"]["baseColorFactor"] = json!([1., 1., 1., 0.7]);
+    add_vertex_colors(&mut doc);
+    let scene = load(&doc).unwrap();
+    let restored = import::gltf_scene(&export::glb(&scene).unwrap()).unwrap();
+    let map = TextureMap::new(Texture::from_rgba8(16, 16, image(0).into_raw()).unwrap());
+    let weights = Vec3::new(0.37, 0.20, 0.43);
+    let uv = Vec2::new(1. - weights.x, 1. - weights.z);
+    let expected = map.sample_color(uv) * weights;
+    let coverage = 0.7 * map.sample_alpha(uv) * (weights.x + weights.y * 128. / 255.);
+    for part in [&scene.instances[0], &restored.instances[0]] {
+        assert!(
+            part.surface(0, weights, Vec3::Z)
+                .0
+                .albedo
+                .abs_diff_eq(expected, 0.006)
+        );
+        assert!((part.coverage(0, weights) - coverage).abs() < 0.003);
+    }
+}
+
+fn add_vertex_colors(doc: &mut Value) {
     let colors = [
         [255, 0, 0, 255],
         [0, 255, 0, 128],
@@ -299,22 +319,6 @@ fn vertex_tint_and_base_alpha_multiply_before_atlas_quantization() {
         json!({"bufferView":7,"componentType":5121,"count":4,"type":"VEC4","normalized":true}),
     );
     doc["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = json!(7);
-    let scene = load(&doc).unwrap();
-    let restored = import::gltf_scene(&export::glb(&scene).unwrap()).unwrap();
-    let map = TextureMap::new(Texture::from_rgba8(16, 16, image(0).into_raw()).unwrap());
-    let weights = Vec3::new(0.37, 0.20, 0.43);
-    let uv = Vec2::new(1. - weights.x, 1. - weights.z);
-    let expected = map.sample_color(uv) * weights;
-    let coverage = 0.7 * map.sample_alpha(uv) * (weights.x + weights.y * 128. / 255.);
-    for part in [&scene.instances[0], &restored.instances[0]] {
-        assert!(
-            part.surface(0, weights, Vec3::Z)
-                .0
-                .albedo
-                .abs_diff_eq(expected, 0.006)
-        );
-        assert!((part.coverage(0, weights) - coverage).abs() < 0.003);
-    }
 }
 
 fn alternate_finish() -> Value {
@@ -338,6 +342,8 @@ fn material_variants_keep_distinct_bakes_on_a_common_atlas() {
     let options = import::GltfOptions::default();
     let (model, finishes) = options.from_slice_variants(&bytes).unwrap();
     let copy = export::glb_with_variants(&model.scene, None, &finishes).unwrap();
+    // The two base maps differ. The emission and normal maps are shared.
+    assert_eq!(gltf::Gltf::from_slice(&copy).unwrap().images().len(), 4);
     let original = options.from_slice_variant(&bytes, 0).unwrap();
     let restored = options.from_slice_variant(&copy, 0).unwrap();
     let pixels = |scene: &Scene| {
@@ -361,7 +367,7 @@ fn material_variants_keep_distinct_bakes_on_a_common_atlas() {
 }
 
 #[test]
-fn independent_variant_uvs_still_work_when_selected_individually() {
+fn independent_variant_uvs_preserve_sampling_and_rigid_animation() {
     let mut doc = alternate_finish();
     doc["materials"][1] = json!({
         "pbrMetallicRoughness":{"baseColorTexture":{"index":1,"texCoord":1}}
@@ -374,5 +380,223 @@ fn independent_variant_uvs_still_work_when_selected_individually() {
         alternate.scene.instances[0].mesh.uvs().unwrap(),
         INDEPENDENT.map(Vec2::from_array)
     );
-    assert!(options.from_slice_variants(&bytes).is_err());
+    let (mut model, finishes) = options.from_slice_variants(&bytes).unwrap();
+    assert_eq!(model.scene.instances[0].mesh.positions().len(), 6);
+    let mut clip = export::TransformClip::new(&model.scene, 1).unwrap();
+    model.scene.instances[0].transform = ironshot::glam::Mat4::from_translation(Vec3::Z);
+    clip.push(&model.scene).unwrap();
+    let copy = clip.glb_with_variants(&finishes).unwrap();
+    let animated = GltfOptions {
+        scene: None,
+        clip: Some(0),
+    };
+    let mut restored = animated.from_slice_variant(&copy, 0).unwrap();
+    let mut default = animated.from_slice(&copy).unwrap();
+    let original = options.from_slice(&bytes).unwrap();
+    for time in [1., 0.25, 0.] {
+        restored.try_pose(time).unwrap();
+        default.try_pose(time).unwrap();
+        assert!((restored.scene.instances[0].transform.w_axis.z - time).abs() < 1e-6);
+        assert_eq!(
+            default.scene.instances[0].transform,
+            restored.scene.instances[0].transform
+        );
+        compare_samples(&original.scene, &default.scene, 0.006);
+        compare_samples(&alternate.scene, &restored.scene, 0.006);
+    }
+}
+
+fn compare_samples(reference: &Scene, actual: &Scene, tolerance: f32) {
+    for face in [0, 1] {
+        for weights in [
+            Vec3::new(0.31, 0.24, 0.45),
+            Vec3::new(0.18, 0.71, 0.11),
+            Vec3::new(0.54, 0.16, 0.30),
+        ] {
+            let a = &reference.instances[0];
+            let b = &actual.instances[0];
+            let (expected, normal) = a.surface(face, weights, Vec3::Z);
+            let (found, other) = b.surface(face, weights, Vec3::Z);
+            assert!(
+                normal.abs_diff_eq(other, tolerance),
+                "normal {normal:?} vs {other:?}"
+            );
+            assert!(
+                expected.albedo.abs_diff_eq(found.albedo, tolerance),
+                "base color {:?} vs {:?}",
+                expected.albedo,
+                found.albedo
+            );
+            assert!(
+                expected.emission.abs_diff_eq(found.emission, tolerance),
+                "emission {:?} vs {:?}",
+                expected.emission,
+                found.emission
+            );
+            assert!((a.coverage(face, weights) - b.coverage(face, weights)).abs() < tolerance);
+        }
+    }
+}
+
+#[test]
+fn a_changed_primary_channel_can_fold_into_the_variant_transform_without_baking() {
+    let mut doc = alternate_finish();
+    let coord_data = model(ROTATED);
+    doc["buffers"] = coord_data["buffers"].clone();
+    doc["materials"][0] = json!({"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}});
+    doc["materials"][1] = json!({"alphaMode":"BLEND","pbrMetallicRoughness":{"baseColorTexture":{
+        "index":0,"texCoord":0,"extensions":{"KHR_texture_transform":{
+            "texCoord":1,"scale":[-0.6,0.85],"rotation":0.34,"offset":[0.75,0.23]
+        }}
+    }}});
+    let options = GltfOptions::default();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let (model, finishes) = options.from_slice_variants(&bytes).unwrap();
+    let copy = export::glb_with_variants(&model.scene, None, &finishes).unwrap();
+    let glb = gltf::Gltf::from_slice(&copy).unwrap();
+    assert_eq!(glb.images().len(), 1);
+    assert!(glb.extensions_used().any(|e| e == "KHR_texture_transform"));
+    let original = options.from_slice_variant(&bytes, 0).unwrap();
+    let restored = options.from_slice_variant(&copy, 0).unwrap();
+    assert_eq!(
+        restored.scene.instances[0].mesh.uvs().unwrap(),
+        PRIMARY.map(Vec2::from_array)
+    );
+    compare_samples(&original.scene, &restored.scene, 1e-5);
+}
+
+#[test]
+fn independent_normal_map_frames_keep_rotation_and_handedness() {
+    let mut doc = alternate_finish();
+    doc["materials"][0] = json!({"normalTexture":{"index":2}});
+    doc["materials"][1] =
+        json!({"normalTexture":{"index":2,"extensions":{"KHR_texture_transform":{"texCoord":1}}}});
+    let mirrored = [[1., 1.], [0., 1.], [0., 0.], [1., 0.]];
+    for uvs in [ROTATED, mirrored, INDEPENDENT] {
+        doc["buffers"] = model(uvs)["buffers"].clone();
+        let options = GltfOptions::default();
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let (model, finishes) = options.from_slice_variants(&bytes).unwrap();
+        let copy = export::glb_with_variants(&model.scene, None, &finishes).unwrap();
+        let default = options.from_slice(&bytes).unwrap();
+        let original = options.from_slice_variant(&bytes, 0).unwrap();
+        let restored = options.from_slice_variant(&copy, 0).unwrap();
+        compare_samples(&default.scene, &model.scene, 1e-5);
+        compare_samples(&original.scene, &restored.scene, 0.007);
+    }
+}
+
+#[test]
+fn alternate_footprint_drives_a_single_layout_across_morph_seeks_and_vertex_colors() {
+    let mut doc = alternate_finish();
+    doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":4}]);
+    doc["animations"] = json!([{"channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}],"samplers":[{"input":5,"output":6}]}]);
+    doc["materials"][0] = json!({"alphaMode":"BLEND"});
+    doc["materials"][1] = json!({"alphaMode":"BLEND","pbrMetallicRoughness":{"baseColorTexture":{
+        "index":0,"extensions":{"KHR_texture_transform":{"texCoord":1,"scale":[3,2],"rotation":0.16,"offset":[0.21,0.12]}}
+    }}});
+    add_vertex_colors(&mut doc);
+    let options = GltfOptions {
+        scene: None,
+        clip: Some(0),
+    };
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let (mut model, finishes) = options.from_slice_variants(&bytes).unwrap();
+    let mut applied = model.clone();
+    finishes[0].apply(&mut applied.scene).unwrap();
+    let separate = options.from_slice_variant(&bytes, 0).unwrap();
+    let plain = options.from_slice(&bytes).unwrap();
+    let uvs = applied.scene.instances[0].mesh.uvs().unwrap().to_vec();
+    for time in [0.5, 1., 0.] {
+        model.try_pose(time).unwrap();
+        applied.try_pose(time).unwrap();
+        let part = &applied.scene.instances[0];
+        assert_eq!(part.mesh.uvs().unwrap(), uvs);
+        assert!(
+            part.mesh
+                .positions()
+                .iter()
+                .all(|p| (p.z - 0.4 * time).abs() < 1e-6)
+        );
+        compare_samples(&plain.scene, &model.scene, 0.01);
+        compare_samples(&separate.scene, &applied.scene, 1e-6);
+    }
+}
+
+#[test]
+fn unselected_bad_uvs_are_lazy_but_collecting_all_checks_every_used_channel() {
+    let mut doc = alternate_finish();
+    doc["materials"][1]["normalTexture"]["texCoord"] = json!(7);
+    let options = GltfOptions::default();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    assert!(options.from_slice(&bytes).is_ok());
+    assert!(matches!(
+        options.from_slice_variants(&bytes),
+        Err(ImportError::MissingUv(7))
+    ));
+}
+
+#[test]
+fn alternate_material_without_a_default_map_can_supply_the_only_uv_stream() {
+    let mut doc = alternate_finish();
+    // No material on the default primitive. A nonzero set is the only
+    // texture input in the configured finishes.
+    doc["meshes"][0]["primitives"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("material");
+    doc["materials"][1] = json!({"pbrMetallicRoughness":{"baseColorTexture":{
+        "index":0,"extensions":{"KHR_texture_transform":{"texCoord":1}}
+    }}});
+    let options = GltfOptions::default();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let (model, finishes) = options.from_slice_variants(&bytes).unwrap();
+    let part = &model.scene.instances[0];
+    assert!(part.textures.is_none());
+    assert_eq!(part.mesh.uvs().unwrap(), INDEPENDENT.map(Vec2::from_array));
+    let copy = export::glb_with_variants(&model.scene, None, &finishes).unwrap();
+    let untouched = options.from_slice(&copy).unwrap();
+    assert!(untouched.scene.instances[0].textures.is_none());
+    let selected = options.from_slice_variant(&copy, 0).unwrap();
+    compare_samples(
+        &options.from_slice_variant(&bytes, 0).unwrap().scene,
+        &selected.scene,
+        1e-6,
+    );
+}
+
+#[test]
+fn transformed_independent_prints_render_after_collecting_applying_and_reexporting() {
+    let mut doc = alternate_finish();
+    doc["materials"][0] =
+        json!({"pbrMetallicRoughness":{"metallicFactor":0,"baseColorTexture":{"index":0}}});
+    doc["materials"][1] = json!({"pbrMetallicRoughness":{"metallicFactor":0,"baseColorTexture":{
+        "index":0,"extensions":{"KHR_texture_transform":{"texCoord":1,"scale":[-0.65,0.8],"offset":[0.68,0.12]}}
+    }}});
+    let options = GltfOptions::default();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let (model, finishes) = options.from_slice_variants(&bytes).unwrap();
+    let copy = export::glb_with_variants(&model.scene, None, &finishes).unwrap();
+    let mut applied = model.scene.clone();
+    finishes[0].apply(&mut applied).unwrap();
+    assert!(Arc::ptr_eq(
+        &applied.instances[0].mesh,
+        &model.scene.instances[0].mesh
+    ));
+    let mut single = options.from_slice_variant(&bytes, 0).unwrap();
+    let mut exported = options.from_slice_variant(&copy, 0).unwrap();
+    let expected = draw(&mut single.scene);
+    let actual = draw(&mut exported.scene);
+    assert_eq!(actual.rgba(), draw(&mut applied).rgba());
+    let max_error = expected
+        .linear()
+        .unwrap()
+        .iter()
+        .zip(actual.linear().unwrap())
+        .map(|(a, b)| (*a - *b).abs().max_element())
+        .fold(0., f32::max);
+    assert!(max_error < 0.015, "largest linear RGB error {max_error}");
+    let mut default = options.from_slice(&copy).unwrap();
+    assert_ne!(draw(&mut default.scene).rgba(), actual.rgba());
+    compare_samples(&load(&doc).unwrap(), &default.scene, 0.007);
 }

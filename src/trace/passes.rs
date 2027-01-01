@@ -6,6 +6,8 @@ use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+mod materials;
+pub use materials::MaterialIds;
 mod groups;
 mod lighting;
 pub use groups::{LightGroups, LightSource};
@@ -34,6 +36,10 @@ pub enum Error {
     MissingSource(LightSource),
     #[error("light group assignments must match across shutter taps")]
     GroupMismatch,
+    #[error("material mattes require a nonzero material ID for every visible part")]
+    MaterialId,
+    #[error("invalid coverage length, ID, rank or weight")]
+    Coverage,
 }
 
 /// Center ray sample. Background pixels have part ID zero and zero vectors.
@@ -91,6 +97,8 @@ pub struct Passes {
     size: [u32; 2],
     surfaces: Vec<Surface>,
     coverage: Vec<Coverage>,
+    material_coverage: Option<Vec<Coverage>>,
+    materials: Option<MaterialIds>,
 }
 
 // Map indices once instead of searching the other scene for every hit.
@@ -219,6 +227,56 @@ impl<'a> Visibility<'a> {
     }
 }
 
+#[derive(Default)]
+struct Tally(Vec<(u32, f32)>);
+
+impl Tally {
+    fn add(&mut self, id: u32, amount: f32) {
+        if amount <= 0. {
+            return;
+        }
+        if let Some(entry) = self.0.iter_mut().find(|e| e.0 == id) {
+            entry.1 += amount;
+        } else {
+            self.0.push((id, amount));
+        }
+    }
+
+    fn resolve(&mut self, samples: u32) -> Coverage {
+        self.0
+            .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut coverage = Coverage::default();
+        for (slot, &(id, n)) in coverage.0.iter_mut().zip(&self.0) {
+            *slot = (id, (n / samples as f32).min(1.));
+        }
+        self.0.clear();
+        coverage
+    }
+}
+
+impl Coverage {
+    fn valid(&self) -> bool {
+        let mut sum = 0.;
+        let mut last = 1.;
+        for (i, &(id, weight)) in self.0.iter().enumerate() {
+            if !(0. ..=last).contains(&weight)
+                || (id == 0) != (weight == 0.)
+                || (id != 0 && self.0[..i].iter().any(|p| p.0 == id))
+            {
+                return false;
+            }
+            sum += weight;
+            last = weight;
+        }
+        sum <= 1.0001
+    }
+}
+
+enum Sampling<'a> {
+    Camera(&'a [(View<'a>, f32)], u32),
+    Resolved(Vec<Coverage>, Vec<Coverage>),
+}
+
 impl Passes {
     pub fn size(&self) -> [u32; 2] {
         self.size
@@ -241,13 +299,81 @@ impl Passes {
         exposure: &[(View<'_>, f32)],
         samples: u32,
     ) -> Result<Self, Error> {
+        Self::evaluate(
+            size,
+            center,
+            previous,
+            next,
+            Sampling::Camera(exposure, samples),
+            None,
+        )
+    }
+
+    /// Coverage by material, resolved independently before reducing to six ranks.
+    pub fn material_coverage(&self) -> Option<&[Coverage]> {
+        self.material_coverage.as_deref()
+    }
+
+    pub fn material_ids(&self) -> Option<&MaterialIds> {
+        self.materials.as_ref()
+    }
+
+    /// Sample both part and material IDs on each lens and shutter ray.
+    pub fn render_with_materials(
+        size: [u32; 2],
+        center: View<'_>,
+        previous: Option<View<'_>>,
+        next: Option<View<'_>>,
+        exposure: &[(View<'_>, f32)],
+        samples: u32,
+        materials: &MaterialIds,
+    ) -> Result<Self, Error> {
+        Self::evaluate(
+            size,
+            center,
+            previous,
+            next,
+            Sampling::Camera(exposure, samples),
+            Some(materials),
+        )
+    }
+
+    /// Compute only the center surfaces and motion, attaching two already
+    /// sampled ranked matte images in row-major order, e.g. from the GPU.
+    pub fn from_coverage(
+        size: [u32; 2],
+        center: View<'_>,
+        previous: Option<View<'_>>,
+        next: Option<View<'_>>,
+        objects: Vec<Coverage>,
+        finishes: Vec<Coverage>,
+        materials: &MaterialIds,
+    ) -> Result<Self, Error> {
+        Self::evaluate(
+            size,
+            center,
+            previous,
+            next,
+            Sampling::Resolved(objects, finishes),
+            Some(materials),
+        )
+    }
+
+    fn evaluate(
+        size: [u32; 2],
+        center: View<'_>,
+        previous: Option<View<'_>>,
+        next: Option<View<'_>>,
+        sampling: Sampling<'_>,
+        materials: Option<&MaterialIds>,
+    ) -> Result<Self, Error> {
         let [width, height] = size;
         if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 16_777_216
         {
             return Err(Error::Size);
         }
-        if !(1..=64).contains(&samples) || exposure.len() > 16 {
-            return Err(Error::Invalid);
+        if let Some(ids) = materials {
+            ids.validate(center.scene)?;
         }
         let dimensions = Vec2::new(width as f32, height as f32);
         let aspect = dimensions.x / dimensions.y;
@@ -260,6 +386,39 @@ impl Passes {
                 .transpose()?,
         ];
         let view = Visibility::new(center, aspect, Bvh::default())?;
+        let len = (width * height) as usize;
+        let corner = |pixel: usize| {
+            Vec2::new(
+                (pixel % width as usize) as f32,
+                (pixel / width as usize) as f32,
+            ) * scale
+                + Vec2::new(-1., 1.)
+        };
+        let surface_at = |pixel| {
+            view.surface(corner(pixel) + scale * 0.5, dimensions, &neighbors)
+                .unwrap_or_default()
+        };
+        let (exposure, samples) = match sampling {
+            Sampling::Resolved(objects, finishes) => {
+                if objects.len() != len
+                    || finishes.len() != len
+                    || !objects.par_iter().chain(&finishes).all(Coverage::valid)
+                {
+                    return Err(Error::Coverage);
+                }
+                return Ok(Self {
+                    size,
+                    surfaces: (0..len).into_par_iter().map(surface_at).collect(),
+                    coverage: objects,
+                    material_coverage: Some(finishes),
+                    materials: materials.cloned(),
+                });
+            }
+            Sampling::Camera(taps, samples) => (taps, samples),
+        };
+        if !(1..=64).contains(&samples) || exposure.len() > 16 {
+            return Err(Error::Invalid);
+        }
         let mut taps = Vec::new();
         let mut total = 0.;
         for &(pose, weight) in exposure {
@@ -268,6 +427,9 @@ impl Passes {
             }
             if weight == 0. {
                 continue;
+            }
+            if let Some(ids) = materials {
+                ids.validate(pose.scene)?;
             }
             taps.push((Visibility::new(pose, aspect, view.bvh.clone())?, weight));
             total += weight;
@@ -279,31 +441,32 @@ impl Passes {
         if views.is_empty() {
             views.push((&view, 1.));
         }
-        let len = (width * height) as usize;
         let mut surfaces = vec![Surface::default(); len];
         let mut coverage = vec![Coverage::default(); len];
+        let mut material_coverage = materials.map(|_| vec![Coverage::default(); len]);
+        let finishes = match &mut material_coverage {
+            Some(m) => rayon::iter::Either::Left(m.par_iter_mut().map(Some)),
+            None => rayon::iter::Either::Right((0..len).into_par_iter().map(|_| None)),
+        };
         surfaces
             .par_iter_mut()
             .zip(&mut coverage)
+            .zip(finishes)
             .enumerate()
             .for_each_init(
-                || Vec::<(u32, f32)>::with_capacity(8),
-                |counts, (pixel, (surface, coverage))| {
-                    let corner = Vec2::new(
-                        (pixel % width as usize) as f32,
-                        (pixel / width as usize) as f32,
-                    ) * scale
-                        + Vec2::new(-1., 1.);
-                    *surface = view
-                        .surface(corner + scale * 0.5, dimensions, &neighbors)
-                        .unwrap_or_default();
+                || (Tally::default(), Tally::default()),
+                |(objects, finishes), (pixel, ((surface, coverage), material))| {
+                    let corner = corner(pixel);
+                    *surface = surface_at(pixel);
                     if samples == 1 && taps.is_empty() && !view.bvh.has_alpha {
                         if surface.part != 0 {
                             coverage.0[0] = (surface.part, 1.);
+                            if let (Some(dst), Some(ids)) = (material, materials) {
+                                dst.0[0] = (ids.get(surface.part), 1.);
+                            }
                         }
                         return;
                     }
-                    counts.clear();
                     for (tap, &(pose, weight)) in views.iter().enumerate() {
                         for i in 0..samples {
                             let sample = Sample::new(pixel, tap as u32, i);
@@ -323,10 +486,9 @@ impl Passes {
                             let scene = pose.view.scene;
                             let mut add = |h: &Hit, amount: f32| {
                                 let part = scene.instances[h.instance].id;
-                                if let Some(entry) = counts.iter_mut().find(|e| e.0 == part) {
-                                    entry.1 += amount;
-                                } else {
-                                    counts.push((part, amount));
+                                objects.add(part, amount);
+                                if let Some(ids) = materials {
+                                    finishes.add(ids.get(part), amount);
                                 }
                             };
                             if !pose.bvh.has_alpha {
@@ -344,9 +506,9 @@ impl Passes {
                             }
                         }
                     }
-                    counts.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                    for (slot, &(id, n)) in coverage.0.iter_mut().zip(counts.iter()) {
-                        *slot = (id, (n / samples as f32).min(1.));
+                    *coverage = objects.resolve(samples);
+                    if let Some(dst) = material {
+                        *dst = finishes.resolve(samples);
                     }
                 },
             );
@@ -354,6 +516,8 @@ impl Passes {
             size,
             surfaces,
             coverage,
+            material_coverage,
+            materials: materials.cloned(),
         })
     }
 }

@@ -1,5 +1,7 @@
 //! Local stills, numbered sequences and video for a timeline clip.
 //! Pixels are premultiplied and scene-linear until the final frame write.
+mod matte;
+pub(super) use matte::Selection;
 mod relight;
 pub(super) mod studio;
 mod video;
@@ -31,6 +33,7 @@ pub(super) enum Fit {
 pub(super) struct Settings {
     pub span: std::ops::Range<u32>,
     pub relight: Adjustments,
+    pub matte: Option<Selection>,
     pub exr_pass: Option<String>,
     pub fit: Fit,
     pub position: [f32; 2],
@@ -82,8 +85,16 @@ impl Plate {
             settings.relight.is_empty() || (ext == "exr" && settings.exr_pass.is_none()),
             "relight requires a multilayer EXR plate without exr_pass"
         );
-        let relight =
-            relight::Relight::new(settings.span.start, settings.span.end, settings.relight)?;
+        ensure!(
+            settings.matte.is_none() || (ext == "exr" && settings.exr_pass.is_none()),
+            "matte requires a multilayer EXR plate without exr_pass"
+        );
+        let relight = relight::Relight::new(
+            settings.span.start,
+            settings.span.end,
+            settings.relight,
+            settings.matte,
+        )?;
         ensure!(
             settings.exr_pass.as_deref().is_none_or(|pass| ext == "exr"
                 && !pass.is_empty()

@@ -1,9 +1,9 @@
 //! Sequential impulses with accumulated Coulomb friction and separate
 //! positional correction, following Bloodshot's sim/rigid/solver.
 use super::{
-    Body, Mat3, Quat, RigidError, Shape, Vec3, World, ccd,
+    Body, Impact, Mat3, Quat, RigidError, Shape, Vec3, World, ccd,
     collision::{self, Bounds, Contact},
-    convex,
+    convex, mesh,
 };
 
 #[derive(Clone, Copy)]
@@ -52,6 +52,7 @@ pub(super) fn events(world: &World, state: &mut [Body], tick: u64) {
 fn inverse_inertia(world: &World, body: Body) -> Mat3 {
     match body.shape {
         Shape::Convex(id) => world.hulls[id.0].inverse * body.mass.recip(),
+        Shape::Mesh(id) => world.solids[id.0].inverse * body.mass.recip(),
         _ => Mat3::from_diagonal(body.inertia().recip()),
     }
 }
@@ -64,6 +65,7 @@ fn advance(world: &World, body: &mut Body, gravity: Vec3, dt: f32) {
     let q = body.rotation;
     let inertia = match body.shape {
         Shape::Convex(id) => world.hulls[id.0].inertia * body.mass,
+        Shape::Mesh(id) => world.solids[id.0].inertia * body.mass,
         _ => Mat3::from_diagonal(body.inertia()),
     };
     let inverse = inverse_inertia(world, *body);
@@ -190,12 +192,19 @@ pub(super) struct Scratch {
     velocity: Vec<Velocity>,
     pseudo: Vec<Velocity>,
     bounds: Vec<Bounds>,
-    poses: Vec<Option<convex::Posed>>,
+    geometry: mesh::Cache,
+    pub impacts: Vec<Impact>,
     contacts: Vec<Contact>,
     constraints: Vec<Constraint>,
 }
 
 impl Scratch {
+    fn begin(&mut self, world: &World) -> Result<(), RigidError> {
+        self.impacts.clear();
+        self.geometry.remaining = world.mesh_test_limit;
+        self.geometry.initialize(world)
+    }
+
     pub fn step(
         &mut self,
         world: &World,
@@ -205,7 +214,10 @@ impl Scratch {
         let dt = 1. / f32::from(world.ticks_per_second);
         match world.ccd {
             Some(options) => self.continuous(world, bodies, tick, options, 1.)?,
-            None => self.integrate(world, bodies, tick, dt, dt)?,
+            None => {
+                self.begin(world)?;
+                self.integrate(world, bodies, tick, dt, dt, 1.)?;
+            }
         }
         events(world, bodies, tick + 1);
         if bodies.iter().any(|b| !b.finite()) {
@@ -227,7 +239,8 @@ impl Scratch {
         let target = end * f64::from(fraction);
         // Resolve pre-existing contacts, including touching parts launched
         // by an impulse at this tick's start, before any sweep.
-        self.integrate(world, bodies, tick, 0., step)?;
+        self.begin(world)?;
+        self.integrate(world, bodies, tick, 0., step, 0.)?;
         let mut elapsed = 0.;
         for _ in 0..options.max_substeps {
             // Use the same look-ahead even for a fractional seek. The seek
@@ -239,9 +252,9 @@ impl Scratch {
                 tick,
                 options,
                 horizon,
-                &mut self.poses,
+                &mut self.geometry,
                 &mut self.bounds,
-            );
+            )?;
             let finish = dt >= horizon || f64::from(dt) >= target - elapsed;
             let advance = if finish {
                 (target - elapsed) as f32
@@ -251,7 +264,14 @@ impl Scratch {
             if advance <= 0. || !advance.is_finite() {
                 return Err(RigidError::CcdBudget);
             }
-            self.integrate(world, bodies, tick, advance, step)?;
+            self.integrate(
+                world,
+                bodies,
+                tick,
+                advance,
+                step,
+                (elapsed + f64::from(advance)) / end,
+            )?;
             if finish {
                 return Ok(());
             }
@@ -267,6 +287,7 @@ impl Scratch {
         tick: u64,
         advance_dt: f32,
         dt: f32,
+        fraction: f64,
     ) -> Result<(), RigidError> {
         self.mobility.clear();
         self.velocity.clear();
@@ -290,14 +311,7 @@ impl Scratch {
             });
             self.pseudo.push(Velocity::default());
         }
-        if self.poses.is_empty() {
-            self.poses = world
-                .bodies
-                .iter()
-                .map(|&body| convex::Posed::new(world, body))
-                .collect::<Result<_, _>>()?;
-        }
-        self.detect(world, bodies);
+        self.detect(world, bodies)?;
         self.constraints.clear();
         self.constraints.extend(
             self.contacts
@@ -307,6 +321,23 @@ impl Scratch {
         for _ in 0..world.iterations {
             for c in &mut self.constraints {
                 c.solve(&mut self.velocity, &mut self.pseudo, &self.mobility);
+            }
+        }
+        let hz = u64::from(world.ticks_per_second);
+        let ns = (((tick % hz) as f64 + fraction) * 1e9 / hz as f64).round() as u32;
+        let time = std::time::Duration::new(tick / hz, ns);
+        for (hit, constraint) in self.contacts.iter().zip(&self.constraints) {
+            if constraint.accumulated > 0. || hit.depth > 0. {
+                self.impacts.push(Impact {
+                    time,
+                    a: hit.a,
+                    b: (hit.b < world.bodies.len()).then_some(hit.b),
+                    point: hit.point,
+                    normal: hit.normal,
+                    depth: hit.depth,
+                    normal_impulse: constraint.accumulated,
+                    friction_impulse: constraint.tangent,
+                });
             }
         }
         for (i, body) in bodies.iter_mut().enumerate() {
@@ -325,21 +356,21 @@ impl Scratch {
         Ok(())
     }
 
-    fn detect(&mut self, world: &World, bodies: &[Body]) {
+    fn detect(&mut self, world: &World, bodies: &[Body]) -> Result<(), RigidError> {
         let count = world.bodies.len();
         self.bounds.clear();
         self.contacts.clear();
         for (i, &body) in bodies[..count].iter().enumerate() {
-            let bounds = match self.poses[i].as_mut() {
-                Some(pose) => pose.update(body, i),
-                None => Bounds::new(i, body),
-            };
+            let bounds = self.geometry.bounds(world, i, body);
             if let Some(floor) = world.floor
                 && self.mobility[i].mass_inv > 0.
                 && bounds.min.y <= floor.height
             {
-                if let Shape::Convex(_) = body.shape {
-                    self.poses[i].as_ref().unwrap().floor(
+                if let Shape::Mesh(_) = body.shape {
+                    self.geometry
+                        .floor(world, i, body, floor.height, &mut self.contacts);
+                } else if let Shape::Convex(_) = body.shape {
+                    self.geometry.poses[i].as_ref().unwrap().floor(
                         i,
                         count,
                         floor.height,
@@ -349,7 +380,7 @@ impl Scratch {
                     collision::floor(i, count, body, floor.height, &mut self.contacts);
                 }
             }
-            self.bounds.push(bounds);
+            self.bounds.push(mesh::pair_bounds(world, body, bounds));
         }
         // Sweep along X, with insertion index as a deterministic tie-breaker.
         self.bounds
@@ -364,15 +395,27 @@ impl Scratch {
                     continue;
                 }
                 if self.mobility[a.index].mass_inv + self.mobility[b.index].mass_inv > 0. {
-                    if matches!(bodies[a.index].shape, Shape::Convex(_))
+                    if matches!(bodies[a.index].shape, Shape::Mesh(_))
+                        || matches!(bodies[b.index].shape, Shape::Mesh(_))
+                    {
+                        self.geometry
+                            .pair(world, a.index, b.index, bodies, &mut self.contacts)?;
+                    } else if matches!(bodies[a.index].shape, Shape::Convex(_))
                         || matches!(bodies[b.index].shape, Shape::Convex(_))
                     {
-                        convex::pair(a.index, b.index, bodies, &self.poses, &mut self.contacts);
+                        convex::pair(
+                            a.index,
+                            b.index,
+                            bodies,
+                            &self.geometry.poses,
+                            &mut self.contacts,
+                        );
                     } else {
                         collision::pair(a.index, b.index, bodies, &mut self.contacts);
                     }
                 }
             }
         }
+        Ok(())
     }
 }

@@ -2,7 +2,7 @@
 use super::DVec3;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Motion {
+pub(crate) struct Motion {
     pub start: DVec3,
     pub end: DVec3,
 }
@@ -25,7 +25,7 @@ fn parameter(p: DVec3, a: DVec3, b: DVec3) -> f64 {
 }
 
 #[inline]
-pub(super) fn blend<const N: usize>(p: [DVec3; N], w: DVec3) -> DVec3 {
+pub(crate) fn blend<const N: usize>(p: [DVec3; N], w: DVec3) -> DVec3 {
     let mut value = DVec3::ZERO;
     for i in 0..N {
         value += p[i] * w[i];
@@ -35,7 +35,7 @@ pub(super) fn blend<const N: usize>(p: [DVec3; N], w: DVec3) -> DVec3 {
 
 /// Barycentrics of the closest point on the *closed* triangle. A collapsed
 /// face reduces to its longest surviving edge or a single vertex.
-pub(super) fn closest(p: DVec3, tri: [DVec3; 3]) -> DVec3 {
+pub(crate) fn closest(p: DVec3, tri: [DVec3; 3]) -> DVec3 {
     let [a, b, c] = tri;
     let normal = (b - a).cross(c - a);
     if normal.length_squared() > 0. {
@@ -62,7 +62,7 @@ pub(super) fn closest(p: DVec3, tri: [DVec3; 3]) -> DVec3 {
     best.1
 }
 
-pub(super) fn point_face([point]: [DVec3; 1], face: [DVec3; 3]) -> (DVec3, DVec3) {
+pub(crate) fn point_face([point]: [DVec3; 1], face: [DVec3; 3]) -> (DVec3, DVec3) {
     (DVec3::X, closest(point, face))
 }
 
@@ -74,7 +74,7 @@ fn weights(t: f64) -> DVec3 {
     DVec3::new(1. - t, t, 0.)
 }
 
-pub(super) fn edge_edge([a, b]: [DVec3; 2], [c, d]: [DVec3; 2]) -> (DVec3, DVec3) {
+pub(crate) fn edge_edge([a, b]: [DVec3; 2], [c, d]: [DVec3; 2]) -> (DVec3, DVec3) {
     let (u, v, w) = (b - a, d - c, c - a);
     let n = u.cross(v);
     let det = n.length_squared();
@@ -107,7 +107,7 @@ pub(super) fn edge_edge([a, b]: [DVec3; 2], [c, d]: [DVec3; 2]) -> (DVec3, DVec3
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Hit {
+pub(crate) struct Hit {
     pub time: f64,
     pub depth: f64,
     pub normal: DVec3,
@@ -131,7 +131,7 @@ fn fallback<const A: usize, const B: usize>(a: [DVec3; A], b: [DVec3; B]) -> DVe
 /// Each witness normal separates two convex features. Projecting every
 /// corner pair onto that normal gives linear gaps over time. No impact
 /// can occur before the first of those gaps reaches clearance.
-pub(super) fn sweep<const A: usize, const B: usize>(
+pub(crate) fn sweep<const A: usize, const B: usize>(
     a: [Motion; A],
     b: [Motion; B],
     radius: f64,

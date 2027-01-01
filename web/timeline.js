@@ -271,8 +271,8 @@ class ViewerProject {
   }
 
   static #checkSizes(sizes, version) {
-    const factor = version === 2 ? 2 : 1;
-    for (let i = 0; i < sizes.length; i++) {
+    const factor = version >= 2 ? 2 : 1;
+    for (let i = 0; i < this.#limits.length; i++) {
       if (sizes[i] > this.#limits[i] * factor)
         throw RangeError(
           ["Project settings exceed ", "Model exceeds ", "HDR exceeds "][i] +
@@ -281,6 +281,8 @@ class ViewerProject {
         );
     }
     if (!sizes[0]) throw Error("Missing project settings.");
+    if (version === 3 && (!sizes[3] || sizes[3] > 64 << 20))
+      throw Error("Expected 1 byte to 64 MiB of audio.");
   }
 
   static pack(state, model, hdr) {
@@ -289,7 +291,7 @@ class ViewerProject {
 
   // Version 2 keeps a pool of assets, so duplicating a shot or changing
   // clips in one model does not duplicate the GLB or panorama in the file.
-  static packSequence(source, sequence, edit) {
+  static packSequence(source, sequence, edit, soundtrack) {
     const models = [],
       hdrs = [];
     const index = (list, bytes) => {
@@ -312,39 +314,45 @@ class ViewerProject {
       models: models.map((asset) => asset.length),
       hdrs: hdrs.map((asset) => asset.length),
     };
-    return this.#write(2, manifest, models, hdrs);
+    if (!soundtrack?.clips.length) return this.#write(2, manifest, models, hdrs);
+    const wavs = [];
+    manifest.sound = soundtrack.pack(wavs);
+    return this.#write(3, manifest, models, hdrs, wavs);
   }
 
-  static #write(version, state, models, hdrs) {
+  static #write(version, state, models, hdrs, wavs = []) {
     const manifest = new TextEncoder().encode(JSON.stringify(state));
     const length = (assets) => assets.reduce((n, bytes) => n + bytes.length, 0);
     const sizes = [manifest.length, length(models), length(hdrs)];
+    if (version === 3) sizes.push(length(wavs));
     this.#checkSizes(sizes, version);
-    const sections = [manifest, ...models, ...hdrs];
-    const header = new Uint8Array(this.#headerSize);
+    const sections = [manifest, ...models, ...hdrs, ...wavs];
+    const header = new Uint8Array(version === 3 ? 32 : this.#headerSize);
     header.set(new TextEncoder().encode(this.#magic));
     const words = new DataView(header.buffer);
     words.setUint32(8, version, true);
-    sizes.forEach((length, i) => words.setUint32(12 + 4 * i, length, true));
+    sizes.forEach((length, i) => words.setUint32(i === 3 ? 28 : 12 + 4 * i, length, true));
     words.setUint32(24, this.checksum(sections), true);
     return new Blob([header, ...sections], { type: "application/octet-stream" });
   }
 
   static async unpack(file) {
     if (file.size < this.#headerSize) throw Error("Incomplete Ironshot project header.");
-    const header = await file.slice(0, this.#headerSize).arrayBuffer();
+    const header = await file.slice(0, 32).arrayBuffer();
     if (new TextDecoder().decode(header.slice(0, 8)) !== this.#magic)
       throw Error("Choose a viewer project saved as .ironshot.");
     const words = new DataView(header);
     const version = words.getUint32(8, true);
-    if (version !== 1 && version !== 2)
-      throw Error(`Unsupported viewer project version ${version}.`);
+    if (![1, 2, 3].includes(version)) throw Error(`Unsupported viewer project version ${version}.`);
     const sizes = this.#limits.map((_, i) => words.getUint32(12 + i * 4, true));
+    const headerSize = version === 3 ? 32 : this.#headerSize;
+    if (header.byteLength < headerSize) throw Error("Incomplete Ironshot project header.");
+    if (version === 3) sizes.push(words.getUint32(28, true));
     this.#checkSizes(sizes, version);
-    if (file.size !== sizes.reduce((sum, n) => sum + n, this.#headerSize))
+    if (file.size !== sizes.reduce((sum, n) => sum + n, headerSize))
       throw Error("The project is truncated or contains extra data.");
     const sections = [];
-    let offset = this.#headerSize;
+    let offset = headerSize;
     for (const size of sizes) {
       sections.push(new Uint8Array(await file.slice(offset, offset + size).arrayBuffer()));
       offset += size;
@@ -358,7 +366,11 @@ class ViewerProject {
     } catch {
       throw Error("Invalid project settings. Expected UTF-8 JSON.");
     }
-    if (version === 2) return this.#sequence(state, model, hdr);
+    if (version >= 2) {
+      const project = this.#sequence(state, model, hdr);
+      if (version === 3) project.soundtrack = Soundtrack.unpack(state.sound, sections[3]);
+      return project;
+    }
     this.#validate(state, model.length, hdr.length);
     return { state, model, hdr };
   }

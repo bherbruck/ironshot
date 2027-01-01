@@ -1,4 +1,4 @@
-//! Reusable inverse sampling tables for the recovered radial lens.
+//! Reusable inverse sampling tables for the recovered lens.
 
 use super::{Calibration, TrackingError, composite::sample};
 use crate::{Frame, Lighting};
@@ -6,11 +6,13 @@ use glam::{Vec2, Vec3, vec2};
 use rayon::{iter::Either, prelude::*};
 
 /// Precomputed pixel-center lookup shared by all images in a shot.
-/// Symmetry about the principal point lets us store a single quadrant.
+/// Radial-only lenses use one quadrant. A nonzero tangential coefficient
+/// requires a full lookup along the corresponding asymmetric axis.
 #[derive(Debug, Clone)]
 pub struct LensMap {
     size: [u32; 2],
-    quadrant: Vec<Vec2>,
+    extent: [usize; 2],
+    samples: Vec<Vec2>,
 }
 
 impl Calibration {
@@ -34,11 +36,25 @@ impl LensMap {
             || !lens.focal_px.is_finite()
             || lens.focal_px <= 0.
             || !lens.k1.is_finite()
+            || !lens.p1.is_finite()
+            || !lens.p2.is_finite()
         {
             return Err(TrackingError::InvalidSettings);
         }
-        let [w, h] = lens.size.map(|n| n.div_ceil(2) as usize);
-        let quadrant = (0..w * h)
+        let [width, height] = lens.size.map(|n| n as usize);
+        // p2 shifts both left and right towards the same side, destroying
+        // reflection symmetry in X. The p1 term behaves analogously in Y.
+        let w = if lens.p2 == 0. {
+            width.div_ceil(2)
+        } else {
+            width
+        };
+        let h = if lens.p1 == 0. {
+            height.div_ceil(2)
+        } else {
+            height
+        };
+        let samples = (0..w * h)
             .into_par_iter()
             .map(|i| {
                 let pixel = vec2((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
@@ -47,7 +63,8 @@ impl LensMap {
             .collect();
         Ok(Self {
             size: lens.size,
-            quadrant,
+            extent: [w, h],
+            samples,
         })
     }
 
@@ -66,7 +83,7 @@ impl LensMap {
         }
         let (w, h) = (src.width, src.height);
         let size = vec2(w as f32, h as f32);
-        let cols = w.div_ceil(2);
+        let [cols, rows] = self.extent;
         let linear = if dst.linear.is_empty() {
             Either::Left((0..h).into_par_iter().map(|_| None))
         } else {
@@ -82,13 +99,14 @@ impl LensMap {
             .into_par_iter()
             .enumerate()
             .for_each(|(y, (bytes, depth, ids, faces, mut linear))| {
-                let row = y.min(h - y - 1) * cols;
+                let row = if y >= rows { h - y - 1 } else { y } * cols;
                 for x in 0..w {
-                    let mut p = self.quadrant[row + x.min(w - x - 1)];
+                    let col = if x >= cols { w - x - 1 } else { x };
+                    let mut p = self.samples[row + col];
                     if x >= cols {
                         p.x = size.x - p.x;
                     }
-                    if y >= h.div_ceil(2) {
+                    if y >= rows {
                         p.y = size.y - p.y;
                     }
                     let rgba = &mut bytes[x * 4..x * 4 + 4];
@@ -127,6 +145,65 @@ impl LensMap {
 mod tests {
     use super::*;
     use crate::ToneMap;
+
+    #[test]
+    fn tangential_warps_sample_asymmetric_coordinates_across_all_quadrants() {
+        let view = Lighting {
+            tone_map: ToneMap::Clip,
+            ..Default::default()
+        };
+        let mut src = Frame::new(58, 45).unwrap();
+        src.enable_linear();
+        src.rgba.fill(255);
+        for (i, color) in src.linear.iter_mut().enumerate() {
+            let x = (i % src.width) as f32 + 0.5;
+            let y = (i / src.width) as f32 + 0.5;
+            *color = Vec3::new(x, y, 1.);
+            src.ids[i] = (i + 1) as u32;
+            src.depth[i] = i as f32 / 3000.;
+        }
+        let mut dst = src.clone();
+        for (p1, p2, extent) in [
+            (0., 0., [29, 23]),
+            (0.04, 0., [29, 45]),
+            (0., -0.045, [58, 23]),
+            (0.04, -0.045, [58, 45]),
+        ] {
+            let lens = Calibration::new([58, 45], 40., -0.06).with_tangential(p1, p2);
+            for (map, to_raw) in [
+                (lens.rectification_map().unwrap(), false),
+                (lens.distortion_map().unwrap(), true),
+            ] {
+                assert_eq!(map.extent, extent);
+                map.apply(&src, &mut dst, &view).unwrap();
+                for (i, &pixel) in dst.linear.iter().enumerate() {
+                    let target = vec2((i % src.width) as f32 + 0.5, (i / src.width) as f32 + 0.5);
+                    let input = if to_raw {
+                        lens.undistort(target)
+                    } else {
+                        lens.distort(target)
+                    };
+                    let Some(input) =
+                        input.filter(|p| p.min_element() >= 0. && p.x < 58. && p.y < 45.)
+                    else {
+                        assert_eq!(dst.rgba[4 * i + 3], 0);
+                        assert_eq!(dst.ids[i], 0);
+                        assert!(dst.depth[i].is_infinite());
+                        assert_eq!(pixel, Vec3::ZERO);
+                        continue;
+                    };
+                    let expected = input.clamp(Vec2::splat(0.5), vec2(57.5, 44.5));
+                    assert!(pixel.truncate().distance(expected) < 0.00002);
+                    // Nearest-texel ties can round differently after mirroring.
+                    if (input - input.round()).abs().min_element() > 1e-5 {
+                        let j = input.y as usize * src.width + input.x as usize;
+                        assert_eq!(dst.ids[i], src.ids[j]);
+                        assert_eq!(dst.depth[i], src.depth[j]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn identity_warp_preserves_hdr_alpha_and_geometry() {

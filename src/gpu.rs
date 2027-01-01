@@ -18,6 +18,8 @@
 mod atlas;
 mod blend;
 mod light;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mattes;
 mod meshes;
 mod pipeline;
 mod preview;

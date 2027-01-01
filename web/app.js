@@ -39,6 +39,7 @@
   let activeMarker;
   const pad = (n) => String(n).padStart(3, "0");
   const compositor = new SequenceRenderer(prepareProject, $("program"), gpu);
+  const preview = new SoundPreview();
   let sourceTimeline;
   const editor = new SequenceEditor($, {
     source() {
@@ -107,7 +108,7 @@
   }
   function render(now) {
     raf = 0;
-    if (timeline.playing) timeline.tick(now);
+    if (timeline.playing) timeline.tick(preview.time(now));
     try {
       draw();
     } catch (error) {
@@ -120,7 +121,7 @@
   function advance(now) {
     raf = 0;
     if (!timeline.playing) return;
-    if (timeline.tick(now)) render(now);
+    if (timeline.tick(preview.time(now))) render(now);
     else raf = requestAnimationFrame(advance);
   }
   function failure(error) {
@@ -514,8 +515,11 @@
   function toggle(play) {
     if (play) {
       if (!sourceTimeline) cameraDraft = false;
-      timeline.play(performance.now());
+      const now = performance.now();
+      timeline.play(now);
+      if (sourceTimeline) preview.play(editor.sound.track, timeline, notify, now);
     } else {
+      preview.stop();
       if (timeline.playing) timeline.seek(timeline.frame);
       timeline.pause();
     }
@@ -651,6 +655,11 @@
     if (!files.length) return;
     if (film || files.some((file) => /\.json$/i.test(file.name)))
       return openProject(files[0], files);
+    if (files.length === 1 && /\.wav$/i.test(files[0].name)) {
+      $("file").value = "";
+      if ($("editor").hidden) $("editSequence").click();
+      return editor.sound.add(files[0]);
+    }
     if (files.length !== 1)
       return notify("Choose one model or a film JSON together with its models.");
     return openModel(files[0]);
@@ -669,8 +678,9 @@
   function showProjectAssets() {
     if (editor.sequence.length) {
       $("projectAssets").hidden = false;
-      $("projectAssets").textContent =
-        "Saved projects include the source, all shots and their local files.";
+      $("projectAssets").textContent = editor.sound.track.clips.length
+        ? "Saved projects include the complete WAV files, even for trimmed clips, and all scene assets."
+        : "Saved projects include the source, all shots and their local files.";
       return;
     }
     const assets = [];
@@ -746,7 +756,7 @@
       if (sourceTimeline) editor.frame = timeline.frame;
       if (editor.sequence.length) {
         downloadBlob(
-          ViewerProject.packSequence(project, editor.sequence, editor.state()),
+          ViewerProject.packSequence(project, editor.sequence, editor.state(), editor.sound.track),
           "sequence.ironshot",
         );
       } else {
@@ -784,7 +794,7 @@
         );
         speed = timeline.speed;
       }
-      const film = FilmProject.write(sequence, speed);
+      const film = FilmProject.write(sequence, speed, editor.sound.track);
       const blob = bundle
         ? filmArchive(film)
         : new Blob([film.bytes], { type: "application/json" });
@@ -792,7 +802,7 @@
       const tip = bundle
         ? "Extract the ZIP before rendering film.json."
         : film.assets.size
-          ? "Place film.json beside its model files."
+          ? "Place film.json beside its models and WAV files."
           : "Saved film.json.";
       $("studio").open = false;
       notify([tip, ...film.notices].join(" "));
@@ -1007,6 +1017,8 @@
         !Number.isInteger(fps) || fps < 1 || fps > 50
           ? "Choose a speed and frame step giving 1–50 whole fps."
           : `${animationSize(movie).join(" × ")} px · ${frames} frames · ${fps} fps`;
+      if (sourceTimeline && editor.sound.track.clips.length)
+        $("imageSize").textContent += movie ? " · Opus stereo" : " · Silent GIF";
     } else stillSize();
     if (!busy) exportState(false);
   }
@@ -1052,7 +1064,14 @@
       if (!reader) throw Error("Could not read rendered frames.");
     }
     const encoder = movie
-      ? new WebMovie(width, height, fps)
+      ? new WebMovie(
+          width,
+          height,
+          fps,
+          sourceTimeline && editor.sound.track.clips.length
+            ? { track: editor.sound.track, fps: fps * step, length: timeline.length, frames }
+            : null,
+        )
       : new wasm_bindgen.GifEncoder(width, height, fps);
     const job = { encoder, raf: 0 };
     animation = job;
@@ -1398,8 +1417,13 @@
       queueDraw();
     };
     $("speed").onchange = (e) => {
-      timeline.setSpeed(Number(e.target.value), performance.now());
-      if (sourceTimeline) editor.speed = e.target.value;
+      const now = preview.time(performance.now());
+      timeline.setSpeed(Number(e.target.value), now);
+      if (sourceTimeline) {
+        editor.speed = e.target.value;
+        preview.play(editor.sound.track, timeline, notify, now);
+        editor.sound.refresh();
+      }
       exportOptions();
       queueDraw();
     };

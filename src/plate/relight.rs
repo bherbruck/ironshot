@@ -56,10 +56,16 @@ pub(super) struct Relight {
     start: u32,
     changes: Adjustments,
     layers: Vec<Pixels>,
+    matte: Option<super::Selection>,
 }
 
 impl Relight {
-    pub fn new(start: u32, end: u32, changes: Adjustments) -> Result<Self> {
+    pub fn new(
+        start: u32,
+        end: u32,
+        changes: Adjustments,
+        matte: Option<super::Selection>,
+    ) -> Result<Self> {
         ensure!(changes.len() <= 32, "relighting accepts up to 32 groups");
         for (name, gain) in &changes {
             ensure!(
@@ -78,6 +84,7 @@ impl Relight {
             start,
             changes,
             layers: Vec::new(),
+            matte,
         })
     }
 
@@ -87,10 +94,10 @@ impl Relight {
 
     pub fn read(&mut self, path: &Path, pass: Option<&str>) -> Result<Pixels> {
         self.clear();
-        if self.changes.is_empty() {
+        if self.changes.is_empty() && self.matte.is_none() {
             return Pixels::read(path, pass);
         }
-        let base = Pixels::read(path, Some("ViewLayer.Combined"))?;
+        let mut base = Pixels::read(path, Some("ViewLayer.Combined"))?;
         ensure!(
             base.data.len() * (self.changes.len() + 1) <= 67_108_864,
             "light groups and beauty exceed the 1 GiB plate cache limit"
@@ -103,6 +110,9 @@ impl Relight {
                 "light group {name} dimensions differ from beauty"
             );
             self.layers.push(plane);
+        }
+        if let Some(selection) = &self.matte {
+            selection.isolate(path, &mut base, &mut self.layers)?;
         }
         Ok(base)
     }

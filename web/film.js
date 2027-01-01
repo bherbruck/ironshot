@@ -54,12 +54,13 @@ class FilmTimeline extends Timeline {
 class FilmFiles {
   #cache = new Map();
   #total = 0;
+  #audio = 0;
   constructor(files) {
     this.files = Array.from(files);
     if (this.files.length > 4096) throw Error("Select a smaller folder with up to 4,096 files.");
     const projects = this.files.filter((f) => /\.json$/i.test(f.name));
     if (projects.length !== 1)
-      throw Error("Select one film JSON file together with its model files.");
+      throw Error("Select one film JSON file together with its models and WAV files.");
     this.project = projects[0];
     this.directory = this.project.webkitRelativePath?.split("/").slice(0, -1) ?? [];
   }
@@ -71,11 +72,13 @@ class FilmFiles {
       throw Error("The film must be valid JSON.");
     }
   }
-  async model(input) {
+  async model(input, audio = false) {
     if (input == null) return {};
     if (typeof input !== "string" || input.length > 1024 || /^[\\/]|[:\x00-\x1f]/.test(input))
-      throw Error("Use a relative model path within the selected files.");
-    if (!/\.(glb|gltf|obj|stl)$/i.test(input))
+      throw Error("Use a relative file path within the selected files.");
+    if (audio && !/\.wav$/i.test(input))
+      throw Error("Audio in browser films requires local WAV files.");
+    if (!audio && !/\.(glb|gltf|obj|stl)$/i.test(input))
       throw Error("Only GLB, embedded glTF, OBJ and STL models can be opened in a browser film.");
     const path = this.directory.slice();
     for (const part of input.split(/[\\/]/)) {
@@ -96,16 +99,20 @@ class FilmFiles {
     if (matches.length !== 1)
       throw Error(
         matches.length
-          ? "Ambiguous model " + input + ". Open its folder to resolve duplicate names."
-          : "Missing model " +
+          ? (audio ? "Ambiguous audio " : "Ambiguous model ") +
               input +
-              ". Select the JSON and its models together, or open their folder.",
+              ". Open its folder to resolve duplicate names."
+          : (audio ? "Missing audio file " : "Missing model ") +
+              input +
+              ". Select the film JSON, models and WAV files together or open their folder.",
       );
     const file = matches[0];
     if (file.size > 32 << 20) throw Error(file.name + " exceeds 32 MiB.");
     if (!this.#cache.has(file)) {
-      this.#total += file.size;
+      if (audio) this.#audio += file.size;
+      else this.#total += file.size;
       if (this.#total > 64 << 20) throw Error("Film models exceed 64 MiB in total.");
+      if (this.#audio > 64 << 20) throw Error("WAV files exceed 64 MiB in total.");
       this.#cache.set(file, new Uint8Array(await file.arrayBuffer()));
     }
     return { name: file.name, bytes: this.#cache.get(file) };
@@ -124,13 +131,10 @@ class FilmProject {
     const pool = new FilmFiles(files);
     const film = await pool.manifest();
     this.#fields(film, ["tracks", "sound", "fps", "tone_map"], "film");
-    if (
-      film.sound !== undefined &&
-      (!Array.isArray(film.sound) || film.sound.some((t) => !Array.isArray(t) || t.length))
-    )
-      throw Error(
-        "Audio tracks require the native renderer. Remove sound to open the picture edit.",
-      );
+    const soundtrack =
+      film.sound == null
+        ? undefined
+        : await Soundtrack.fromFilm(film.sound, (input) => pool.model(input, true));
     if (!Array.isArray(film.tracks) || film.tracks.length > 8 || !film.tracks.every(Array.isArray))
       throw Error("Choose a film with up to eight picture tracks.");
     const count = film.tracks.reduce((total, row) => total + row.length, 0);
@@ -159,6 +163,7 @@ class FilmProject {
     return {
       ...items[0].project,
       sequence,
+      soundtrack,
       edit: { selected: 0, frame: 0, preview: true, speed: "1", open: true, fps },
     };
   }
@@ -410,7 +415,7 @@ class FilmProject {
     return track;
   }
 
-  static write(sequence, speed = 1) {
+  static write(sequence, speed = 1, soundtrack) {
     if (!sequence.length) throw Error("Add a shot first.");
     const fps = sequence.fps * speed;
     if (!Number.isInteger(fps) || fps < 1 || fps > 240)
@@ -492,6 +497,7 @@ class FilmProject {
       fps,
       tracks: sequence.tracks.map((row) => row.map((entry) => shots[entry.index])),
     };
+    if (soundtrack?.clips.length) document.sound = soundtrack.film(input);
     if (grades.size) document.tone_map = [...grades][0];
     const bytes = new TextEncoder().encode(JSON.stringify(document, null, 2) + "\n");
     if (bytes.length > 4 << 20) throw Error("Film JSON exceeds 4 MiB. Trim long animated shots.");

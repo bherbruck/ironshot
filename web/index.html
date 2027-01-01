@@ -55,7 +55,7 @@
       <p id="projectAssets" hidden></p>
       <button type="button" id="filmToggle" aria-controls="filmIO" aria-expanded="false">Native film JSON<svg><use href="#down"/></svg></button>
       <div id="filmIO" hidden>
-        <p>Select the JSON with its models or open their folder. Export the sequence, or the source if no shots were added.</p>
+        <p>Select the JSON with its models and WAV files or open their folder. Export the sequence, or the source if no shots were added.</p>
         <label id="filmRate" hidden>Sequence fps<input type="number" id="filmFps" min="1" max="240" step="1" value="24"></label>
         <div class="key-actions">
           <button type="button" id="openFilm">Open film</button>
@@ -155,8 +155,9 @@
   </details>
   <input type="file" id="hdrFile" accept=".hdr" hidden>
   <input id="projectFile" type="file" hidden accept=".ironshot">
-  <input id="file" type="file" hidden multiple accept=".stl,.obj,.glb,.gltf,.ironshot,.json">
-  <input id="filmFiles" type="file" hidden multiple accept=".json,.glb,.gltf,.obj,.stl">
+  <input id="file" type="file" hidden multiple accept=".stl,.obj,.glb,.gltf,.ironshot,.json,.wav">
+  <input id="filmFiles" type="file" hidden multiple accept=".json,.glb,.gltf,.obj,.stl,.wav">
+  <input id="wavFile" type="file" hidden accept=".wav,audio/wav">
   <input id="filmFolder" type="file" hidden webkitdirectory multiple>
   <button id="open" aria-label="Open model or project" title="Open a local GLB, glTF, OBJ, STL or Ironshot project"><svg><use href="#folder"/></svg><span>Open file</span></button>
   <button id="export" aria-label="Export PNG" title="Save current frame as PNG"><svg><use href="#save"/></svg><span>Export PNG</span></button>
@@ -191,7 +192,7 @@
   <button id="fullscreen" aria-label="Toggle fullscreen" title="Fullscreen"><svg><use href="#expand"/></svg></button>
   <div id="loading" role="status">Loading renderer…</div>
   <div id="notice" role="alert" hidden></div>
-  <div id="drop" hidden>Drop a model to preview</div>
+  <div id="drop" hidden>Drop a model, project, film or WAV file</div>
 </main>
 <section id="editor" aria-label="Shot sequence" hidden>
   <div class="edit-actions">
@@ -203,12 +204,47 @@
     <button id="updateShot" title="Replace the selected shot with the current source">Replace</button>
     <button id="loadShot" title="Load selected shot into Source to edit its clip, camera or studio">Edit source</button>
     <button id="layersToggle" aria-controls="layerControls" aria-expanded="false" title="Edit tracks, gaps, opacity and fades" hidden>Layers</button>
+    <button id="audioToggle" aria-controls="audioPanel" aria-expanded="false" title="Add and mix WAV clips" hidden>Audio</button>
     <button id="undoShot" title="Undo the last sequence change" aria-label="Undo sequence change">
       <svg viewBox="0 0 24 24"><path d="m9 4-6 6 6 6M4 10h10a6 6 0 0 1 0 12h-3"/></svg>
     </button>
     <output id="sequenceTime"></output>
   </div>
   <div id="strip" aria-label="Choose a shot"></div>
+  <section id="audioPanel" aria-label="Sound tracks" hidden>
+    <div id="soundLane" hidden><canvas id="soundWave" aria-label="Sound waveforms" title="Click to seek. Drag a sound clip to move it."></canvas></div>
+    <div class="shot-options" id="soundBar">
+      <button id="addWav" title="Add sound at the current sequence frame"><svg><use href="#plus"/></svg>WAV</button>
+      <span id="soundHelp">Add a WAV at the playhead. Preview with Play and export audio in WebM.</span>
+      <div id="soundOptions" hidden>
+        <select id="soundClip" aria-label="Sound clip"></select>
+        <select id="soundRow" aria-label="Sound track" title="Overlapping clips crossfade on one track and mix across tracks">
+          <option value="0">A1</option><option value="1">A2</option><option value="2">A3</option><option value="3">A4</option>
+          <option value="4">A5</option><option value="5">A6</option><option value="6">A7</option><option value="7">A8</option>
+        </select>
+        <label title="First sequence frame">Start<input type="number" id="soundStart" min="0" max="71999"></label>
+        <label title="Exclusive end in sequence frames">End<input type="number" id="soundEnd" min="1" max="72000"></label>
+        <label title="Trim the source by this many seconds">Offset<input type="number" id="soundOffset" min="0" max="86400" step="0.001">s</label>
+        <label>Gain<input type="number" id="soundGain" min="-120" max="36" step="0.5">dB</label>
+        <button id="soundAutomate" aria-controls="soundKeys" aria-expanded="false" title="Automate clip gain and stereo balance at the playhead">Keys</button>
+        <label title="Fade in over this many frames">Fade in<input type="number" id="soundFadeIn" min="0" max="72000"></label>
+        <label title="Fade out over this many frames">Out<input type="number" aria-label="Sound fade out" id="soundFadeOut" min="0" max="72000"></label>
+        <label title="Empty preserves stereo. Set −1 for left, 0 for center, 1 for right.">Pan<input type="number" id="soundPan" min="-1" max="1" step="0.1" placeholder="Off"></label>
+        <button id="soundReset" title="Clear imported time remap" hidden>Clear remap</button>
+        <button id="soundCopy" title="Duplicate at the playhead">Copy</button>
+        <button id="soundRemove">Remove</button>
+      </div>
+      <button id="soundUndo" title="Undo last audio edit">Undo</button>
+    </div>
+    <div class="shot-options" id="soundKeys" hidden>
+      <label title="Gain added to the clip's base gain">Gain key<input type="number" id="keyGain" min="-120" max="36" step="0.5">dB</label>
+      <label title="−1 for left, 0 for stereo, 1 for right">Balance<input type="number" id="keyBalance" min="-1" max="1" step="0.1"></label>
+      <button id="gainKeyAdd">Set key</button>
+      <select id="soundJump" aria-label="Jump to audio key"></select>
+      <button id="gainKeyRemove">Delete key</button>
+      <button id="gainKeyClear">Clear keys</button>
+    </div>
+  </section>
   <div id="layerControls" class="shot-options" hidden>
     <button id="overlayShot"><svg><use href="#plus"/></svg>Overlay</button>
     <div class="track-order">

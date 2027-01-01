@@ -18,7 +18,7 @@ try {
     "--multilayer", "--lighting-passes", "--light-group", "Key=area:0",
     "--light-group", "Rim=area:1", "--light-group", "Top=area:2",
     "-o", "Käfig.exr");
-  run("relight", "Käfig.exr", "-o", "light.html");
+  run("relight", "Käfig.exr", "--mattes", "-o", "light.html");
   browser = await chromium.launch({
     executablePath: process.env.CHROMIUM, headless: true, args: ["--disable-gpu"],
   });
@@ -67,6 +67,40 @@ try {
   await page.selectOption("#grade", "agx");
   await page.click("#reset");
   assert.ok((await snapshot()) === original);
+  for (const category of ["object", "material"]) {
+    await page.selectOption("#family", category);
+    const options = await page.locator("#names option").allTextContents();
+    const first = category === "object" ? "Part.1" : "Material.1";
+    assert.ok(options.includes(first));
+    await page.selectOption("#names", {label: first});
+    const cutout = await snapshot();
+    assert.notEqual(cutout, original);
+    const pixel = await page.evaluate(() => {
+      const c = document.querySelector("canvas");
+      const {data} = c.getContext("2d").getImageData(0, 0, c.width, c.height);
+      let hit;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] === 255) {hit=i/4;break;}
+      }
+      const r = c.getBoundingClientRect();
+      return [r.left + ((hit % c.width) + 0.5) * r.width / c.width,
+              r.top + (Math.floor(hit / c.width) + 0.5) * r.height / c.height];
+    });
+    await page.selectOption("#names", "0");
+    await page.mouse.click(...pixel);
+    assert.equal(await snapshot(), cutout);
+    await download("#recipe", "selected.json");
+    const shot = JSON.parse(await readFile(join(work, "selected.json"), "utf8")).tracks[0][0];
+    assert.deepEqual(shot.matte, {[category]: first});
+    await download("#save", "selected.png");
+    run(...dimensions, "--project", "selected.json", "--transparent", "-o", "reference.png");
+    const {difference} = JSON.parse(run("measure", "selected.png", "reference.png"));
+    assert.equal(difference.alpha_mae, 0);
+    assert.ok(difference.mae < 0.05 && difference.peak <= 2, JSON.stringify(difference));
+    console.log(category, "selection", first, "alpha MAE", difference.alpha_mae);
+    await page.click("#reset");
+    assert.equal(await snapshot(), original);
+  }
   await page.setViewportSize({ width: 375, height: 760 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);

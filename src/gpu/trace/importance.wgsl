@@ -62,7 +62,9 @@ fn dome_direct(s:Surface,m:Material,b:Lobe)->vec3f {
     let dir=sample_direction(cell);
     let radiance=dome_value(cell);
     if peak(radiance)<=0. {return vec3f(0.);}
-    return radiance*light_transfer(s,m,b,dir,FAR,light_pdf(cell),MISS);
+    let value=radiance*light_transfer(s,m,b,dir,FAR,light_pdf(cell),MISS);
+    // @capture aov_light(0u,value);
+    return value;
 }
 
 // Only the HDR image competes with the direct dome sample. Ambient fill

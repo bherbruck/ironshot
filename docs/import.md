@@ -144,7 +144,9 @@ Each mapping replaces the complete material and map set for a part ID. Pass `Non
 
 For motion, pass the same slice to `TransformClip::glb_with_variants` after recording the poses. A single set of tracks drives all choices. A still export of an imported model writes the current pose. To export a moving rigid assembly, seek and record its poses as described above. Meshes share vertex data even when they have different finish choices.
 
-Collecting every finish also loads its images and requires all mapped textures on a primitive to use a common primary UV accessor and compatible baked layouts. If a model needs distinct UV layouts, use `load_variant` or `from_slice_variant` to load one finish at a time. This also saves image memory for larger libraries.
+Finishes can use different UV sets, texture transforms and image resolutions. When loading all finishes, Ironshot chooses a common UV stream for each primitive. It can fold aligned channels into per-map transforms without changing the images. If any finish needs an atlas, the loader plans one layout across the default and all alternatives using their largest transformed texture footprint. Maps with the same image, UV set, transform, sampler and sampling semantics share their baked pixels.
+
+The same mesh can then change finish without losing its pose. Skinning and morph animation reapply the shared layout after each seek. GLB export stores the resulting UVs, textures and variant mappings. Use `load_variant` or `from_slice_variant` to decode a single choice and reduce image memory for large collections.
 
 ## Multiple UV sets
 
@@ -154,7 +156,7 @@ Ironshot renders with one UV stream per mesh. When all maps select one set, the 
 
 Independent UV layouts, overlapping islands that need different samples, and shear require resampling. In these cases the loader bakes each map into a padded texture atlas with a tile for each triangle. It applies the source transform, wrap mode and filtering, interpolates colors in linear light and keeps the source alpha channel. Each triangle gets its own vertices and retains its original tangent space for normal mapping. Morphs and skinning still use the original vertex order before applying the atlas layout at every pose. Repeated instances share baked textures.
 
-This conversion is approximate. Sharp edges and fine detail may soften, especially on dense meshes. Each atlas edge is capped at 4096 pixels and tile resolution is reduced to fit the image budget. If a tile cannot fit even at five pixels per side, import fails. GLB export stores the resulting single UV stream and maps.
+This conversion is approximate. Sharp edges and fine detail may soften, especially on dense meshes. Without authored tangents, finishes with different normal map UVs use a per-triangle rotation or reflection into a common tangent frame at the rest pose. Strong deformations or nonuniform scaling can change that relationship. Each atlas edge is capped at 4096 pixels and tile resolution is reduced to fit the image budget. If a tile cannot fit even at five pixels per side, import fails. GLB export stores the resulting single UV stream and maps.
 
 ## Compatibility and limits
 

@@ -1,7 +1,7 @@
 //! Local edits. Every phase works from a deterministic adjacency snapshot.
 use super::{
-    Attributes, Corner, DVec3, Face, GeometryError, HashMap, HashSet, Invalid, Reference, Surface,
-    Topology, Vec3, check_grid, edge, normal,
+    Attributes, Corner, DVec3, Face, GeometryError, HashMap, HashSet, Invalid, Reference,
+    RemeshOptions, Surface, Topology, Vec3, check_grid, edge, normal,
 };
 use crate::geometry::refine::split_triangle;
 
@@ -36,7 +36,7 @@ impl Surface {
     pub fn split(
         &mut self,
         field: &impl Fn(Vec3) -> f32,
-        budget: usize,
+        options: RemeshOptions,
         reference: &Reference<'_>,
     ) -> Result<usize, GeometryError> {
         let topo = Topology::new(self)?;
@@ -57,19 +57,30 @@ impl Surface {
                 length(field, (a + b + c) / 3.)
             })
             .collect::<Result<_, _>>()?;
-        for (key @ [a, b], [i, j]) in topo.edges {
+        let interior = topo
+            .edges
+            .into_iter()
+            .map(|(key, [i, j])| (key, i, Some(j)));
+        let rim = topo
+            .boundary
+            .into_iter()
+            .filter(|_| options.split_boundary_edges)
+            .map(|([a, b], i)| (edge(a, b), i, None));
+        let mut count = self.faces.len();
+        for (key @ [a, b], i, opposite) in interior.chain(rim) {
             let (p, q) = (self.points[a], self.points[b]);
             let center = (p + q) * 0.5;
             let target = length(field, center)?
                 .min(sizes[a])
                 .min(sizes[b])
                 .min(inner[i])
-                .min(inner[j]);
+                .min(opposite.map_or(f64::INFINITY, |j| inner[j]));
             if p.distance(q) <= LONG * target {
                 continue;
             }
-            // A conforming split of an interior edge adds exactly two triangles.
-            if self.faces.len() + 2 * (mids.len() + 1) > budget {
+            // Each incident face contributes one extra child per split.
+            count = count.saturating_add(1 + usize::from(opposite.is_some()));
+            if count > options.max_triangles {
                 return Err(Invalid("remesh triangle budget exceeded"));
             }
             check_grid(self.points.len() + 1, 1)?;
@@ -87,7 +98,7 @@ impl Surface {
         if mids.is_empty() {
             return Ok(0);
         }
-        let mut next = Vec::with_capacity(self.faces.len() + 2 * mids.len());
+        let mut next = Vec::with_capacity(count);
         for &face in &self.faces {
             let [a, b, c] = face.corners;
             let marks = [(a, b), (b, c), (c, a)].map(|(u, v)| {

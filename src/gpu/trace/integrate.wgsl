@@ -8,17 +8,20 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
     var count = 0u;
     var dispersed=false;
     var delta=0.;
-    if DISPERSION && first.index!=MISS {
+    if (DISPERSION || SCATTERING) && first.index!=MISS {
         // A back face on a fully transmitting first hit means the camera
         // starts inside this shell. Reflections must stay in that medium.
         let tri=triangles[first.index];
         let obj=objects[tri.object];
-        if obj.material.medium.w>0. && obj.glass.w==1. && obj.material.albedo.w==0. &&
+        if (obj.material.medium.w>0. || obj.material.medium.y>0.) &&
+           obj.glass.w==1. && obj.material.albedo.w==0. &&
            dot(cross(tri.e,tri.f),ray.d)>0. {
             media[0]=tri.object;
             count=1u;
-            delta=sensor_delta(band);
-            dispersed=true;
+            if DISPERSION && obj.material.medium.w>0. {
+                delta=sensor_delta(band);
+                dispersed=true;
+            }
         }
     }
     var pdf = 0.;
@@ -40,20 +43,26 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             incident_ior = index_at(medium.material,delta);
             let sigma = medium.material.medium.y;
             extinction=absorption+sigma;
-            if sigma>0. {
+            if SCATTERING && sigma>0. {
                 flight = -log(random())/sigma;
                 g = medium.material.medium.z;
             }
         }
+        // A light reached by the first continuation is still direct.
+        // @capture aov_weight=weight;
+        // @capture aov_indirect=select(0u,1u,depth>1u);
         if depth>0u {
             result += weight * cards(ray,min(hit.t,flight),pdf,absorption);
         }
-        if flight<hit.t {
+        if SCATTERING && flight<hit.t {
             if depth==globals.counts.z {break;}
             pdf=0.;
             weight *= exp(-absorption*flight);
+            // @capture aov_weight=weight;
+            // @capture aov_indirect=select(0u,1u,depth>0u);
             let point=ray.o+flight*ray.d;
             let outgoing=phase(ray.d,g);
+            result+=weight*punctual_in_scatter(point,ray.d,g,extinction);
             if mesh_cells()>0u {
                 result+=weight*mesh_in_scatter(point,ray.d,g,extinction);
                 phase_pdf=phase_density(ray.d,outgoing,g);
@@ -63,11 +72,17 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             continue;
         }
         if hit.index == MISS {
-            if depth == 0u { return BandResult(globals.background.rgb,false); }
-            result+=weight*(environment(ray.d)+dome_escape(ray.d,pdf));
+            if depth == 0u {
+                // @capture aov_primary(9u,1u,globals.background.rgb);
+                return BandResult(globals.background.rgb,false);
+            }
+            let sky=environment(ray.d)+dome_escape(ray.d,pdf);
+            result+=weight*sky;
+            // @capture aov_light(0u,sky);
             break;
         }
         weight *= exp(-absorption*hit.t);
+        // @capture aov_weight=weight;
         let tri = triangles[hit.index];
         let obj = objects[tri.object];
         var m = obj.material;
@@ -106,10 +121,15 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         if peak(m.emission.rgb)>0. {
             // A phase sample competes only with the mesh proposal. For a
             // surface continuation the corresponding density is the BSDF PDF.
-            result += weight * mesh_hit(tri,hit,ray.d,max(pdf,phase_pdf));
+            let emission=mesh_hit(tri,hit,ray.d,max(pdf,phase_pdf));
+            result += weight * emission;
+            // @capture if depth==0u {aov_primary(8u,aov_mesh(tri.object),weight*emission);}
+            // @capture else {aov_light(aov_mesh(tri.object),emission);}
         }
         phase_pdf=0.;
         let min_slope=filter_slope(min_pdf);
+        // Lighting sampled at a second scattering point is indirect.
+        // @capture aov_indirect=select(0u,1u,depth>0u);
         if transmission > 0. && random() < transmission {
             if DISPERSION && obj.material.medium.w>0. {
                 if !dispersed {
@@ -132,12 +152,15 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             // A filtered dielectric exit can connect a broad transmitted
             // lobe directly to a card or sky. Only sample the air side.
             let through = min_slope>0. && !entering && count<=1u;
+            // @capture aov_weight=weight;
+            // @capture if depth==0u {aov_family=2u;}
             if rough {
                 m.medium.w = eta;
                 result += weight * direct(Surface(origin,p-geo*bias,geo,through,extinction,hit.index),m,b);
             }
             let event = cross_boundary(b,eta,rough,origin,geo,depth==0u && entering);
             result += weight * event.reflection;
+            // @capture if depth==0u && event.transmitted {aov_family=4u;}
             let side = dot(geo,event.direction);
             if event.factor<=0. || (event.transmitted && side>=0.) || (!event.transmitted && side<=0.) {break;}
             weight *= event.factor;
@@ -161,6 +184,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             if transmission>0. {m.albedo.w=min(m.albedo.w/(1.-transmission),1.);}
             let f0 = mix(vec3f(dielectric(m.surface.x)),m.albedo.rgb,m.albedo.w);
             let b = lobe(m,n,v,f0,min_slope);
+            // @capture if depth==0u {aov_family=0u;}
             result += weight * direct(Surface(origin,origin,geo,false,extinction,hit.index),m,b);
             let event = scatter(m,b);
             if event.pdf<=0. || dot(event.direction,geo)<=0. { break; }
@@ -178,12 +202,18 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
                 let medium=objects[media[count-1u]];
                 outgoing_extinction=medium.glass.rgb+medium.material.medium.y;
             }
+            // @capture aov_weight=weight;
             result+=weight*cards(ray,blocker.t,pdf,outgoing_extinction);
             if blocker.index==MISS {
-                result+=weight*(environment(ray.d)+dome_escape(ray.d,pdf));
+                let sky=environment(ray.d)+dome_escape(ray.d,pdf);
+                result+=weight*sky;
+                // @capture aov_light(0u,sky);
             } else {
                 let lamp=triangles[blocker.index];
-                result+=weight*exp(-outgoing_extinction*blocker.t)*mesh_hit(lamp,blocker,ray.d,pdf);
+                let value=weight*exp(-outgoing_extinction*blocker.t)*mesh_hit(lamp,blocker,ray.d,pdf);
+                result+=value;
+                // @capture aov_weight=vec3f(1.);
+                // @capture aov_light(aov_mesh(lamp.object),value);
             }
             break;
         }
@@ -215,6 +245,7 @@ fn integrate(@builtin(global_invocation_id) local_id: vec3u) {
     if any(id.xy >= globals.image.xy) { return; }
     let i = id.x + id.y * globals.image.x;
     let transparent=globals.background.w==0.;
+    // @capture aov_begin(i);
     let matte=i+globals.image.x*globals.image.y;
     var count=0u;
     var accum = vec4f(0.,0.,0.,1.);
@@ -249,9 +280,11 @@ fn integrate(@builtin(global_invocation_id) local_id: vec3u) {
             count++;
         }
         let value = path(start,first);
+        // @capture aov_accumulate(value);
         accum = vec4f(accum.rgb + clamp(value,vec3f(0.),vec3f(65504.)),accum.w);
     }
     sums[i] = accum;
+    // @capture aov_store(accum.rgb,select(globals.image.z+globals.image.w,count,transparent));
     if transparent {picks[matte]=vec2u(count,0u);}
 }
 

@@ -31,7 +31,7 @@ pub(super) fn request(adapter: &wgpu::Adapter, desc: &mut wgpu::DeviceDescriptor
     true
 }
 
-pub(super) struct Hardware {
+pub(crate) struct Hardware {
     pub tlas: wgpu::Tlas,
     // The enclosing World retains Arc<Mesh> for every key. Looking up an
     // address in the current or previous World cannot alias a freed mesh.

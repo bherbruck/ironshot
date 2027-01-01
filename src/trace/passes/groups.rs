@@ -90,6 +90,10 @@ impl LightGroups {
     pub fn names(&self) -> &[String] {
         &self.names
     }
+
+    pub(crate) fn slot(&self, source: LightSource) -> usize {
+        self.assignments.get(&source).copied().unwrap_or(0)
+    }
 }
 
 pub(super) struct GroupRecord<'a> {
@@ -106,7 +110,7 @@ impl<'a> GroupRecord<'a> {
     }
 
     pub(super) fn record(&mut self, source: LightSource, value: Vec3) {
-        let slot = self.config.assignments.get(&source).copied().unwrap_or(0);
+        let slot = self.config.slot(source);
         self.values[slot] += value;
     }
 

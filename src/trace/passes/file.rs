@@ -1,5 +1,5 @@
 //! Blender-compatible named passes and embedded Cryptomatte manifests.
-use super::{LightPass, LightPasses, Passes, Surface};
+use super::{Coverage, LightPass, LightPasses, Passes, Surface};
 use crate::Frame;
 use anyhow::{Result, ensure};
 use exr::prelude::{
@@ -11,7 +11,8 @@ use std::{
     path::Path,
 };
 
-const CRYPTO: &str = "ViewLayer.CryptoObject";
+const OBJECT: &str = "ViewLayer.CryptoObject";
+const MATERIAL: &str = "ViewLayer.CryptoMaterial";
 type Channel = AnyChannel<FlatSamples>;
 
 /// Build a single-part EXR with named ViewLayer passes. Additional
@@ -22,6 +23,7 @@ pub struct Multilayer<'a> {
     passes: &'a Passes,
     lighting: Option<&'a LightPasses>,
     names: BTreeMap<u32, String>,
+    finishes: BTreeMap<u32, String>,
     extra: Vec<Channel>,
 }
 
@@ -40,11 +42,12 @@ impl<'a> Multilayer<'a> {
             passes,
             lighting: None,
             names: BTreeMap::new(),
+            finishes: BTreeMap::new(),
             extra: Vec::new(),
         })
     }
 
-    /// Include additive CPU lighting passes, premultiplied by the same
+    /// Include additive path-traced lighting passes, premultiplied by the same
     /// alpha as Combined. This replaces the pinhole Emit channel with the
     /// actual filtered camera-visible emission. DiffCol stays informational.
     pub fn lighting(&mut self, lighting: &'a LightPasses) -> Result<&mut Self> {
@@ -80,6 +83,21 @@ impl<'a> Multilayer<'a> {
             "invalid matte name or ID"
         );
         self.names.insert(part, name);
+        Ok(self)
+    }
+
+    /// Give a material Cryptomatte ID a stable name. Defaults to Material.N.
+    pub fn material_name(&mut self, id: u32, name: impl Into<String>) -> Result<&mut Self> {
+        ensure!(
+            self.passes.material_coverage.is_some(),
+            "material coverage was not requested"
+        );
+        let name = name.into();
+        ensure!(
+            id != 0 && !name.is_empty() && !name.contains('\0'),
+            "invalid material name or ID"
+        );
+        self.finishes.insert(id, name);
         Ok(self)
     }
 
@@ -126,6 +144,8 @@ impl<'a> Multilayer<'a> {
                         | "Roughness"
                         | "Metallic"
                         | "IndexOB"
+                        | "IndexMA"
+                        | "Material"
                         | "Part"
                         | "Face"
                         | "NDC"
@@ -218,63 +238,116 @@ impl<'a> Multilayer<'a> {
             channels.push(AnyChannel::new(name, FlatSamples::U32(data.to_vec())));
         }
 
-        for pixel in &self.passes.coverage {
-            for &(id, _) in pixel.0.iter().take_while(|(id, _)| *id != 0) {
-                self.names.entry(id).or_insert_with(|| format!("Part.{id}"));
+        // Keep selections valid across a sequence when an animated part
+        // leaves the frame or is fully hidden behind another assembly.
+        if let Some(ids) = self.passes.material_ids() {
+            for (part, material) in ids.assignments() {
+                self.names
+                    .entry(part)
+                    .or_insert_with(|| format!("Part.{part}"));
+                self.finishes
+                    .entry(material)
+                    .or_insert_with(|| format!("Material.{material}"));
             }
         }
-        let mut manifest = BTreeMap::new();
-        let mut codes = HashMap::new();
-        let mut unique = HashSet::new();
-        for (id, name) in self.names {
-            let hash = murmur(name.as_bytes());
-            let bits = as_id(hash);
-            ensure!(
-                unique.insert(bits),
-                "duplicate Cryptomatte name or ID collision for {name}"
-            );
-            manifest.insert(name, format!("{hash:08x}"));
-            codes.insert(id, f32::from_bits(bits));
-        }
-        codes.insert(0, 0.);
-        for rank in 0..6 {
-            let (id, weight) = if rank % 2 == 0 {
-                ("r", "g")
-            } else {
-                ("b", "a")
-            };
-            let base = format!("CryptoObject{:02}", rank / 2);
-            channels.push(float(
-                &format!("{base}.{id}"),
-                self.passes.coverage.iter().map(|p| codes[&p.0[rank].0]),
+        let mut metadata = Vec::new();
+        matte_channels(
+            &mut channels,
+            &mut metadata,
+            OBJECT,
+            "Part",
+            &self.passes.coverage,
+            self.names,
+        )?;
+        if let (Some(ids), Some(mattes)) =
+            (self.passes.material_ids(), self.passes.material_coverage())
+        {
+            let data: Vec<_> = surface.iter().map(|s| ids.get(s.part)).collect();
+            channels.push(float("IndexMA.X", data.iter().map(|&id| id as f32)));
+            channels.push(AnyChannel::new(
+                "ViewLayer.Material.ID",
+                FlatSamples::U32(data),
             ));
-            channels.push(float(
-                &format!("{base}.{weight}"),
-                self.passes.coverage.iter().map(|p| p.0[rank].1),
-            ));
+            matte_channels(
+                &mut channels,
+                &mut metadata,
+                MATERIAL,
+                "Material",
+                mattes,
+                self.finishes,
+            )?;
         }
-
         let mut image = Image::from_channels(
             (frame.width() as usize, frame.height() as usize),
             AnyChannels::sort(channels.into_iter().collect()),
         );
-        let digest = format!("{:08x}", murmur(CRYPTO.as_bytes()));
-        let json = serde_json::to_string(&manifest)?;
-        for (key, value) in [
-            ("name", CRYPTO),
-            ("hash", "MurmurHash3_32"),
-            ("conversion", "uint32_to_float32"),
-            ("manifest", json.as_str()),
-        ] {
-            let k = format!("cryptomatte/{}/{key}", &digest[..7]);
-            image.layer_data.attributes.other.insert(
-                Text::from(k.as_str()),
-                AttributeValue::Text(Text::from_slice_unchecked(value.as_bytes())),
-            );
-        }
+        image.layer_data.attributes.other.extend(metadata);
         image.write().to_file(path)?;
         Ok(())
     }
+}
+
+fn matte_channels(
+    channels: &mut Vec<Channel>,
+    metadata: &mut Vec<(Text, AttributeValue)>,
+    layer: &str,
+    fallback: &str,
+    coverage: &[Coverage],
+    mut names: BTreeMap<u32, String>,
+) -> Result<()> {
+    for pixel in coverage {
+        for &(id, _) in pixel.0.iter().take_while(|(id, _)| *id != 0) {
+            names
+                .entry(id)
+                .or_insert_with(|| format!("{fallback}.{id}"));
+        }
+    }
+    let mut manifest = BTreeMap::new();
+    let mut codes = HashMap::new();
+    let mut unique = HashSet::new();
+    for (id, name) in names {
+        let hash = murmur(name.as_bytes());
+        let bits = as_id(hash);
+        ensure!(
+            unique.insert(bits),
+            "duplicate Cryptomatte name or ID collision for {name}"
+        );
+        manifest.insert(name, format!("{hash:08x}"));
+        codes.insert(id, f32::from_bits(bits));
+    }
+    codes.insert(0, 0.);
+    for rank in 0..6 {
+        let (id, weight) = if rank % 2 == 0 {
+            ("r", "g")
+        } else {
+            ("b", "a")
+        };
+        let base = format!("{}{:02}", &layer["ViewLayer.".len()..], rank / 2);
+        channels.push(float(
+            &format!("{base}.{id}"),
+            coverage.iter().map(|p| codes[&p.0[rank].0]),
+        ));
+        channels.push(float(
+            &format!("{base}.{weight}"),
+            coverage.iter().map(|p| p.0[rank].1),
+        ));
+    }
+
+    let digest = format!("{:08x}", murmur(layer.as_bytes()));
+    let json = serde_json::to_string(&manifest)?;
+    for (key, value) in [
+        ("name", layer),
+        ("hash", "MurmurHash3_32"),
+        ("conversion", "uint32_to_float32"),
+        ("manifest", json.as_str()),
+    ] {
+        let k = format!("cryptomatte/{}/{key}", &digest[..7]);
+        metadata.push((
+            Text::from(k.as_str()),
+            AttributeValue::Text(Text::from_slice_unchecked(value.as_bytes())),
+        ));
+    }
+    Ok(())
 }
 
 fn float(name: &str, samples: impl Iterator<Item = f32>) -> Channel {
@@ -321,7 +394,7 @@ mod tests {
     fn matches_blender_42_manifest() {
         assert_eq!(murmur(b"Cube"), 0xa8fce865);
         assert_eq!(murmur(b"Material"), 0x3913209d);
-        assert_eq!(murmur(CRYPTO.as_bytes()) >> 4, 0x542cafa);
+        assert_eq!(murmur(OBJECT.as_bytes()) >> 4, 0x542cafa);
         assert_eq!(as_id(0), 1 << 23);
         assert_eq!(as_id(0xff80_0000), 0xff00_0000);
     }

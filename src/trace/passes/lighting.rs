@@ -96,7 +96,7 @@ impl LightSample {
     }
 }
 
-/// Lighting decomposition of a CPU render. The first pixel is top left.
+/// Lighting decomposition of a path-traced render. The first pixel is top left.
 pub struct LightPasses {
     size: [u32; 2],
     pixels: Vec<LightSample>,
@@ -150,6 +150,20 @@ impl LightPasses {
         let width = self.group_names().len();
         let start = index * width;
         &self.groups[start..start + width]
+    }
+
+    /// Store one resolved pixel from the native GPU in LightPass::ALL order.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(crate) fn set_pixel(
+        &mut self,
+        index: usize,
+        passes: [Vec3; LightPass::ALL.len()],
+        groups: &[Vec3],
+    ) {
+        let width = self.group_names().len();
+        let start = index * width;
+        self.pixels[index] = LightSample(passes);
+        self.groups[start..start + width].copy_from_slice(groups);
     }
 
     pub(in crate::trace) fn outputs(

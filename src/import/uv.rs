@@ -6,13 +6,13 @@ mod colors;
 
 use super::{
     ImportError::{self, Invalid},
-    Mesh,
+    Instance, Material, Mesh,
     budget::Budget,
     images::Maps,
     scene,
 };
 use crate::texture::{TextureMap, TextureSet};
-use glam::{Affine2, DMat2, Mat2, Vec2, Vec4};
+use glam::{Affine2, DMat2, Mat2, Mat4, Vec2, Vec4};
 use gltf::{Primitive, Semantic, accessor::Dimensions};
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
@@ -33,7 +33,7 @@ pub(super) struct Channels {
     pub transmission: Option<u32>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Base,
     Color,
@@ -53,15 +53,6 @@ impl Channels {
         .into_iter()
         .flatten()
     }
-    pub fn primary(self) -> u32 {
-        // In the absence of authored tangents, derivatives of this channel
-        // determine the orientation of the tangent-space normal map.
-        self.indices().next().unwrap_or(0)
-    }
-    pub fn mixed(self) -> bool {
-        let primary = self.primary();
-        self.indices().any(|i| i != primary)
-    }
     fn bindings(self, maps: &mut TextureSet) -> impl Iterator<Item = (u32, &mut TextureMap, Kind)> {
         [
             (self.normal, &mut maps.normal, Kind::Normal),
@@ -75,44 +66,104 @@ impl Channels {
     }
 }
 
+/// Texture inputs to one primitive. The map keys are glTF material indices,
+/// so a finish shared between several named variants is processed once.
+#[derive(Clone)]
+pub(super) struct Sources {
+    default: SourceMaps,
+    pub variants: BTreeMap<usize, SourceMaps>,
+}
+
+impl Sources {
+    pub fn new(default: SourceMaps) -> Self {
+        Self {
+            default,
+            variants: BTreeMap::new(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SourceMaps> {
+        std::iter::once(&self.default).chain(self.variants.values())
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut SourceMaps> {
+        std::iter::once(&mut self.default).chain(self.variants.values_mut())
+    }
+
+    fn channels(&self) -> impl Iterator<Item = u32> {
+        self.iter().flat_map(|s| s.channels.indices())
+    }
+
+    pub fn primary(&self) -> u32 {
+        // Without explicit tangents, derivatives of the normal map channel
+        // determine its tangent space. Prefer the default finish's basis.
+        self.iter()
+            .find_map(|s| s.channels.normal)
+            .or_else(|| self.channels().next())
+            .unwrap_or(0)
+    }
+}
+
 pub(super) struct Binding {
-    pub mesh: Arc<Mesh>,
-    pub maps: Option<Arc<TextureSet>>,
-    pub factor: Vec4,
+    pub original: Arc<Mesh>,
     pub layout: Option<Layout>,
+    mesh: Arc<Mesh>,
+    sources: Sources,
+    factor: Vec4,
+}
+
+impl Binding {
+    pub fn instance(
+        &self,
+        mut material: Material,
+        alternate_material: Option<usize>,
+        world: Mat4,
+    ) -> Instance {
+        material.albedo *= self.factor.truncate();
+        material.opacity *= self.factor.w;
+        let mut part = Instance::new(self.mesh.clone(), material).with_transform(world);
+        let source =
+            alternate_material.map_or(&self.sources.default, |i| &self.sources.variants[&i]);
+        part.textures = source.maps.clone();
+        part
+    }
 }
 
 type Coordinates<'a> = BTreeMap<u32, Cow<'a, [Vec2]>>;
 
 pub(super) fn resolve(
     primitive: &Primitive<'_>,
-    mesh: &Arc<Mesh>,
-    source: &SourceMaps,
-    buffers: &[Vec<u8>],
+    mesh: Arc<Mesh>,
+    mut sources: Sources,
     images: &mut Maps<'_>,
     budget: &mut Budget,
 ) -> Result<Binding, ImportError> {
-    let channels = source.channels;
+    let buffers = images.buffers();
     let count = mesh.positions().len();
+    let primary = sources.primary();
+    if mesh.uvs().is_none() && sources.channels().next().is_some() {
+        return Err(ImportError::MissingUv(primary));
+    }
     let (factor, colors) = match colors::read(primitive, count, buffers, budget)? {
-        colors::Colors::Uniform(factor) if !channels.mixed() => {
-            return Ok(Binding {
-                mesh: mesh.clone(),
-                maps: source.maps.clone(),
-                factor,
-                layout: None,
-            });
-        }
         colors::Colors::Uniform(factor) => (factor, None),
         colors::Colors::Varying(values) => (Vec4::ONE, Some(values)),
     };
-    let primary = channels.primary();
+    let mixed = sources.channels().any(|i| i != primary);
+    if !mixed && colors.is_none() {
+        return Ok(Binding {
+            original: mesh.clone(),
+            mesh,
+            sources,
+            factor,
+            layout: None,
+        });
+    }
     let mut coords = Coordinates::new();
     if let Some(base) = mesh.uvs() {
         coords.insert(primary, Cow::Borrowed(base));
     }
     let reader = primitive.reader(|buffer| Some(buffers[buffer.index()].as_slice()));
-    for set in channels.indices() {
+    for set in sources.channels() {
         if coords.contains_key(&set) {
             continue;
         }
@@ -136,54 +187,82 @@ pub(super) fn resolve(
         coords.insert(set, Cow::Owned(uv));
     }
 
-    let textures = source.maps.as_deref().cloned().unwrap_or_default();
-    if let Some(colors) = colors {
-        return atlas::bake(
-            mesh,
-            channels,
-            textures,
-            &coords,
-            Some(&colors),
-            images,
-            budget,
-        );
-    }
-    let base = mesh.uvs().ok_or(ImportError::MissingUv(primary))?;
-    let mut maps = textures.clone();
-    let exact = channels.bindings(&mut maps).all(|(set, map, _)| {
-        if set == primary {
-            return true;
-        }
-        let secondary = &coords[&set];
-        let Some(matrix) = relation(base, secondary) else {
-            return false;
-        };
-        let original = map.transform;
-        map.transform *= matrix;
-        // A sheared UV transform cannot be represented by KHR_texture_transform
-        // on export. Prefer a portable atlas to an unexportable scene.
-        let (x, y) = (map.transform.matrix2.x_axis, map.transform.matrix2.y_axis);
-        let edge = map.texture.width().max(map.texture.height()) as f32;
-        map.transform.is_finite()
-            && x.dot(y).abs() <= 1e-6 * x.length() * y.length()
-            // Test after applying the authored transform, since high UV
-            // tiling can magnify tiny differences between vertex streams.
-            && base.iter().zip(secondary.iter()).all(|(&p, &q)| {
-                map.transform.transform_point2(p)
-                    .abs_diff_eq(original.transform_point2(q), 0.01 / edge)
-            })
-    });
-    if exact {
+    if colors.is_none()
+        && let Some(exact) = remap(&mesh, &sources, &coords, primary)
+    {
         return Ok(Binding {
-            mesh: mesh.clone(),
-            maps: Some(Arc::new(maps)),
+            original: mesh.clone(),
+            mesh,
+            sources: exact,
             factor,
             layout: None,
         });
     }
-    let mut binding = atlas::bake(mesh, channels, textures, &coords, None, images, budget)?;
-    binding.factor = factor;
-    Ok(binding)
+    let layout = atlas::bake(
+        &mesh,
+        &mut sources,
+        &coords,
+        colors.as_deref(),
+        images,
+        budget,
+    )?;
+    Ok(Binding {
+        mesh: Arc::new(layout.expand(&mesh)?),
+        original: mesh,
+        sources,
+        factor,
+        layout: Some(layout),
+    })
+}
+
+// Fold aligned channels into KHR_texture_transform. Work on a separate
+// copy so a single incompatible map can trigger a clean bake of all inputs.
+fn remap(
+    mesh: &Mesh,
+    sources: &Sources,
+    coords: &Coordinates<'_>,
+    primary: u32,
+) -> Option<Sources> {
+    let base = mesh.uvs()?;
+    let mut result = sources.clone();
+    // A family of finishes can have dozens of maps on the same channel.
+    // Solve the inter-channel transformation only once per UV stream.
+    let mut relations = BTreeMap::new();
+    for source in result.iter_mut() {
+        if source.channels.indices().all(|set| set == primary) {
+            continue;
+        }
+        let maps = Arc::make_mut(source.maps.as_mut()?);
+        for (set, map, kind) in source.channels.bindings(maps) {
+            if set == primary {
+                continue;
+            }
+            let secondary = &coords[&set];
+            if kind == Kind::Normal && mesh.tangents().is_none() && base != secondary.as_ref() {
+                // Even rotated UVs may require a different tangent frame.
+                return None;
+            }
+            let original = map.transform;
+            let matrix = relations
+                .entry(set)
+                .or_insert_with(|| relation(base, secondary));
+            map.transform *= *matrix.as_ref()?;
+            // A sheared UV transform cannot be represented on export.
+            let (x, y) = (map.transform.matrix2.x_axis, map.transform.matrix2.y_axis);
+            let edge = map.texture.width().max(map.texture.height()) as f32;
+            if !map.transform.is_finite()
+                || x.dot(y).abs() > 1e-6 * x.length() * y.length()
+                // High tiling can amplify a tiny difference in the source UVs.
+                || !base.iter().zip(secondary.iter()).all(|(&p, &q)| {
+                    map.transform.transform_point2(p)
+                        .abs_diff_eq(original.transform_point2(q), 0.01 / edge)
+                })
+            {
+                return None;
+            }
+        }
+    }
+    Some(result)
 }
 
 // Construct a well-conditioned reference triangle spanning the UV stream,

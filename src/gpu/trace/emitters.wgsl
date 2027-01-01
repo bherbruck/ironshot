@@ -80,7 +80,9 @@ fn mesh_direct(s:Surface,m:Material,b:Lobe)->vec3f {
     let dir=delta/t;
     let pdf=mesh_pdf(triangles[lamp.index],lamp.cell,dir,r2);
     if pdf<=0. {return vec3f(0.);}
-    return lamp.emission*light_transfer(s,m,b,dir,t,pdf,lamp.index);
+    let value=lamp.emission*light_transfer(s,m,b,dir,t,pdf,lamp.index);
+    // @capture aov_light(aov_mesh(triangles[lamp.index].object),value);
+    return value;
 }
 
 // A volume vertex has no surface cosine. The phase density is both its
@@ -98,5 +100,7 @@ fn mesh_in_scatter(origin:vec3f,forward:vec3f,g:f32,extinction:vec3f)->vec3f {
         return vec3f(0.);
     }
     let p=phase_density(forward,dir,g);
-    return lamp.emission*exp(-extinction*t)*(p*mis(pdf,p)/pdf);
+    let value=lamp.emission*exp(-extinction*t)*(p*mis(pdf,p)/pdf);
+    // @capture aov_light(aov_mesh(triangles[lamp.index].object),value);
+    return value;
 }

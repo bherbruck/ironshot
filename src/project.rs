@@ -63,6 +63,7 @@ struct Spec {
     plate: Option<PathBuf>,
     #[serde(default)]
     relight: plate::Adjustments,
+    matte: Option<plate::Selection>,
     exr_pass: Option<String>,
     plate_fps: Option<u32>,
     first: Option<u32>,
@@ -308,6 +309,7 @@ impl Source {
             let settings = plate::Settings {
                 span: s.start..s.end,
                 relight: s.relight,
+                matte: s.matte,
                 exr_pass: s.exr_pass,
                 fps: s.plate_fps.unwrap_or(args.fps),
                 first: s.first.unwrap_or(0),
@@ -325,6 +327,7 @@ impl Source {
         ensure!(
             s.plate_fps.is_none()
                 && s.relight.is_empty()
+                && s.matte.is_none()
                 && s.exr_pass.is_none()
                 && s.first.is_none()
                 && s.offset.is_none()

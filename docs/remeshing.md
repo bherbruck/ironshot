@@ -1,6 +1,6 @@
 # Local surface remeshing
 
-Use `geometry::remesh` to improve a triangulation toward one edge length. Use `geometry::remesh_adaptive` to spend more triangles near a selected feature. Both operations return a new mesh and edit statistics. Build the replacement once in model coordinates, then share it across animated instances.
+Remesh a solid or open CAD sheet toward a uniform edge length, or spend more triangles near a selected feature. Build the replacement once in model coordinates, then share it across animated instances.
 
 ## A bearing seat with finer detail
 
@@ -37,6 +37,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The sizing function receives a local 3D position and returns a positive, finite length in the same units. It is sampled at vertices, edge centers and triangle centers. Choose a transition region wide enough to hit these samples on the initial mesh. A very small selection entirely inside a coarse triangle can fall between samples.
 
+## Imported CAD sheets and trim loops
+
+Choose the entry point by the topology you expect. Each operation returns a `Remeshed` value with a new mesh and edit statistics.
+
+| Expected input | Uniform edge length | Local sizing function | Validation |
+| --- | --- | --- | --- |
+| Closed solids | `remesh` | `remesh_adaptive` | `validate_solid` |
+| Open sheets or mixed, disjoint shells | `remesh_sheet` | `remesh_sheet_adaptive` | `validate_sheet` |
+
+This example uses the triangle data of an 8 × 8 panel with a centered 2 × 2 cutout. The edge length grows away from the cutout. With a CAD importer, pass its existing indexed `Mesh` in place of the panel construction.
+
+```rust
+use ironshot::{
+    Mesh,
+    geometry::{RemeshOptions, remesh_sheet_adaptive, validate_sheet},
+    glam::vec3,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut points = Vec::new();
+    for r in [4., 1.] {
+        points.extend([
+            vec3(-r, -r, 0.), vec3(r, -r, 0.),
+            vec3(r, r, 0.), vec3(-r, r, 0.),
+        ]);
+    }
+    let mut faces = Vec::new();
+    for a in 0..4 {
+        let b = (a + 1) % 4;
+        faces.extend([[a, b, b + 4], [a, b + 4, a + 4]]);
+    }
+    let panel = Mesh::new(points, faces)?.with_faces(vec![31; 8])?;
+    let options = RemeshOptions {
+        iterations: 6,
+        max_deviation: Some(0.0001),
+        ..Default::default()
+    };
+    let result = remesh_sheet_adaptive(&panel, options, |p| {
+        let distance = (p.truncate().abs().max_element() - 1.).max(0.);
+        (0.22 + distance * 0.25).min(0.85)
+    })?;
+    validate_sheet(&result.mesh)?;
+    assert!(result.mesh.face_labels().unwrap().iter().all(|&id| id == 31));
+    Ok(())
+}
+```
+
+In a six-sweep run the panel went from 8 triangles to 574. Mean triangle quality rose from 0.544 to 0.941, with sampled deviation below 0.000001 model units. The quality formula is given under [reference measurements](#reference-measurements).
+
+All original boundary vertices remain fixed. By default, long trim edges can be split at their midpoints. Both outer outlines and cutouts retain their shape and orientation. The remesher never caps a sheet or adds thickness.
+
+For a separately tessellated neighbor that already shares the same segments, set `split_boundary_edges` to `false`. The remesher then retains the original directed trim edges. This can limit element quality near long fixed edges. An isolated triangle has no interior edge to refine in this mode. Remeshing two parts independently with boundary splitting enabled can produce different segment counts along their common trim.
+
+`validate_sheet` accepts open edges and rejects overlapping triangles, inconsistent winding, T-junctions and disconnected vertex fans. It treats exactly matching coordinates as shared positions. A small gap between near-coincident edges may therefore form two separate boundaries. Join those edges before remeshing if they should be continuous. Input and output are checked for matching boundary-loop counts and Euler characteristics across connected components.
+
+The [sheet tests](../src/geometry/remesh/sheet/tests.rs) verify the panel area of 60 square units, outer perimeter of 32 and inner perimeter of 8. They also check a 90° flange, a curved sheet projected onto its original facets and a tube whose texture wraps across a seam. Run them with `cargo test --release --no-default-features --lib -- geometry::remesh::sheet`.
+
 ## How a sweep works
 
 1. Split edges above 4/3 of the local length using shared midpoint indices and conforming triangle templates.
@@ -48,7 +105,7 @@ The iteration count is fixed. The defaults use five sweeps, a 45° crease thresh
 
 ## Features and validity
 
-Both input and output must pass `validate_solid`. Supply a closed, consistently wound mesh with no self-intersections. Exact positions are welded for editing, including coincident positions at UV or normal seams. Boundaries between explicit face labels, UV discontinuities, normal discontinuities and sharp dihedral angles are pinned. Splits can insert vertices on these edges. Existing feature vertices stay fixed.
+The selected validator runs on both the input and output. Supply a consistently wound mesh with no self-intersections. Exact positions are welded for editing, including coincident positions at UV or normal seams. Boundaries between explicit face labels, UV discontinuities, normal discontinuities and sharp dihedral angles are pinned. Splits can insert vertices on these edges. Existing feature vertices stay fixed.
 
 Each output triangle retains its source CAD label when the input provides labels. Implicit triangle IDs change with tessellation. UVs and supplied vertex normals are interpolated from the source. Flat meshes stay flat-shaded. Tangents are omitted so the renderer can derive a new basis from the UVs.
 

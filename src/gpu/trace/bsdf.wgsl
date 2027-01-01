@@ -74,8 +74,14 @@ fn evaluate(m:Material,b:Lobe,l:vec3f)->Evaluation {
         let alpha=vec2f(b.coat_slope);
         let term=distribution(h,alpha)*visibility(v,alpha);
         value=mix(value,vec3f(term*visibility(l,alpha)),coat_weight(m,edge));
+        // @capture diffuse*=1.-coat_weight(m,edge);
         pdf=mix(pdf,0.5*term,b.coat);
     }
+    // A first surface shares direct samples and the chosen continuation
+    // between the diffuse and glossy passes by their actual RGB response.
+    // @capture if aov_family==0u && aov_indirect==0u {
+    // @capture     aov_gloss=clamp((value-diffuse)/max(value,vec3f(1e-30)),vec3f(0.),vec3f(1.));
+    // @capture }
     return Evaluation(value,pdf);
 }
 

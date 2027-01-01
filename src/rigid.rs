@@ -32,6 +32,8 @@ mod collision;
 mod convex;
 pub use convex::HullId;
 mod dynamics;
+mod mesh;
+pub use mesh::{MeshId, MeshProperties};
 #[cfg(test)]
 mod tests;
 
@@ -46,6 +48,14 @@ pub enum RigidError {
         "expected a registered, convex, outward-wound closed hull centered at its volume centroid"
     )]
     Hull,
+    #[error(
+        "expected a closed, consistently outward-wound triangle solid with finite positive volume and inertia"
+    )]
+    Mesh,
+    #[error(
+        "triangle collision work limit exceeded, reduce proxy detail or increase mesh_test_limit"
+    )]
+    MeshBudget,
     #[error("invalid collider, material, pose, velocity or mass")]
     Body,
     #[error("CCD substep budget exhausted, increase the tick rate or CCD budget")]
@@ -70,6 +80,8 @@ pub enum RigidError {
 pub enum Shape {
     /// A collision mesh registered in this world using [`World::convex_shape`].
     Convex(HullId),
+    /// Closed triangle solid with its original concavities and through holes.
+    Mesh(MeshId),
     Sphere {
         radius: f32,
     },
@@ -166,7 +178,7 @@ impl Body {
 
     fn validate(self) -> Result<(), RigidError> {
         let extents = match self.shape {
-            Shape::Convex(_) => Vec3::ONE,
+            Shape::Convex(_) | Shape::Mesh(_) => Vec3::ONE,
             Shape::Sphere { radius } => Vec3::splat(radius),
             Shape::Box { half } => half,
         };
@@ -177,7 +189,7 @@ impl Body {
             || !extents.is_finite()
             || extents.min_element() <= 0.
             || (self.mass > 0.
-                && !matches!(self.shape, Shape::Convex(_))
+                && !matches!(self.shape, Shape::Convex(_) | Shape::Mesh(_))
                 && (!self.inertia().recip().is_finite()
                     || !self.inertia().is_finite()
                     || !self.mass.recip().is_finite()))
@@ -189,7 +201,9 @@ impl Body {
 
     fn inertia(self) -> Vec3 {
         match self.shape {
-            Shape::Convex(_) => unreachable!("hulls use their full inertia tensor"),
+            Shape::Convex(_) | Shape::Mesh(_) => {
+                unreachable!("solids use their full inertia tensor")
+            }
             Shape::Sphere { radius } => Vec3::splat(0.4 * self.mass * radius * radius),
             Shape::Box { half } => {
                 let h = half * half;
@@ -205,6 +219,30 @@ pub struct Floor {
     pub height: f32,
     pub friction: f32,
     pub restitution: f32,
+}
+
+/// A solved contact from one discrete tick or CCD substep. The impulse
+/// acts on body `a`. Body `b` receives the opposite impulse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Impact {
+    pub time: Duration,
+    pub a: usize,
+    /// The horizontal floor has no body index.
+    pub b: Option<usize>,
+    pub point: Vec3,
+    /// Unit normal from the second surface towards the first.
+    pub normal: Vec3,
+    /// Pre-correction overlap in metres.
+    pub depth: f32,
+    /// Nonnegative normal impulse in N·s, excluding positional repair.
+    pub normal_impulse: f32,
+    pub friction_impulse: Vec3,
+}
+
+impl Impact {
+    pub fn impulse(self) -> Vec3 {
+        self.normal * self.normal_impulse + self.friction_impulse
+    }
 }
 
 impl Default for Floor {
@@ -240,10 +278,15 @@ pub struct World {
     pub floor: Option<Floor>,
     /// Opt into swept time-of-impact handling. Disabled by default.
     pub ccd: Option<CcdOptions>,
+    /// Additional collision envelope for triangle solids, in metres.
+    pub mesh_margin: f32,
+    /// Limit triangle visits across contact detection and CCD per tick.
+    pub mesh_test_limit: usize,
     bodies: Vec<Body>,
     bindings: Vec<Binding>,
     impulses: Vec<Impulse>,
     hulls: Vec<std::sync::Arc<convex::Hull>>,
+    solids: Vec<std::sync::Arc<mesh::Solid>>,
 }
 
 impl Default for World {
@@ -254,10 +297,13 @@ impl Default for World {
             iterations: 12,
             floor: Some(Floor::default()),
             ccd: None,
+            mesh_margin: 0.,
+            mesh_test_limit: 2_000_000,
             bodies: Vec::new(),
             bindings: Vec::new(),
             impulses: Vec::new(),
             hulls: Vec::new(),
+            solids: Vec::new(),
         }
     }
 }
@@ -267,6 +313,15 @@ const NANOS: u128 = 1_000_000_000;
 impl World {
     pub fn add_body(&mut self, body: Body) -> Result<usize, RigidError> {
         body.validate()?;
+        if let Shape::Mesh(id) = body.shape {
+            let solid = self.solids.get(id.0).ok_or(RigidError::Mesh)?;
+            if body.mass > 0.
+                && (!(solid.inertia * body.mass).is_finite()
+                    || !(solid.inverse * body.mass.recip()).is_finite())
+            {
+                return Err(RigidError::Body);
+            }
+        }
         if let Shape::Convex(id) = body.shape {
             let hull = self.hulls.get(id.0).ok_or(RigidError::Hull)?;
             if body.mass > 0.
@@ -344,6 +399,9 @@ impl World {
 
     pub fn solver(&self) -> Result<Solver<'_>, RigidError> {
         if self.ticks_per_second == 0
+            || !self.mesh_margin.is_finite()
+            || self.mesh_margin < 0.
+            || self.mesh_test_limit == 0
             || self.iterations == 0
             || !self.gravity.is_finite()
             || self.ccd.is_some_and(|c| !c.valid())
@@ -372,6 +430,7 @@ impl World {
             display: state.clone(),
             state,
             scratch: Default::default(),
+            whole_impacts: Vec::new(),
         };
         solver.reset();
         solver.display.copy_from_slice(&solver.state);
@@ -390,17 +449,27 @@ pub struct Solver<'a> {
     state: Vec<Body>,
     display: Vec<Body>,
     scratch: dynamics::Scratch,
+    whole_impacts: Vec<Impact>,
 }
 
 impl Solver<'_> {
     fn reset(&mut self) {
         self.state.copy_from_slice(&self.initial);
         self.tick = 0;
+        self.whole_impacts.clear();
+        self.scratch.impacts.clear();
         dynamics::events(self.world, &mut self.state, 0);
     }
 
     pub fn bodies(&self) -> &[Body] {
         &self.display[..self.world.bodies.len()]
+    }
+
+    /// Contacts in the tick ending at the current whole-tick boundary.
+    /// For a fractional seek with CCD, report the partial tick instead.
+    /// With discrete interpolation no future impulses are exposed.
+    pub fn impacts(&self) -> &[Impact] {
+        &self.scratch.impacts
     }
 
     /// Seek in absolute time. Playback caches whole ticks, rewinding replays
@@ -417,6 +486,9 @@ impl Solver<'_> {
                 return Err(err);
             }
             self.tick += 1;
+            if self.tick == target {
+                self.whole_impacts.clone_from(&self.scratch.impacts);
+            }
         }
         self.display.copy_from_slice(&self.state);
         let fraction = (ticks % NANOS) as f32 / NANOS as f32;
@@ -444,6 +516,9 @@ impl Solver<'_> {
                 b.velocity = a.velocity;
                 b.angular_velocity = a.angular_velocity;
             }
+        }
+        if fraction == 0. || self.world.ccd.is_none() {
+            self.scratch.impacts.clone_from(&self.whole_impacts);
         }
         Ok(())
     }

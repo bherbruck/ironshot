@@ -10,7 +10,7 @@ const TEMPLATE: &str = include_str!("studio.html");
 const COMBINED: &str = "ViewLayer.Combined";
 const PREFIX: &str = "ViewLayer.Combined_";
 
-pub fn write(file: &Path, output: &Path) -> Result<()> {
+pub fn write(file: &Path, output: &Path, mattes: bool) -> Result<()> {
     ensure!(
         extension(file) == "exr" && extension(output) == "html",
         "use an EXR input and HTML output"
@@ -40,7 +40,7 @@ pub fn write(file: &Path, output: &Path) -> Result<()> {
         "expected named light groups from --lighting-passes --light-group NAME=SOURCE"
     );
     ensure!(
-        size.area() * (names.len() + 1) <= 24_000_000,
+        size.area() * (names.len() + 1 + if mattes { 6 } else { 0 }) <= 24_000_000,
         "reduce the image resolution or the number of groups for browser export"
     );
     names.sort_by_key(|name| name == "Other");
@@ -76,13 +76,18 @@ pub fn write(file: &Path, output: &Path) -> Result<()> {
             compressed.write_all(&high)?;
         }
     }
+    let selections = if mattes {
+        super::matte::pack(file, &beauty, &mut compressed)?
+    } else {
+        Vec::new()
+    };
     let data = STANDARD.encode(compressed.finish()?);
     let source = file
         .file_name()
         .and_then(|s| s.to_str())
         .context("expected a UTF-8 EXR name")?;
     // Base64 keeps filenames and arbitrary EXR metadata out of HTML syntax.
-    let info = serde_json::json!({"width":size.width(),"height":size.height(),"groups":names,"source":source});
+    let info = serde_json::json!({"width":size.width(),"height":size.height(),"groups":names,"source":source,"selections":selections});
     let info = STANDARD.encode(serde_json::to_vec(&info)?);
     let parent = output
         .parent()

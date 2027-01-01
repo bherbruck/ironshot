@@ -1141,6 +1141,85 @@ body[data-editor] {
 #program {
   background: black;
 }
+#soundAutomate[aria-expanded="true"],
+#gainKeyAdd,
+#audioToggle[aria-expanded="true"],
+#addWav {
+  color: #8ae6d0;
+  background: #224440;
+}
+#soundLane {
+  position: relative;
+  margin-top: 6px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #0c151d;
+}
+#soundWave {
+  display: block;
+  position: static;
+  width: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+#soundWave:active {
+  cursor: grabbing;
+}
+#soundLane::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  width: 2px;
+  left: var(--head);
+  background: #ff876e;
+  pointer-events: none;
+}
+#soundOptions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+#soundKeys,
+#soundBar {
+  flex-wrap: nowrap;
+  gap: 9px;
+  margin-top: 5px;
+}
+#soundKeys:before,
+#soundBar:before {
+  content: none;
+}
+#soundBar #soundClip {
+  max-width: 145px;
+}
+#soundBar label {
+  gap: 4px;
+}
+#soundBar input {
+  width: 63px;
+}
+#soundBar #soundOffset {
+  width: 78px;
+}
+#soundBar #soundRemove:hover {
+  color: #ff907a;
+}
+#editor:has(#audioPanel:not([hidden])) {
+  max-height: 45vh;
+  overflow: auto;
+}
+@media (max-width: 650px) {
+  #soundHelp {
+    white-space: normal;
+    font-size: 11px;
+  }
+  #soundBar #soundClip {
+    max-width: 100px;
+  }
+  #editor:has(#audioPanel:not([hidden])) {
+    max-height: 47vh;
+  }
+}
 #strip.stacked {
   display: grid;
   max-height: 146px;

@@ -19,6 +19,9 @@ pub(super) enum Command {
     /// Package EXR light groups as an offline browser mixer with PNG and film JSON export.
     Relight {
         file: PathBuf,
+        /// Include object and material selections from ranked EXR mattes.
+        #[arg(long)]
+        mattes: bool,
         #[arg(short, long, default_value = "relight.html")]
         output: PathBuf,
     },
@@ -103,7 +106,11 @@ impl Command {
     pub fn run(self) -> Result<()> {
         match self {
             Self::Catalog(search) => return search.run(),
-            Self::Relight { file, output } => return crate::plate::studio::write(&file, &output),
+            Self::Relight {
+                file,
+                output,
+                mattes,
+            } => return crate::plate::studio::write(&file, &output, mattes),
             Self::Clearance {
                 file,
                 a,

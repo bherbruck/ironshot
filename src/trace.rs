@@ -33,12 +33,15 @@
 //! closed, outward-wound mesh. The CPU tracer then transports diffuse light
 //! between distinct surface points. Each interior walk is one outer shading
 //! event, independent of the configured number of indirect bounces.
+//! Attach a [crate::hair::Fiber] to a swept strand instance with
+//! [PreparedScene::with_fiber] to replace its surface scattering.
 
 mod bvh;
 mod caustics;
 mod dielectric;
 mod dispersion;
 mod emitters;
+mod fiber;
 mod guiding;
 pub mod passes;
 mod sampling;
@@ -134,6 +137,7 @@ impl PathTracer {
             emitters: Emitters::new(scene),
             caustics: None,
             guide: None,
+            fibers: Vec::new(),
             transparent: false,
             settings: *self,
         }
@@ -148,6 +152,7 @@ impl PathTracer {
             emitters: Emitters::new(scene),
             caustics: None,
             guide: None,
+            fibers: Vec::new(),
             transparent: false,
             settings: *self,
         }
@@ -177,6 +182,7 @@ pub struct PreparedScene<'s> {
     emitters: Emitters,
     caustics: Option<Box<caustics::PhotonMap>>,
     guide: Option<Box<guiding::Guide>>,
+    fibers: Vec<fiber::Binding>,
     transparent: bool,
     settings: PathTracer,
 }

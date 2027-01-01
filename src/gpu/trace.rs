@@ -19,8 +19,15 @@
 //! Camera, bounce and shadow rays reject cutouts and sample fractional
 //! surface coverage. Picking always uses the nearest positive coverage.
 //! Enable [GpuPathTracer::transparent] for straight-alpha image output.
+//!
+//! Native hosts can use `GpuPathTracer::render_lighting` to capture ten
+//! additive passes and optional [light groups](crate::trace::passes::LightGroups)
+//! during the same integration. The ordinary viewport shader has no lighting
+//! recorder. Group assignments and output storage are allocated on demand.
 
 mod atlas;
+#[cfg(not(target_arch = "wasm32"))]
+mod capture;
 mod emitters;
 #[cfg(not(target_arch = "wasm32"))]
 mod hardware;
@@ -39,7 +46,7 @@ use crate::{
 };
 use pipeline::{Pass, Pipelines};
 use wgpu::{Buffer, Device, Queue, Texture};
-use world::World;
+pub(crate) use world::World;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Settings {
@@ -296,6 +303,35 @@ impl GpuPathTracer {
         target: &Texture,
         headless: bool,
     ) -> Result<(), RenderError> {
+        let settings = self.prepare(scene, camera, target)?;
+        let total = self
+            .accumulated
+            .checked_add(self.samples)
+            .ok_or(GpuError::Limit("path count overflow"))?;
+        self.pipelines.encode(
+            encoder,
+            Pass {
+                device: &self.device,
+                scene,
+                settings,
+                world: self.world.as_ref().unwrap(),
+                image: self.image.as_ref().unwrap(),
+                target,
+                submit: headless.then_some(&self.queue),
+                first: self.accumulated,
+                count: self.samples,
+            },
+        );
+        self.accumulated = total;
+        Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        target: &Texture,
+    ) -> Result<Settings, RenderError> {
         validate(scene, camera)?;
         check(self.samples, self.bounces)?;
         if !self.glossy_filter.is_finite() || self.glossy_filter < 0. {
@@ -341,26 +377,7 @@ impl GpuPathTracer {
             self.image = Some(Image::new(&self.device, size, self.transparent)?);
             self.reset();
         }
-        let total = self
-            .accumulated
-            .checked_add(self.samples)
-            .ok_or(GpuError::Limit("path count overflow"))?;
-        self.pipelines.encode(
-            encoder,
-            Pass {
-                device: &self.device,
-                scene,
-                settings,
-                world: self.world.as_ref().unwrap(),
-                image: self.image.as_ref().unwrap(),
-                target,
-                submit: headless.then_some(&self.queue),
-                first: self.accumulated,
-                count: self.samples,
-            },
-        );
-        self.accumulated = total;
-        Ok(())
+        Ok(settings)
     }
 
     /// Native accumulation with readback. Use [Renderer::render_frame] for
@@ -372,6 +389,14 @@ impl GpuPathTracer {
         camera: &Camera,
         frame: &mut Frame,
     ) -> Result<(), RenderError> {
+        let color = self.export_target(frame)?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.record(&mut encoder, scene, camera, &color, true)?;
+        self.read_frame(encoder, frame)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_target(&mut self, frame: &Frame) -> Result<Texture, RenderError> {
         let size = wgpu::Extent3d {
             width: frame.width(),
             height: frame.height(),
@@ -388,12 +413,18 @@ impl GpuPathTracer {
             let readback = Readback::new(&self.device, size.width, size.height)?;
             self.export = Some((texture(&self.device, size, COLOR), readback));
         }
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let color = self.export.as_ref().unwrap().0.clone();
-        self.record(&mut encoder, scene, camera, &color, true)?;
+        Ok(self.export.as_ref().unwrap().0.clone())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_frame(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        frame: &mut Frame,
+    ) -> Result<(), RenderError> {
         let a = &self.image.as_ref().unwrap().attachments;
-        let readback = &self.export.as_ref().unwrap().1;
-        readback.copy(&mut encoder, &color, &a.linear, &a.ids, &a.depth);
+        let (color, readback) = self.export.as_ref().unwrap();
+        readback.copy(&mut encoder, color, &a.linear, &a.ids, &a.depth);
         self.queue.submit([encoder.finish()]);
         readback.read(&self.device, frame)?;
         Ok(())

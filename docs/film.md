@@ -64,6 +64,8 @@ ironshot relight bearing.exr -o relight.html
 ironshot --project bearing-mix.json --width 960 --height 540 -o final.png
 ```
 
+To [pick a finish on a GPU render](https://bherbruck.github.io/ironshot/compare/assembly/), choose **Material** and click the image. For your own render use the [light group commands](light-groups.md#gpu-capture-and-offline-viewer) and include `--mattes` when packaging it. The [selection](passes.md#select-a-part-or-finish) travels with the exported film JSON. The matte applies after lamp mixing and before plate transforms.
+
 For motion, animate the `relight` gains on a still or numbered EXR sequence. Each group takes a nonnegative scalar, an RGB multiplier or a list of increasing local output frames with RGB multipliers. Values interpolate linearly and hold outside the keyed interval. This animation keeps moving when the plate freezes or reverses.
 
 ```json

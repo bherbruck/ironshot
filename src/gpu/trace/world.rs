@@ -77,7 +77,7 @@ fn build(nodes: &mut Vec<Node>, triangles: &mut [Triangle], first: u32) {
     nodes[slot].end = nodes.len() as u32;
 }
 
-pub(super) enum Acceleration {
+pub(crate) enum Acceleration {
     Bvh(Buffer),
     #[cfg(not(target_arch = "wasm32"))]
     RayQuery(super::hardware::Hardware),
@@ -93,7 +93,7 @@ impl Acceleration {
     }
 }
 
-pub(super) struct World {
+pub(crate) struct World {
     scene: Scene,
     pub acceleration: Acceleration,
     pub triangles: Buffer,
@@ -101,9 +101,10 @@ pub(super) struct World {
     pub lights: Buffer,
     pub atlas: Buffer,
     pub dome: Buffer,
-    pub distribution: Distribution,
-    pub emitters: emitters::Table,
+    pub(super) distribution: Distribution,
+    pub(super) emitters: emitters::Table,
     pub dispersive: bool,
+    pub scattering: bool,
     pub alpha: bool,
     pub node_count: u32,
 }
@@ -188,6 +189,7 @@ impl World {
         let mut triangles = Vec::new();
         let mut objects = Vec::new();
         let mut dispersive = false;
+        let mut scattering = false;
         let mut alpha = false;
         let limit = device.limits().max_storage_buffer_binding_size as usize;
         let mut atlas = Atlas::new(limit);
@@ -209,6 +211,7 @@ impl World {
                 0.
             };
             dispersive |= cauchy_b > 0.;
+            scattering |= m.scattering > 0. && m.transmission > 0. && m.metallic < 1.;
             let object = objects.len() as u32;
             let (mut keys, maps) = atlas.maps(inst)?;
             if m.alpha_mode != crate::shading::AlphaMode::Opaque {
@@ -330,6 +333,7 @@ impl World {
         Ok(Self {
             emitters,
             dispersive,
+            scattering,
             alpha,
             distribution,
             atlas: upload(device, "trace texture atlas", &atlas.data)?,

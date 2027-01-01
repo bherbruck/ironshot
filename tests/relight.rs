@@ -20,6 +20,17 @@ fn channels(path: &Path) -> HashMap<String, Vec<f32>> {
 
 #[test]
 fn grouped_light_reconstruction_retiming_and_interactive_export() {
+    assert_edit(&[]);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a GPU"]
+fn gpu_light_and_material_layers_survive_retiming_and_relighting() {
+    assert_edit(&["--gpu", "--ray-query"]);
+}
+
+fn assert_edit(backend: &[&str]) {
     let tmp = tempfile::tempdir().unwrap();
     let path = |n: &str| tmp.path().join(n);
     let invoke = |args: &[&str]| {
@@ -31,6 +42,9 @@ fn grouped_light_reconstruction_retiming_and_interactive_export() {
     };
     let render = |args: &[&str]| {
         let mut cmd = vec!["--width", "72", "--height", "42"];
+        if args.contains(&"--lighting-passes") {
+            cmd.extend(backend);
+        }
         cmd.extend(args);
         let out = invoke(&cmd);
         assert!(
@@ -61,6 +75,22 @@ fn grouped_light_reconstruction_retiming_and_interactive_export() {
         "shot.exr",
     ]);
     let planes = channels(&path("shot.exr"));
+    for matte in ["Object", "Material"] {
+        let weights = &planes[&format!("ViewLayer.Crypto{matte}00.g")];
+        assert!(weights.iter().any(|&v| v > 0. && v < 1.));
+    }
+    for c in ["R", "G", "B"] {
+        let combined = &planes[&format!("ViewLayer.Combined.{c}")];
+        let passes = ironshot::trace::passes::LightPass::ALL
+            .map(|p| &planes[&format!("ViewLayer.{}.{c}", p.name())]);
+        for (i, &value) in combined.iter().enumerate() {
+            let sum: f32 = passes.iter().map(|p| p[i]).sum();
+            assert!(
+                (sum - value).abs() < 1e-4 * (1. + value.abs()),
+                "channel {c}, pixel {i}: {sum} vs {value}"
+            );
+        }
+    }
     let channel = |n: &str| &planes[&format!("ViewLayer.Combined{n}")];
     let alpha = channel(".A");
     assert!(alpha.iter().any(|v| *v > 0. && *v < 1.));

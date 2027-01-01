@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail};
 use ironshot::{
     Scene,
-    trace::passes::{LightGroups, LightPasses, LightSource},
+    trace::passes::{LightGroups, LightPasses, LightSource, MaterialIds, Passes, View},
 };
 
 pub(super) enum Capture {
@@ -61,4 +61,53 @@ fn parse(source: &str) -> Result<LightSource> {
         "mesh" => Mesh(index.try_into().context("part ID exceeds u32")?),
         _ => bail!("unknown light type {kind:?}"),
     })
+}
+
+/// Use the beauty renderer's device for camera coverage. Keep a single
+/// definition of center-ray geometry and motion for all renderers.
+pub(super) fn surfaces(
+    renderer: &super::Backend,
+    size: [u32; 2],
+    center: View<'_>,
+    [before, after]: [View<'_>; 2],
+    exposure: &[(View<'_>, f32)],
+    samples: u32,
+    materials: &MaterialIds,
+) -> Result<Passes> {
+    #[cfg(feature = "gpu")]
+    if let Some((device, queue)) = match renderer {
+        super::Backend::Gpu(g) => Some((g.device(), g.queue())),
+        super::Backend::Compute(g) => Some((g.device(), g.queue())),
+        _ => None,
+    } {
+        let (objects, finishes) = ironshot::gpu::mattes::render(
+            device,
+            queue,
+            size,
+            center,
+            exposure,
+            samples,
+            |part| materials.get(part.id),
+        )?;
+        return Ok(Passes::from_coverage(
+            size,
+            center,
+            Some(before),
+            Some(after),
+            objects,
+            finishes,
+            materials,
+        )?);
+    }
+    #[cfg(not(feature = "gpu"))]
+    let _ = renderer;
+    Ok(Passes::render_with_materials(
+        size,
+        center,
+        Some(before),
+        Some(after),
+        exposure,
+        samples,
+        materials,
+    )?)
 }

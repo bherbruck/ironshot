@@ -2,6 +2,9 @@
 //! Run without arguments for a synthetic shot. Pass --fixture to emit those
 //! inputs, or tracks.csv width height vertical_fov_degrees for your own clip.
 //! Pass --auto for a shot with unknown focal length and barrel distortion.
+//! Pass --tangential to include off-axis lens distortion in the same fit.
+//! With the import feature, --rectify and --distort warp an image using
+//! the focal_px, k1, p1 and p2 columns from the resulting camera table.
 
 use ironshot::{
     Camera, Projection,
@@ -11,6 +14,42 @@ use ironshot::{
 use std::{collections::BTreeMap, error::Error, time::Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[cfg(feature = "import")]
+fn warp_image(args: &[String]) -> Result<()> {
+    use ironshot::{Frame, Lighting, ToneMap, tracking::Calibration};
+
+    let [command, input, output, focal, k1, p1, p2] = args else {
+        return Err(
+            "expected --rectify or --distort followed by input output.png focal_px k1 p1 p2".into(),
+        );
+    };
+    let (w, h) = image::image_dimensions(input)?;
+    let lens = Calibration::new([w, h], focal.parse()?, k1.parse()?)
+        .with_tangential(p1.parse()?, p2.parse()?);
+    let map = if command == "--rectify" {
+        lens.rectification_map()?
+    } else {
+        lens.distortion_map()?
+    };
+    let mut src = Frame::new(w, h)?;
+    src.replace_rgba(image::open(input)?.into_rgba8().as_raw())?;
+    let mut dst = Frame::new(w, h)?;
+    let view = Lighting {
+        tone_map: ToneMap::Clip,
+        ..Default::default()
+    };
+    map.apply(&src, &mut dst, &view)?;
+    image::save_buffer_with_format(
+        output,
+        dst.rgba(),
+        w,
+        h,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )?;
+    Ok(())
+}
 
 #[cfg(feature = "import")]
 fn detect(paths: &[String]) -> Result<Vec<FeatureTrack>> {
@@ -61,21 +100,33 @@ fn main() -> Result<()> {
     let mut fit = LensFit::Fixed;
     let (lens, tracks, reference) = match &args[..] {
         [] => fixture(),
-        [option] if option == "--auto" || option == "--radial-fixture" => {
+        [option]
+            if matches!(
+                option.as_str(),
+                "--auto" | "--radial-fixture" | "--tangential" | "--tangential-fixture"
+            ) =>
+        {
             let (mut lens, mut tracks, reference) = fixture();
+            fit = if option.starts_with("--tangential") {
+                LensFit::FocalRadialTangential
+            } else {
+                LensFit::FocalAndRadial
+            };
             for pixel in tracks
                 .iter_mut()
                 .flat_map(|t| t.pixels.iter_mut().flatten())
             {
-                *pixel = barrel(*pixel);
+                *pixel = fixture_lens(*pixel, fit);
             }
-            if option == "--radial-fixture" {
+            if option.ends_with("-fixture") {
                 write_tracks(&tracks);
                 return Ok(());
             }
-            fit = LensFit::FocalAndRadial;
             lens.fov_y = 60f32.to_radians();
             eprintln!("Reference shot uses 44 degrees vertical FOV and k1 = -0.18");
+            if fit == LensFit::FocalRadialTangential {
+                eprintln!("Tangential coefficients p1 = {P1}, p2 = {P2}");
+            }
             (lens, tracks, reference)
         }
         [option] if option == "--fixture" => {
@@ -84,13 +135,17 @@ fn main() -> Result<()> {
             return Ok(());
         }
         #[cfg(feature = "import")]
+        [option, ..] if matches!(option.as_str(), "--distort" | "--rectify") => {
+            return warp_image(&args);
+        }
+        #[cfg(feature = "import")]
         [option, paths @ ..] if option == "--detect" => {
             write_tracks(&detect(paths)?);
             return Ok(());
         }
         #[cfg(not(feature = "import"))]
-        [option, ..] if option == "--detect" => {
-            return Err("rebuild with --features import for image detection".into());
+        [option, ..] if matches!(option.as_str(), "--detect" | "--distort" | "--rectify") => {
+            return Err("rebuild with --features import for image detection and warping".into());
         }
         [path, w, h, fov] => {
             let degrees = match fov.as_str() {
@@ -100,6 +155,10 @@ fn main() -> Result<()> {
                 }
                 "radial" => {
                     fit = LensFit::FocalAndRadial;
+                    60.
+                }
+                "tangential" => {
+                    fit = LensFit::FocalRadialTangential;
                     60.
                 }
                 _ => fov.parse::<f32>()?,
@@ -112,7 +171,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "usage: reconstruct [--fixture | --auto | --radial-fixture | tracks.csv width height (fov_y_degrees|auto|radial)]".into(),
+                "usage: reconstruct [--fixture | --auto | --radial-fixture | --tangential | --tangential-fixture | tracks.csv width height (fov_y_degrees|auto|radial|tangential)]".into(),
             );
         }
     };
@@ -140,6 +199,12 @@ fn main() -> Result<()> {
         if let Some(sigma) = lens.k1_sigma {
             eprintln!("Radial k1 {:.6} (sigma {sigma:.6})", lens.k1);
         }
+        if let (Some(s1), Some(s2)) = (lens.p1_sigma, lens.p2_sigma) {
+            eprintln!(
+                "Tangential p1 {:.6} (sigma {s1:.6}), p2 {:.6} (sigma {s2:.6})",
+                lens.p1, lens.p2
+            );
+        }
     }
     if !reference.is_empty() {
         // The hole center is deliberately absent from the measured features.
@@ -156,16 +221,19 @@ fn main() -> Result<()> {
                 .lens
                 .distort(marker.uv * vec2(1280., 960.))
                 .ok_or("outside calibrated lens")?;
-            let mut expected = pixel(actual, hole);
-            if fit == LensFit::FocalAndRadial {
-                expected = barrel(expected);
-            }
+            let expected = fixture_lens(pixel(actual, hole), fit);
             hole_error = hole_error.max(overlay.distance(expected));
         }
         eprintln!("Peak camera error {eye_error:.3} mm, held-out hole error {hole_error:.3} px");
     }
     let (header, lens_columns) = if fit == LensFit::Fixed {
         ("", String::new())
+    } else if fit == LensFit::FocalRadialTangential {
+        let lens = result.lens;
+        (
+            ",focal_px,k1,p1,p2",
+            format!(",{},{},{},{}", lens.focal_px, lens.k1, lens.p1, lens.p2),
+        )
     } else {
         (
             ",focal_px,k1",
@@ -185,11 +253,29 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+const P1: f32 = 0.012;
+const P2: f32 = -0.017;
+
 // Generate the test plate independently of the solver's lens mapping.
-fn barrel(p: Vec2) -> Vec2 {
+fn fixture_lens(p: Vec2, fit: LensFit) -> Vec2 {
+    if matches!(fit, LensFit::Fixed | LensFit::Focal) {
+        return p;
+    }
     let focal = 480. / 22f32.to_radians().tan();
     let delta = p - vec2(640., 480.);
-    p - 0.18 * (delta / focal).length_squared() * delta
+    let [x, y] = (delta / focal).to_array();
+    let r2 = x * x + y * y;
+    let radial = p - 0.18 * r2 * delta;
+    if fit == LensFit::FocalRadialTangential {
+        radial
+            + focal
+                * vec2(
+                    2. * P1 * x * y + P2 * (r2 + 2. * x * x),
+                    P1 * (r2 + 2. * y * y) + 2. * P2 * x * y,
+                )
+    } else {
+        radial
+    }
 }
 
 fn parse(text: &str) -> Result<Vec<FeatureTrack>> {

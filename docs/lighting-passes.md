@@ -1,9 +1,9 @@
-# CPU lighting passes
+# CPU and GPU lighting passes
 
-The CPU path tracer can save ten additive RGB passes alongside beauty,
+Each native path tracer can save ten additive RGB passes alongside beauty,
 geometry and Cryptomatte in one multilayer OpenEXR. It records the light
 contributions while tracing the beauty image. Each pass uses the same
-camera and lens samples, paths, visibility, adaptive stopping decisions
+camera and lens samples, paths, visibility, CPU adaptive stopping decisions
 and multiple importance weights.
 
 ## Render an EXR
@@ -16,13 +16,15 @@ passes.
 cargo run --release --example lighting_passes -- layers.exr 32
 ```
 
-To use the command line, add `--multilayer --lighting-passes` to a CPU
+To use the command line, add `--multilayer --lighting-passes` to a CPU or GPU
 render with `--trace N` and an EXR destination. Use raw output without
 denoising. For example, render the built-in scene with 32 samples per pixel.
 
 ```sh
 cargo run --release --bin ironshot -- --trace 32 --multilayer --lighting-passes --output layers.exr
 ```
+
+To use GPU compute or Vulkan ray queries, follow the [GPU capture example](light-groups.md#gpu-capture-and-offline-viewer). Camera rays starting inside homogeneous, fully transmissive scattering glass infer the first medium from a back-facing boundary. A nearer unrelated object can obscure this boundary. For embedded mesh lamps, [the GPU test](../tests/light_groups.rs) compares direct volume energy against the single-scatter integral. CPU-only features such as photon maps and fibre scattering retain their CPU restriction.
 
 ## Reconstruct and edit
 

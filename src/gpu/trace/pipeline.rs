@@ -12,7 +12,7 @@ use wgpu::{
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Globals {
+pub(super) struct Globals {
     vp: [f32; 16],
     eye: [f32; 4],
     forward: [f32; 4],
@@ -22,13 +22,13 @@ struct Globals {
     studio: [f32; 4],
     background: [f32; 4],
     counts: [u32; 4],
-    image: [u32; 4],
+    pub image: [u32; 4],
     panorama: [f32; 4],
-    sampling: [u32; 4],
+    pub sampling: [u32; 4],
 }
 
 impl Globals {
-    fn new(scene: &Scene, settings: Settings, world: &World, image: &Image) -> Self {
+    pub fn new(scene: &Scene, settings: Settings, world: &World, image: &Image) -> Self {
         let camera = settings.camera;
         let size = image.attachments.depth.size();
         let aspect = size.width as f32 / size.height as f32;
@@ -89,12 +89,25 @@ impl Globals {
     }
 }
 
+// Lazy shader permutations. Keep the ordinary opaque variant free of
+// interior camera probes, wavelength replays and alpha decisions.
+const SPECTRAL: usize = 1;
+const CUTOUTS: usize = 2;
+const SCATTERING: usize = 4;
+const VARIANTS: usize = 8;
+
+fn variant(world: &World) -> usize {
+    usize::from(world.dispersive) * SPECTRAL
+        + usize::from(world.alpha) * CUTOUTS
+        + usize::from(world.scattering) * SCATTERING
+}
+
 pub(super) struct Pipelines {
     pub ray_query: bool,
     module: wgpu::ShaderModule,
-    integrate: wgpu::ComputePipeline,
-    spectral: OnceLock<wgpu::ComputePipeline>,
-    alpha: [OnceLock<wgpu::ComputePipeline>; 2],
+    integrate: [OnceLock<wgpu::ComputePipeline>; VARIANTS],
+    #[cfg(not(target_arch = "wasm32"))]
+    capture: [OnceLock<wgpu::ComputePipeline>; VARIANTS],
     resolve: wgpu::RenderPipeline,
     sobol: wgpu::TextureView,
 }
@@ -103,11 +116,10 @@ impl Pipelines {
     fn compute(
         device: &Device,
         module: &wgpu::ShaderModule,
-        dispersive: bool,
-        alpha: bool,
+        index: usize,
     ) -> wgpu::ComputePipeline {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(if dispersive {
+            label: Some(if index & SPECTRAL != 0 {
                 "Trace spectral paths"
             } else {
                 "Trace RGB paths"
@@ -117,8 +129,9 @@ impl Pipelines {
             entry_point: Some("integrate"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
-                    ("DISPERSION", f64::from(dispersive)),
-                    ("ALPHA", f64::from(alpha)),
+                    ("DISPERSION", f64::from(index & SPECTRAL != 0)),
+                    ("ALPHA", f64::from(index & CUTOUTS != 0)),
+                    ("SCATTERING", f64::from(index & SCATTERING != 0)),
                 ],
                 ..Default::default()
             },
@@ -126,50 +139,82 @@ impl Pipelines {
         })
     }
 
-    pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
+    fn source(ray_query: bool) -> String {
         let traversal = match ray_query {
             #[cfg(not(target_arch = "wasm32"))]
             true => include_str!("query.wgsl"),
             _ => include_str!("bvh.wgsl"),
         };
+        [
+            traversal,
+            concat!(
+                include_str!("geometry.wgsl"),
+                "\n",
+                include_str!("../lighting.wgsl"),
+                "\n",
+                include_str!("atlas.wgsl"),
+                "\n",
+                include_str!("../sampler.wgsl"),
+                "\n",
+                include_str!("scatter.wgsl"),
+                "\n",
+                include_str!("alpha.wgsl"),
+                "\n",
+                include_str!("dispersion.wgsl"),
+                "\n",
+                include_str!("bsdf.wgsl"),
+                "\n",
+                include_str!("glass.wgsl"),
+                "\n",
+                include_str!("cards.wgsl"),
+                "\n",
+                include_str!("importance.wgsl"),
+                "\n",
+                include_str!("emitters.wgsl"),
+                "\n",
+                include_str!("integrate.wgsl")
+            ),
+        ]
+        .concat()
+    }
+
+    // A separate native module keeps the browser and ordinary beauty shaders
+    // entirely free of capture storage, private arrays and recorder calls.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lighting(
+        &self,
+        device: &Device,
+        world: &World,
+    ) -> Result<&wgpu::ComputePipeline, super::GpuError> {
+        let index = variant(world);
+        let slot = &self.capture[index];
+        if let Some(pipeline) = slot.get() {
+            return Ok(pipeline);
+        }
+        let mut source = Self::source(self.ray_query).replace("// @capture ", "");
+        source.push('\n');
+        source.push_str(include_str!("capture.wgsl"));
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Ironshot lighting passes"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = Self::compute(device, &module, index);
+        let validation = pollster::block_on(scope.pop());
+        if let Some(error) = validation.or(pollster::block_on(internal.pop())) {
+            return Err(super::GpuError::Validation(error.to_string()));
+        }
+        Ok(slot.get_or_init(|| pipeline))
+    }
+
+    pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot path tracing"),
-            source: wgpu::ShaderSource::Wgsl(
-                [
-                    traversal,
-                    concat!(
-                        include_str!("geometry.wgsl"),
-                        "\n",
-                        include_str!("../lighting.wgsl"),
-                        "\n",
-                        include_str!("atlas.wgsl"),
-                        "\n",
-                        include_str!("../sampler.wgsl"),
-                        "\n",
-                        include_str!("scatter.wgsl"),
-                        "\n",
-                        include_str!("alpha.wgsl"),
-                        "\n",
-                        include_str!("dispersion.wgsl"),
-                        "\n",
-                        include_str!("bsdf.wgsl"),
-                        "\n",
-                        include_str!("glass.wgsl"),
-                        "\n",
-                        include_str!("cards.wgsl"),
-                        "\n",
-                        include_str!("importance.wgsl"),
-                        "\n",
-                        include_str!("emitters.wgsl"),
-                        "\n",
-                        include_str!("integrate.wgsl")
-                    ),
-                ]
-                .concat()
-                .into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query).into()),
         });
-        let integrate = Self::compute(device, &module, false, false);
+        let mut integrate = [const { OnceLock::new() }; VARIANTS];
+        integrate[0] = OnceLock::from(Self::compute(device, &module, 0));
         let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Resolve accumulated radiance"),
             layout: None,
@@ -231,8 +276,8 @@ impl Pipelines {
             ray_query,
             module,
             integrate,
-            spectral: OnceLock::new(),
-            alpha: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            capture: Default::default(),
             resolve,
             sobol,
         }
@@ -251,17 +296,9 @@ impl Pipelines {
             count,
         } = pass;
         let mut globals = Globals::new(scene, settings, world, image);
-        // Specialize away the wavelength loop for ordinary scenes. Do not
-        // compile its variant until a visible glass material needs it.
-        let integrate = if world.alpha {
-            self.alpha[usize::from(world.dispersive)]
-                .get_or_init(|| Self::compute(device, &self.module, world.dispersive, true))
-        } else if world.dispersive {
-            self.spectral
-                .get_or_init(|| Self::compute(device, &self.module, true, false))
-        } else {
-            &self.integrate
-        };
+        let index = variant(world);
+        let integrate =
+            self.integrate[index].get_or_init(|| Self::compute(device, &self.module, index));
         let paths_per_pixel = if world.dispersive { 3 } else { 1 };
         let [width, height, _, _] = globals.image;
         let end = first + count;
@@ -276,49 +313,7 @@ impl Pipelines {
             for y in (0..height).step_by(rows as usize) {
                 globals.sampling[1] = y;
                 let band = rows.min(height - y);
-                let uniform = device.create_buffer_init(&BufferInitDescriptor {
-                    label: Some("Path settings"),
-                    contents: bytemuck::bytes_of(&globals),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Trace inputs"),
-                    layout: &integrate.get_bind_group_layout(0),
-                    entries: &[
-                        entry(0, &uniform),
-                        entry(1, &world.objects),
-                        entry(2, &world.lights),
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: world.acceleration.binding(),
-                        },
-                        entry(4, &world.triangles),
-                        entry(5, &image.sum),
-                        entry(6, &image.picks),
-                        entry(9, &world.atlas),
-                        entry(10, &world.dome),
-                        wgpu::BindGroupEntry {
-                            binding: 11,
-                            resource: wgpu::BindingResource::TextureView(&world.distribution.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 12,
-                            resource: wgpu::BindingResource::TextureView(&self.sobol),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 13,
-                            resource: wgpu::BindingResource::TextureView(&world.emitters.view),
-                        },
-                    ],
-                });
-                let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Integrate"),
-                    ..Default::default()
-                });
-                compute.set_pipeline(integrate);
-                compute.set_bind_group(0, &bindings, &[]);
-                compute.dispatch_workgroups(width.div_ceil(8), band.div_ceil(8), 1);
-                drop(compute);
+                let uniform = self.dispatch(encoder, &pass, integrate, &globals, band);
                 if end - start <= CHUNK && y + band == height {
                     self.display(encoder, device, &uniform, image, target);
                 } else if let Some(queue) = submit {
@@ -332,7 +327,68 @@ impl Pipelines {
         }
     }
 
-    fn display(
+    pub fn dispatch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pass: &Pass<'_>,
+        integrate: &wgpu::ComputePipeline,
+        globals: &Globals,
+        band: u32,
+    ) -> Buffer {
+        let Pass {
+            device,
+            world,
+            image,
+            ..
+        } = *pass;
+        let width = globals.image[0];
+        let uniform = device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("Path settings"),
+            contents: bytemuck::bytes_of(globals),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Trace inputs"),
+            layout: &integrate.get_bind_group_layout(0),
+            entries: &[
+                entry(0, &uniform),
+                entry(1, &world.objects),
+                entry(2, &world.lights),
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: world.acceleration.binding(),
+                },
+                entry(4, &world.triangles),
+                entry(5, &image.sum),
+                entry(6, &image.picks),
+                entry(9, &world.atlas),
+                entry(10, &world.dome),
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(&world.distribution.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&self.sobol),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&world.emitters.view),
+                },
+            ],
+        });
+        let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("Integrate"),
+            ..Default::default()
+        });
+        compute.set_pipeline(integrate);
+        compute.set_bind_group(0, &bindings, &[]);
+        compute.dispatch_workgroups(width.div_ceil(8), band.div_ceil(8), 1);
+        drop(compute);
+        uniform
+    }
+
+    pub fn display(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         device: &Device,
