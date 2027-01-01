@@ -4,8 +4,8 @@
 //! update [Instance::transform] from an absolute time for each frame.
 //!
 //! ```
-//! use bloodshot::{Camera, Frame, Instance, Material, Rasterizer, Scene, geometry};
-//! use bloodshot::glam::Vec3;
+//! use ironshot::{Camera, Frame, Instance, Material, Rasterizer, Scene, geometry};
+//! use ironshot::glam::Vec3;
 //!
 //! let mut scene = Scene::default();
 //! let mesh = geometry::cuboid(Vec3::ONE)?;

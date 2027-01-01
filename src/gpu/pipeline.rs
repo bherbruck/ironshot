@@ -5,7 +5,7 @@ use wgpu::{BufferUsages, Device, RenderPipeline, util::DeviceExt};
 
 pub(super) fn create(device: &Device) -> RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Bloodshot preview"),
+        label: Some("Ironshot preview"),
         source: wgpu::ShaderSource::Wgsl(
             concat!(
                 include_str!("preview.wgsl"),
@@ -16,7 +16,7 @@ pub(super) fn create(device: &Device) -> RenderPipeline {
         ),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Bloodshot opaque surfaces"),
+        label: Some("Ironshot opaque surfaces"),
         layout: None,
         vertex: wgpu::VertexState {
             module: &module,
@@ -169,7 +169,7 @@ pub(super) fn snapshot(
         ),
     ];
     Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Bloodshot frame"),
+        label: Some("Ironshot frame"),
         layout: &pipeline.get_bind_group_layout(0),
         entries: &[0, 1, 2].map(|binding| wgpu::BindGroupEntry {
             binding,

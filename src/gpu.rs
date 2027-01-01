@@ -68,7 +68,7 @@ struct Attachments {
 
 fn texture(device: &Device, size: wgpu::Extent3d, format: TextureFormat) -> Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Bloodshot attachment"),
+        label: Some("Ironshot attachment"),
         size,
         format,
         mip_level_count: 1,
@@ -213,7 +213,7 @@ impl GpuRenderer {
             })
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Bloodshot preview"),
+            label: Some("Ironshot preview"),
             color_attachments: &colors,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth,

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bloodshot::{
+use ironshot::{
     Camera, Frame, Instance, Material, Mesh, Rasterizer, Renderer, Scene,
     glam::{Mat4, Vec3, vec3},
     gpu::GpuRenderer,
@@ -146,7 +146,7 @@ fn headless_matches_cpu_across_resizes_and_mesh_changes() {
 #[test]
 #[ignore = "requires a GPU"]
 fn host_can_record_two_distinct_poses_before_submission() {
-    use bloodshot::gpu::{COLOR, wgpu};
+    use ironshot::gpu::{COLOR, wgpu};
     let host = GpuRenderer::headless().unwrap();
     let device = host.device();
     let queue = host.queue();

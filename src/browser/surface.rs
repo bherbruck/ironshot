@@ -1,4 +1,4 @@
-//! Present Bloodshot's sRGB attachment directly to a WebGPU canvas.
+//! Present Ironshot's sRGB attachment directly to a WebGPU canvas.
 //! A frame uses one command buffer and never maps GPU memory on the CPU.
 
 use crate::{
@@ -107,7 +107,7 @@ impl SurfaceRenderer {
         let view = output.texture.create_view(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Bloodshot canvas presentation"),
+                label: Some("Ironshot canvas presentation"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -145,7 +145,7 @@ impl Target {
         config: &wgpu::SurfaceConfiguration,
     ) -> Self {
         let color = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Bloodshot viewport"),
+            label: Some("Ironshot viewport"),
             size: wgpu::Extent3d {
                 width: config.width,
                 height: config.height,
@@ -171,7 +171,7 @@ impl Target {
             ..Default::default()
         });
         let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Bloodshot viewport source"),
+            label: Some("Ironshot viewport source"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
@@ -202,11 +202,11 @@ fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 
 fn blit_pipeline(device: &wgpu::Device, format: TextureFormat) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Bloodshot canvas blit"),
+        label: Some("Ironshot canvas blit"),
         source: wgpu::ShaderSource::Wgsl(BLIT.into()),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Bloodshot canvas blit"),
+        label: Some("Ironshot canvas blit"),
         layout: None,
         vertex: wgpu::VertexState {
             module: &module,

@@ -170,7 +170,7 @@ fn gltf_primitive_materials_are_independent_of_geometry() {
 
 #[test]
 fn external_buffers_are_local_to_the_model_directory() {
-    let root = std::env::temp_dir().join(format!("bloodshot-import-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("ironshot-import-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let path = root.join("model.gltf");
     let bin = root.join("mesh data.bin");

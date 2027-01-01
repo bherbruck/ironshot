@@ -1,7 +1,7 @@
 //! Deterministic, random-access animation.
 //!
 //! ```
-//! use bloodshot::animation::{Channel, Ease, FrameRate, Keyframe};
+//! use ironshot::animation::{Channel, Ease, FrameRate, Keyframe};
 //! use std::time::Duration;
 //!
 //! let fps = FrameRate::new(60, 1)?;
@@ -10,7 +10,7 @@
 //!     Keyframe::new(Duration::from_secs(1), 10.0).with_ease(Ease::Smooth),
 //! ])?;
 //! assert_eq!(height.sample(fps.time(30)), 5.0);
-//! # Ok::<(), bloodshot::animation::AnimationError>(())
+//! # Ok::<(), ironshot::animation::AnimationError>(())
 //! ```
 
 mod ease;

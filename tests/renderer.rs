@@ -1,5 +1,5 @@
 //! Exercise renderer dispatch using only the API available to a host application.
-use bloodshot::{
+use ironshot::{
     Camera, Frame, Instance, Material, Mesh, PathTracer, Rasterizer, RenderError, Renderer, Scene,
     SceneError, glam::Vec3,
 };

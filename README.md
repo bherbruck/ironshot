@@ -1,6 +1,6 @@
-# Bloodshot for Rust
+# Ironshot
 
-A focused Rust port of [Bloodshot](https://github.com/anomalyco/bloodshot/tree/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2)'s 3D rendering and animation workflow for CAD previews. Build a scene once, evaluate poses at an absolute time, and render any frame independently. Run it in a browser, as a standalone CLI, use the Rust library headlessly, or record GPU passes inside another application. The core has no dependency on SolidCraft.
+Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
 [![Animated exploded thrust bearing rendered by this crate](docs/bearing.gif)](docs/bearing.png)
 
@@ -8,7 +8,7 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 
 ## Open in a browser
 
-Download [the single-file viewer](dist/bloodshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline and export PNGs. WebGPU and the CPU fallback both run offline. [Browser controls, build and embedding](docs/browser.md)
+Download [the single-file viewer](dist/ironshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline and export PNGs. WebGPU and the CPU fallback both run offline. [Browser controls, build and embedding](docs/browser.md)
 
 ## Run the desktop CLI
 
@@ -46,7 +46,7 @@ Add this dependency to the host manifest. For a reproducible host build, pin the
 
 ```toml
 [dependencies]
-bloodshot = { package = "bloodshot-rs", git = "https://github.com/bherbruck/bloodshot-rs.git", default-features = false }
+ironshot = { git = "https://github.com/bherbruck/ironshot.git", default-features = false }
 ```
 
 The core depends on glam, Rayon and thiserror. Enable the optional `import` feature to load models. The default `cli` feature includes import and image encoding. The repository is private, so a consuming build needs GitHub access.
@@ -63,7 +63,7 @@ The core depends on glam, Rayon and thiserror. Enable the optional `import` feat
 See [the tested viewport flow](tests/viewport.rs) for face labels, large coordinates and seeking. A minimal in-memory render follows.
 
 ```rust
-use bloodshot::{Camera, Frame, Instance, Material, Rasterizer, Scene, geometry, glam::Vec3};
+use ironshot::{Camera, Frame, Instance, Material, Rasterizer, Scene, geometry, glam::Vec3};
 
 fn preview() -> Result<Frame, Box<dyn std::error::Error>> {
     let mut scene = Scene::default();

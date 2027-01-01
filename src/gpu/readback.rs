@@ -101,7 +101,7 @@ impl Readback {
     pub(super) fn new(device: &wgpu::Device, width: u32, height: u32) -> Result<Self, GpuError> {
         let layout = Layout::new(width, height, device.limits().max_buffer_size)?;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bloodshot frame readback"),
+            label: Some("Ironshot frame readback"),
             size: layout.size,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,

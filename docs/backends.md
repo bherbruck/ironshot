@@ -12,7 +12,7 @@ cargo run --release --no-default-features --features gpu --example standalone --
 Use this interface for files, thumbnails or other consumers that need pixels in host memory. The caller owns the scene and the frame. Keep the renderer alive across frames to reuse resources.
 
 ```rust
-use bloodshot::{Camera, Frame, RenderError, Renderer, Scene};
+use ironshot::{Camera, Frame, RenderError, Renderer, Scene};
 
 fn draw(backend: &mut dyn Renderer, scene: &Scene, camera: &Camera,
         output: &mut Frame) -> Result<(), RenderError> {
@@ -26,10 +26,10 @@ The GPU uses a single staging buffer for color, half-float radiance, picking key
 
 ## A host-owned GPU texture
 
-Enable `gpu` without enabling `cli`. The host and renderer must resolve to the same wgpu 30 package and source. Use the re-export at `bloodshot::gpu::wgpu` or unify the dependency in the host workspace. Keep any workspace-level wgpu patch at the application root.
+Enable `gpu` without enabling `cli`. The host and renderer must resolve to the same wgpu 30 package and source. Use the re-export at `ironshot::gpu::wgpu` or unify the dependency in the host workspace. Keep any workspace-level wgpu patch at the application root.
 
 ```rust
-use bloodshot::{Camera, RenderError, Scene, gpu::{GpuRenderer, wgpu}};
+use ironshot::{Camera, RenderError, Scene, gpu::{GpuRenderer, wgpu}};
 
 fn record(renderer: &mut GpuRenderer, encoder: &mut wgpu::CommandEncoder,
           scene: &Scene, camera: &Camera, target: &wgpu::Texture)

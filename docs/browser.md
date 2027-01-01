@@ -1,6 +1,6 @@
 # Browser viewer
 
-Download [bloodshot.html](../dist/bloodshot.html) using GitHub's download button and open the saved file in a browser. The page embeds Rust WebAssembly, shaders, controls and notices. It makes no network requests and needs no server. The two built-in scenes are generated at runtime.
+Download [ironshot.html](../dist/ironshot.html) using GitHub's download button and open the saved file in a browser. The page embeds Rust WebAssembly, shaders, controls and notices. It makes no network requests and needs no server. The two built-in scenes are generated at runtime.
 
 The viewer starts paused at the first frame. Use the scene menu to switch between the exploded thrust bearing and the planetary gear train. Open a local model for a turntable animation. Its bytes stay in the browser.
 
@@ -30,14 +30,14 @@ cargo install wasm-bindgen-cli --version 0.2.129 --locked
 node web/build.mjs
 ```
 
-The build writes `target/viewer/index.html` under Cargo's target directory. Copy it to `dist/bloodshot.html` to refresh the checked-in distribution. The build also leaves the generated JS and Wasm files for integration in another frontend. Set `WASM_BINDGEN` to override the CLI executable path. The version must match Cargo.lock.
+The build writes `target/viewer/index.html` under Cargo's target directory. Copy it to `dist/ironshot.html` to refresh the checked-in distribution. The build also leaves the generated JS and Wasm files for integration in another frontend. Set `WASM_BINDGEN` to override the CLI executable path. The version must match Cargo.lock.
 
 ## Embed in another browser application
 
-Load the generated `bloodshot.js` as a classic script. Pass the Wasm URL to the initializer. Keep a player for each independent scene and reuse the GPU device for the destination canvas. A canvas that has already supplied a WebGPU context cannot switch to Canvas2D, so keep two canvases. The [viewer code](../web/app.js) demonstrates switching and playback.
+Load the generated `ironshot.js` as a classic script. Pass the Wasm URL to the initializer. Keep a player for each independent scene and reuse the GPU device for the destination canvas. A canvas that has already supplied a WebGPU context cannot switch to Canvas2D, so keep two canvases. The [viewer code](../web/app.js) demonstrates switching and playback.
 
 ```js
-await wasm_bindgen({module_or_path: "./bloodshot_bg.wasm"});
+await wasm_bindgen({module_or_path: "./ironshot_bg.wasm"});
 const player = new wasm_bindgen.Player("bearing");
 const gpu = await wasm_bindgen.WebGpu.attach(canvas);
 const [width, height] = [960, 540];
@@ -55,7 +55,7 @@ For a CPU-only canvas, pass `player.pixels(width, height)` to `context.putImageD
 ```sh
 node --test web/tests/timeline.test.mjs
 npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
-node web/tests/browser.mjs dist/bloodshot.html
+node web/tests/browser.mjs dist/ironshot.html
 ```
 
 Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Set `REQUIRE_GPU=1` to require WebGPU in the second run. The first run always hides WebGPU and exercises the CPU fallback. Both runs validate local imports, failure recovery, timeline controls, resizing, PNG contents and the absence of HTTP requests. Tests ran on Chromium under Windows, including a simulated portrait viewport.

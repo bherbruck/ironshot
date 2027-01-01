@@ -7,14 +7,14 @@
 //! This washer has a 6 mm bore, 14 mm outer diameter and 2 mm thickness.
 //!
 //! ```
-//! use bloodshot::{geometry::lathe_profile, glam::vec2};
+//! use ironshot::{geometry::lathe_profile, glam::vec2};
 //! let section = [
 //!     vec2(3., -1.), vec2(7., -1.), vec2(7., 1.),
 //!     vec2(3., 1.), vec2(3., -1.),
 //! ];
 //! let washer = lathe_profile(&section, 64, 35.)?;
 //! assert_eq!(washer.indices().len(), 4 * 64 * 2);
-//! # Ok::<(), bloodshot::geometry::GeometryError>(())
+//! # Ok::<(), ironshot::geometry::GeometryError>(())
 //! ```
 
 mod extrusion;

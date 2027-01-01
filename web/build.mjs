@@ -20,7 +20,7 @@ const flags =
   [];
 flags.push(
   "--remap-path-prefix=" + homedir() + "=/user",
-  "--remap-path-prefix=" + root + "=/bloodshot/",
+  "--remap-path-prefix=" + root + "=/ironshot/",
 );
 const run = (command, args) =>
   execFileSync(command, args, {
@@ -29,7 +29,9 @@ const run = (command, args) =>
     env: { ...process.env, CARGO_TARGET_DIR: target, CARGO_ENCODED_RUSTFLAGS: flags.join("\x1f") },
   });
 run("cargo", [
-  "build",
+  "rustc",
+  "--crate-type",
+  "cdylib",
   "--locked",
   "--release",
   "--lib",
@@ -46,14 +48,14 @@ run(bindgen, [
   "--no-typescript",
   "--out-dir",
   out,
-  join(target, "wasm32-unknown-unknown/release/bloodshot.wasm"),
+  join(target, "wasm32-unknown-unknown/release/ironshot.wasm"),
 ]);
 const source = (file) => readFileSync(join(root, "web", file), "utf8");
 const js = [
-  readFileSync(join(out, "bloodshot.js"), "utf8"),
+  readFileSync(join(out, "ironshot.js"), "utf8"),
   ...["timeline.js", "gestures.js", "app.js"].map(source),
 ].join("\n");
-const wasm = readFileSync(join(out, "bloodshot_bg.wasm")).toString("base64");
+const wasm = readFileSync(join(out, "ironshot_bg.wasm")).toString("base64");
 const template = source("index.html");
 const html = template
   .replace("/* style */", () => source("style.css"))

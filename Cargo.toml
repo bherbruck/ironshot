@@ -1,17 +1,17 @@
 [package]
-name = "bloodshot-rs"
+name = "ironshot"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Deterministic CAD preview rendering and animation in Rust"
+description = "Standalone 3D rendering and animation for desktop and web"
+repository = "https://github.com/bherbruck/ironshot"
 publish = false
 
 [lib]
-crate-type = ["rlib", "cdylib"]
-name = "bloodshot"
+name = "ironshot"
 
 [[bin]]
-name = "bloodshot"
+name = "ironshot"
 path = "src/main.rs"
 required-features = ["cli"]
 

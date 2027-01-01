@@ -1,4 +1,4 @@
-use bloodshot::{
+use ironshot::{
     Camera, Exposure, Frame, Instance, Material, Mesh, MeshError, PathTracer, Rasterizer, Scene,
     SceneError,
     cad::{CadSpace, UpAxis},
@@ -110,7 +110,7 @@ fn invalid_buffers_and_poses_are_rejected() {
         MeshError::Index(0)
     );
     let mut scene = Scene::default();
-    let mesh = bloodshot::geometry::cuboid(Vec3::ONE).unwrap();
+    let mesh = ironshot::geometry::cuboid(Vec3::ONE).unwrap();
     let id = scene.push(Instance::new(mesh, Material::default()).with_transform(Mat4::ZERO));
     assert_eq!(scene.validate(), Err(SceneError::Transform(id)));
     scene.instances[0].transform = Mat4::IDENTITY;

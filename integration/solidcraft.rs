@@ -1,6 +1,6 @@
 //! Drop this module into the SolidCraft host that owns display meshes.
-//! Dependencies: cad-mesh and bloodshot-rs (default-features = false).
-use bloodshot::{Mesh, MeshError, cad::CadSpace};
+//! Dependencies: cad-mesh and ironshot (default-features = false).
+use ironshot::{Mesh, MeshError, cad::CadSpace};
 
 /// Preserve the kernel's triangle order and B-rep face labels. Call once
 /// when the host replaces a tessellation, then share the asset via Arc.
@@ -16,7 +16,7 @@ pub fn display_mesh(source: &cad_mesh::Mesh, space: CadSpace) -> Result<Mesh, Me
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bloodshot::{
+    use ironshot::{
         Camera, Frame, Instance, Material, Rasterizer, Scene, cad::UpAxis, glam::DVec3,
     };
 

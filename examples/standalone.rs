@@ -3,7 +3,7 @@
 
 use std::{error::Error, f32::consts::TAU, time::Duration};
 
-use bloodshot::{
+use ironshot::{
     Camera, Frame, Instance, Material, Rasterizer, Renderer, Scene,
     animation::{Channel, Ease, FrameRate, Keyframe},
     geometry,
@@ -13,7 +13,7 @@ use bloodshot::{
 fn main() -> Result<(), Box<dyn Error>> {
     if std::env::args().any(|arg| arg == "--gpu") {
         #[cfg(feature = "gpu")]
-        return animate(&mut bloodshot::gpu::GpuRenderer::headless()?);
+        return animate(&mut ironshot::gpu::GpuRenderer::headless()?);
         #[cfg(not(feature = "gpu"))]
         return Err("rebuild with --features gpu to use --gpu".into());
     }

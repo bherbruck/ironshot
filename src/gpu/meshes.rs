@@ -44,7 +44,7 @@ impl Resident {
             return Err(GpuError::Limit("mesh vertex buffer size"));
         }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Bloodshot mesh vertices"),
+            label: Some("Ironshot mesh vertices"),
             size,
             usage: wgpu::BufferUsages::VERTEX,
             mapped_at_creation: true,

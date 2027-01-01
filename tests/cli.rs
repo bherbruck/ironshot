@@ -6,7 +6,7 @@ use std::{
 };
 
 fn render(dir: &Path, args: &[&str]) {
-    let run = Command::new(env!("CARGO_BIN_EXE_bloodshot"))
+    let run = Command::new(env!("CARGO_BIN_EXE_ironshot"))
         .current_dir(dir)
         .args(["--width", "96", "--height", "54", "--frames", "6"])
         .args(args)
@@ -22,7 +22,7 @@ fn render(dir: &Path, args: &[&str]) {
 #[test]
 fn sequence_seeking_gif_timing_and_model_input() {
     let dir = std::env::temp_dir().join(format!(
-        "bloodshot-test-{}-{}",
+        "ironshot-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

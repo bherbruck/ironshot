@@ -1,12 +1,12 @@
 //! Headless still, sequence, and animated GIF renderer.
 mod output;
 use anyhow::{Context, Result, ensure};
-use bloodshot::{
+use clap::Parser;
+use ironshot::{
     Camera, Exposure, Frame, PathTracer, Rasterizer, Renderer,
     animation::{FrameRate, Shutter, ShutterKernel},
     demo, import,
 };
-use clap::Parser;
 use std::{
     f32::consts::TAU,
     path::PathBuf,
@@ -72,7 +72,7 @@ fn renderer(args: &Args, tracer: PathTracer) -> Result<Box<dyn Renderer>> {
     if args.gpu {
         #[cfg(feature = "gpu")]
         {
-            let gpu = bloodshot::gpu::GpuRenderer::headless()
+            let gpu = ironshot::gpu::GpuRenderer::headless()
                 .context("initializing the headless GPU renderer")?;
             if let Some(name) = gpu.adapter_name() {
                 eprintln!("GPU adapter: {name}");
@@ -117,13 +117,13 @@ fn main() -> Result<()> {
         None => demo::scene()?,
     };
     if args.z_up {
-        let basis = bloodshot::cad::UpAxis::Z.matrix();
+        let basis = ironshot::cad::UpAxis::Z.matrix();
         for part in &mut scene.instances {
             part.transform = basis * part.transform;
         }
     }
     if args.input.is_some() {
-        scene.lighting.studio = Some(bloodshot::Studio {
+        scene.lighting.studio = Some(ironshot::Studio {
             intensity: 0.35,
             rotation: 0.0,
         });
