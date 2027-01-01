@@ -16,7 +16,7 @@ Download [the single-file viewer](dist/ironshot.html) and open it locally. Play 
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/studio-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/studio-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 

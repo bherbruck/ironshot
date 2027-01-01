@@ -78,3 +78,27 @@ The [renderer tests](../tests/renderer.rs) exercise a third-party implementation
 For native headless rendering, `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12` selects an API when supported by the driver. On Windows, DirectX 12 tracing needs the modern shader compiler. Make `dxcompiler.dll` and `dxil.dll` from the Windows SDK available on PATH and set `WGPU_DX12_COMPILER=dxc`. Vulkan is the tested default on the development RTX 4090. Hosts may supply an existing device instead.
 
 The compute tracer divides large outputs into horizontal bands of workgroups. Each invocation owns the sample sum for one pixel for up to 128 paths. For larger requests it accumulates in chunks. This avoids repeatedly loading and storing a pixel across dozens of four-path dispatches during a typical final render. The GPU test `repeated_banded_frames_are_identical` checks a non-aligned viewport across repeated frames. Use a fixed seed and identical device, driver and render settings when comparing results. Temporal denoising intentionally depends on preceding frames. Different backends and progressive sample schedules can round differently.
+
+### Measuring frame differences
+
+The Windows RTX 4090 release check rendered the dissolve at frame 34 both independently and in a six-frame segment. Both PNGs had the same SHA-256 digest. The full four-second movie also matched a separate still at frame 34 before video compression at 32 samples. For a local comparison, run the following in PowerShell.
+
+```powershell
+$shot = @("--project","examples/showreel.json","--gpu","--trace","96","--bounces","6","--denoise","--vignette","0.23","--width","1280","--height","720")
+ironshot @shot --at 34 -o still.png
+ironshot @shot --at 30 --limit 6 -o sequence
+Get-FileHash still.png,sequence/f000034.png
+```
+
+A separate 100-frame test locked both camera and object pose. The Vulkan run produced 95 identical PNGs and five slightly different frames. The mean change in those five images was about 0.006 RGB levels out of 255. CPU and DX12 with DXC returned 100 matching frames in control runs. For exact reuse, preserve your rendered frames. Run expensive exports sequentially on a shared GPU. A stress test with several heavy workloads reset the driver during development.
+
+```json
+{"tracks":[[{"start":0,"end":100,"studio":"strip","orbit":[-20,-20],"keys":[[0,0.22],[100,0.22]]}]]}
+```
+
+Save that project as `frozen.json` and use a fresh output directory.
+
+```powershell
+ironshot --project frozen.json --width 640 --height 360 --gpu --trace 96 --bounces 6 --denoise -o frozen
+Get-ChildItem frozen/*.png | Get-FileHash | Group-Object Hash | Select-Object Count, Name
+```

@@ -3,6 +3,10 @@ name: Publish container
 on:
   push:
     branches: [main]
+    # Documentation and comparison images are outside the Docker build context.
+    paths-ignore:
+      - README.md
+      - 'docs/**'
     tags: ['v*']
   workflow_dispatch:
 
