@@ -443,6 +443,52 @@ mod tests {
         "materials""#)
     }
     #[test]
+    fn step_key_at_frame_eleven_moves_mesh_and_camera_on_the_same_frame() {
+        use serde_json::json;
+
+        let mut doc: serde_json::Value = serde_json::from_str(JSON).unwrap();
+        let triangle = [0., 0., 0., 1., 0., 0., 0., 1., 0.];
+        let times = [0., 11. / 24., 6.];
+        let translations = [0., 0., 0., 4., 0., 0., 8., 0., 0.];
+        let bin: Vec<_> = triangle
+            .into_iter()
+            .chain(times)
+            .chain(translations)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        doc["buffers"][0] = json!({
+            "byteLength":bin.len(), "uri":format!("data:application/octet-stream;base64,{}", STANDARD.encode(bin))
+        });
+        doc["bufferViews"].as_array_mut().unwrap().extend([
+            json!({"buffer":0,"byteOffset":36,"byteLength":12}),
+            json!({"buffer":0,"byteOffset":48,"byteLength":36}),
+        ]);
+        doc["accessors"].as_array_mut().unwrap().extend([
+            json!({"bufferView":1,"componentType":5126,"type":"SCALAR","count":3,"min":[0],"max":[6]}),
+            json!({"bufferView":2,"componentType":5126,"type":"VEC3","count":3}),
+        ]);
+        doc["nodes"][0]["camera"] = json!(0);
+        doc["cameras"] = json!([{"type":"perspective","perspective":{"yfov":1,"znear":0.1}}]);
+        doc["animations"] = json!([{
+            "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],
+            "samplers":[{"input":1,"output":2,"interpolation":"STEP"}]
+        }]);
+        let mut shot = super::super::Shot::open("step.gltf", doc.to_string().as_bytes()).unwrap();
+        shot.select_camera(Some(0)).unwrap();
+        let view = super::super::View {
+            aspect: 1.,
+            yaw: 0.,
+            pitch: 0.,
+            zoom: 1.,
+            ortho: false,
+        };
+        for (frame, expected) in [(10., 0.), (11., 4.), (144., 8.), (10.99, 0.), (11., 4.)] {
+            assert_eq!(shot.sample(frame / 144., view).eye.x, expected);
+            assert_eq!(shot.scene.instances[0].transform.w_axis.x, expected);
+        }
+    }
+
+    #[test]
     fn shader_only_clip_respects_part_and_scene_finishes_when_seeking() {
         let mut doc: serde_json::Value = serde_json::from_str(&animated_model()).unwrap();
         doc.as_object_mut().unwrap().remove("animations");

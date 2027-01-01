@@ -1,6 +1,7 @@
 //! Surface appearance and lights shared by the preview and path tracer.
 //! RGB values are linear Rec. 709 until [`Lighting::rgba`].
 
+pub(crate) mod energy;
 mod environment;
 mod grade;
 mod iridescence;
@@ -24,6 +25,23 @@ fn radiance_valid(rgb: Vec3) -> bool {
 #[inline]
 fn dielectric(ior: f32) -> f32 {
     ((ior - 1.0) / (ior + 1.0)).powi(2)
+}
+
+/// Unpolarized reflectance and transmitted cosine. The relative index is
+/// incident IOR divided by transmitted IOR, including for internal bounces.
+#[inline]
+pub(crate) fn fresnel(cos_in: f32, eta: f32) -> (f32, f32) {
+    if eta == 1.0 {
+        return (0.0, cos_in);
+    }
+    let sin2_out = eta * eta * (1.0 - cos_in * cos_in);
+    if sin2_out >= 1.0 {
+        return (1.0, 0.0);
+    }
+    let cos_out = (1.0 - sin2_out).sqrt();
+    let rs = (eta * cos_in - cos_out) / (eta * cos_in + cos_out);
+    let rp = (cos_in - eta * cos_out) / (cos_in + eta * cos_out);
+    (0.5 * (rs * rs + rp * rp), cos_out)
 }
 
 #[inline]
@@ -128,9 +146,7 @@ impl Lighting {
         let transmission = material.transmission * (1.0 - material.metallic);
         let mut ambient = self.ambient * material.albedo;
         if transmission > 0.0 {
-            let edge = (1.0 - normal.dot(view).clamp(0.0, 1.0)).powi(5);
-            let f = dielectric(material.base_ior);
-            let reflected = f + (1.0 - f) * edge;
+            let reflected = fresnel(normal.dot(view).clamp(0.0, 1.0), material.base_ior.recip()).0;
             // Approximate a thin pane against the backdrop. The path tracer
             // resolves actual thickness and absorption at exit intersections.
             let mut pane = self.background.lerp(self.ambient, reflected);
@@ -284,6 +300,9 @@ mod tests {
         let plastic = Material::srgb([255, 32, 0]);
         let metal = Material {
             metallic: 1.0,
+            // Only the smooth limit returns bare F0. Rough surfaces also
+            // return energy from multiple scattering between facets.
+            roughness: 0.0,
             ..plastic
         };
         assert!(plastic.f0().abs_diff_eq(Vec3::splat(0.04), 1e-6));
@@ -292,6 +311,17 @@ mod tests {
         let reflectance = metal.brdf(normal, normal, normal);
         let pdf = metal.specular_pdf(normal, normal, normal);
         assert!((reflectance / pdf).abs_diff_eq(metal.albedo, 1e-6));
+        let rough = Material {
+            roughness: 1.,
+            ..metal
+        };
+        let weighted =
+            rough.brdf(normal, normal, normal) / rough.specular_pdf(normal, normal, normal);
+        // E(mu=1, alpha=1) = 1 - ln(2). Red is a perfect reflector,
+        // black remains black and the green bounce is attenuated.
+        assert!((weighted.x - (1. - std::f32::consts::LN_2).recip()).abs() < 1e-5);
+        assert_eq!(weighted.z, 0.);
+        assert!(weighted.y > metal.albedo.y && weighted.y < metal.albedo.y * weighted.x);
         assert_eq!(plastic.brdf(normal, normal, -normal), Vec3::ZERO);
         assert_eq!(plastic.specular_pdf(normal, normal, -normal), 0.0);
     }

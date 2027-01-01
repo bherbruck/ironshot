@@ -32,13 +32,13 @@ sha256sum replay-docker/f*.png | cut -c1-64 | tr -d '\n' | sha256sum
 
 ## Results
 
-Both 96-frame edits were tested on Windows x64 and Linux x86-64 under WSL on the same physical computer with Rust 1.100.0. The sequence digest is SHA-256 of the lowercase hexadecimal file digests in frame order with no separators. It includes PNG encoding.
+The digests below come from the Windows x64 portable build with Rust 1.100.0 after the correlated GGX lighting update. Each digest is SHA-256 of the lowercase hexadecimal file digests in frame order with no separators. This includes PNG encoding.
 
-| Frame size | Identical files | Sequence digest |
+| Frame size | Frames | Sequence digest |
 | --- | ---: | --- |
-| 320 × 180 | 96 / 96 | `e944d3d3347a20b42f3271b543addba023d67a73dedcbcf15565ddba0e529de1` |
-| 640 × 360 | 96 / 96 | `557e61a22a823b03e73fe4fd8b465652363ef5aa3c84d41c7dc4f5f3f80ff349` |
+| 320 × 180 | 96 | `108ac44641febf80d151d8e714b402b3966f807bbc3505833c876ebd5f7e66d2` |
+| 640 × 360 | 96 | `4051195dbada281efed8c70e4937556674117dbf3331be626548ad61b6c17087` |
 
-The [container smoke test](../container/smoke.sh) verifies the smaller digest before publishing. With platform math at 320 × 180, 69 of the 96 files matched across systems. Of 5,529,600 pixels, 36 differed, with a maximum single-channel difference of 134. On the Windows run the portable build took about 16 ms per frame compared with about 11 ms for the default CPU preview. These timings include rendering and exclude file writes.
+The [container smoke test](../container/smoke.sh) requires Linux to match the smaller Windows digest before publishing. Both sizes can be checked with the commands above. When upgrading, regenerate reference images if the renderer changes. The [previous release](https://github.com/bherbruck/ironshot/blob/lens-preview/docs/replay.md) used different shading and has its own reference digests.
 
 GPU drivers, other CPU architectures, additional scene types, user code, external decoders, path tracing and arbitrary compiler settings remain outside these checks. For [resumption](batch.md), a worker must use the same executable as the original job. Separate operating systems can compare independent jobs, but their builds cannot share a checkpoint directory.

@@ -2,3 +2,4 @@
 *.png binary
 *.glb binary
 dist/ironshot.html binary linguist-generated=true
+src/shading/ggx_energy.bin binary

@@ -2,7 +2,7 @@
 //! The outermost medium is air. Absorption is measured per scene unit.
 
 use super::sampling::{Sample, visible};
-use crate::Material;
+use crate::{Material, shading::fresnel};
 use glam::{Vec2, Vec3};
 
 #[derive(Clone, Copy)]
@@ -189,20 +189,6 @@ fn smith(w: Vec3, slopes: Vec2) -> f32 {
     let projected = w.truncate() * slopes;
     let z = w.z.abs();
     2.0 * z / (z + (z * z + projected.length_squared()).sqrt())
-}
-
-fn fresnel(cos_in: f32, eta: f32) -> (f32, f32) {
-    if eta == 1.0 {
-        return (0.0, cos_in);
-    }
-    let sin2_out = eta * eta * (1.0 - cos_in * cos_in);
-    if sin2_out >= 1.0 {
-        return (1.0, 0.0);
-    }
-    let cos_out = (1.0 - sin2_out).sqrt();
-    let rs = (eta * cos_in - cos_out) / (eta * cos_in + cos_out);
-    let rp = (cos_in - eta * cos_out) / (cos_in + eta * cos_out);
-    (0.5 * (rs * rs + rp * rp), cos_out)
 }
 
 #[cfg(test)]

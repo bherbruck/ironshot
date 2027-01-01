@@ -107,4 +107,4 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ironshot
     --project /usr/share/doc/ironshot/showreel.json --width 320 --height 180 -o replay
 test "$(find "$tmp/replay" -name '*.png' | wc -l)" -eq 96
 sha256sum "$tmp"/replay/f*.png | cut -c1-64 | tr -d '\n' | sha256sum | cut -c1-64 \
-    | grep -Fx e944d3d3347a20b42f3271b543addba023d67a73dedcbcf15565ddba0e529de1
+    | grep -Fx 108ac44641febf80d151d8e714b402b3966f807bbc3505833c876ebd5f7e66d2

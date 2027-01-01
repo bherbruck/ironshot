@@ -81,6 +81,37 @@ fn static_average_is_linear_and_reset_drops_history() {
 }
 
 #[test]
+fn moving_point_and_spot_lights_invalidate_static_surface_history() {
+    use crate::shading::{PunctualLight, Spot};
+
+    let (mut frame, mut scene, camera) = fixture(1, 1);
+    let mut filter = Denoiser::new(0);
+    let mut lamp = PunctualLight::point(Vec3::Z, Vec3::ONE);
+    let mut sample = |lamp, radiance| {
+        scene.lighting.punctual = vec![lamp];
+        frame.linear[0] = Vec3::splat(radiance);
+        filter.temporal(&mut frame, &scene, &camera).unwrap();
+        frame.linear[0]
+    };
+    assert_eq!(sample(lamp, 4.), Vec3::splat(4.));
+    assert_eq!(sample(lamp, 2.), Vec3::splat(3.));
+    lamp.position = 2. * Vec3::Z;
+    assert_eq!(sample(lamp, 1.), Vec3::ONE);
+    let spot = Spot {
+        direction: Vec3::NEG_Z,
+        inner: 0.1,
+        outer: 0.4,
+    };
+    lamp.spot = Some(spot);
+    assert_eq!(sample(lamp, 2.), Vec3::splat(2.));
+    lamp.spot = Some(Spot {
+        direction: Vec3::X,
+        ..spot
+    });
+    assert_eq!(sample(lamp, 0.), Vec3::ZERO);
+}
+
+#[test]
 fn rigid_motion_and_camera_pan_follow_the_same_surface() {
     for pan in [true, false] {
         let (mut frame, mut scene, mut camera) = fixture(5, 1);

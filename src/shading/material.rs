@@ -331,10 +331,10 @@ impl Material {
         let nh = normal.dot(half).clamp(0.0, 1.0);
         if self.anisotropy == 0.0 {
             let alpha = self.alpha();
-            return 0.5 * distribution(nh, alpha) * visibility(nv, alpha);
+            return 0.5 * distribution(nh, alpha) * (nv + projected_length(nv, alpha)).recip();
         }
         let lobe = Elliptic::new(self, normal);
-        0.5 * lobe.distribution(half, nh) * lobe.visibility(view, nv)
+        0.5 * lobe.distribution(half, nh) * (nv + lobe.projected_length(view, nv)).recip()
     }
 
     /// Reflection BRDF excluding the incident cosine and emission. All
@@ -350,17 +350,29 @@ impl Material {
         let nh = normal.dot(half).clamp(0.0, 1.0);
         let vh = view.dot(half).clamp(0.0, 1.0);
         let edge = (1.0 - vh).powi(5);
-        let gloss = |alpha| distribution(nh, alpha) * visibility(nv, alpha) * visibility(nl, alpha);
+        let gloss = |alpha| {
+            let v = projected_length(nv, alpha);
+            let l = projected_length(nl, alpha);
+            distribution(nh, alpha) * joint_visibility(nv, nl, v, l)
+        };
         let specular = if self.anisotropy == 0.0 {
             gloss(self.alpha())
         } else {
             let lobe = Elliptic::new(self, normal);
-            lobe.distribution(half, nh) * lobe.visibility(view, nv) * lobe.visibility(light, nl)
+            let v = lobe.projected_length(view, nv);
+            let l = lobe.projected_length(light, nl);
+            lobe.distribution(half, nh) * joint_visibility(nv, nl, v, l)
         };
-        let fresnel = self.f0().lerp(Vec3::ONE, edge);
-        // Metallic blends conductor and dielectric BRDFs. Only the dielectric
-        // Fresnel term attenuates diffuse light in the nonconducting fraction.
-        let kd = (1.0 - dielectric(self.base_ior)) * (1.0 - edge);
+        // Schlick's grazing term stays nonzero even at matched indices.
+        // Use the true interface response before mixing in the conductor.
+        let reflection = super::fresnel(vh, self.base_ior.recip()).0;
+        let mut fresnel = Vec3::splat(reflection);
+        if self.metallic > 0. {
+            let gain = super::energy::metal_gain(nv, self.roughness, self.albedo);
+            let metal = self.albedo.lerp(Vec3::ONE, edge) * gain;
+            fresnel = fresnel.lerp(metal, self.metallic);
+        }
+        let kd = 1.0 - reflection;
         let diffuse = self.albedo * (kd * (1.0 - self.metallic) * FRAC_1_PI);
         let (fresnel, mut diffuse) = self.film_response(vh, fresnel, diffuse, FRAC_1_PI);
         diffuse *= 1.0 - self.transmission;
@@ -376,17 +388,23 @@ impl Material {
         if self.clearcoat <= 0.0 {
             return base;
         }
-        let coat = self.clearcoat * (edge + dielectric(self.coat_ior) * (1.0 - edge));
+        let coat = self.clearcoat * super::fresnel(vh, self.coat_ior.recip()).0;
         base.lerp(Vec3::splat(gloss(slope(self.coat_roughness))), coat)
     }
 }
 
-// Smith G1 divided by twice the cosine. Cancelling the numerator
-// analytically keeps the response finite as either direction grazes.
+// Length of a unit vector after stretching its tangential components.
 #[inline]
-fn visibility(cosine: f32, alpha: f32) -> f32 {
+fn projected_length(cosine: f32, alpha: f32) -> f32 {
     let c2 = cosine * cosine;
-    (cosine + (c2 + alpha * alpha * (1.0 - c2)).sqrt()).recip()
+    (c2 + alpha * alpha * (1.0 - c2)).sqrt()
+}
+
+// Height-correlated Smith G2 / (4 N.V N.L). Masking and shadowing share
+// the height of the microfacet. The visible-normal PDF still uses G1.
+#[inline]
+fn joint_visibility(nv: f32, nl: f32, v: f32, l: f32) -> f32 {
+    0.5 / (nl * v + nv * l).max(1e-30)
 }
 
 #[inline]
@@ -422,9 +440,9 @@ impl Elliptic {
         FRAC_1_PI / (self.slopes.x * self.slopes.y * d * d)
     }
     #[inline]
-    fn visibility(&self, dir: Vec3, cosine: f32) -> f32 {
+    fn projected_length(&self, dir: Vec3, cosine: f32) -> f32 {
         let v = self.projection(dir) * self.slopes;
-        (cosine + (v.length_squared() + cosine * cosine).sqrt()).recip()
+        (v.length_squared() + cosine * cosine).sqrt()
     }
 }
 
@@ -523,6 +541,89 @@ mod tests {
         assert_eq!(
             clear.brdf(Vec3::Y, Vec3::Y, l),
             black.brdf(Vec3::Y, Vec3::Y, l)
+        );
+    }
+
+    #[test]
+    fn low_index_grazing_reflection_uses_dielectric_fresnel() {
+        let view = Vec3::new(15_f32.sqrt(), 0., 1.) * 0.25;
+        let light = Vec3::new(-view.x, 0., view.z);
+        let mut m = Material {
+            albedo: Vec3::ZERO,
+            roughness: 1.,
+            base_ior: 1.,
+            ..Default::default()
+        };
+        assert_eq!(m.brdf(Vec3::Z, view, light), Vec3::ZERO);
+        // Symmetric incidence at unit slope gives BRDF = F/pi here.
+        m.base_ior = 1.085;
+        let f = m.brdf(Vec3::Z, view, light).x / FRAC_1_PI;
+        assert!((f - 0.0835165).abs() < 1e-5, "{f}");
+    }
+
+    #[test]
+    fn rough_white_conductor_returns_incident_energy() {
+        // Integrate outgoing radiance over a unit environment independently
+        // of the VNDF sampler and the directional-energy table generator.
+        for roughness in [0.5, 0.8, 1.] {
+            let m = Material {
+                roughness,
+                metallic: 1.,
+                albedo: Vec3::ONE,
+                ..Default::default()
+            };
+            for z in [0.3_f32, 0.65, 1.] {
+                let v = Vec3::new((1. - z * z).sqrt(), 0., z);
+                let mut sum = 0_f64;
+                for i in 0..128 {
+                    let mu = (i as f32 + 0.5) / 128.;
+                    let r = (1. - mu * mu).sqrt();
+                    for j in 0..256 {
+                        let (s, c) = (std::f32::consts::TAU * j as f32 / 256.).sin_cos();
+                        let l = Vec3::new(r * c, r * s, mu);
+                        sum += f64::from(m.brdf(Vec3::Z, v, l).x * mu);
+                    }
+                }
+                let flux = sum * std::f64::consts::TAU / (128. * 256.);
+                assert!((flux - 1.).abs() < 0.002, "{roughness} {z} {flux}");
+            }
+        }
+    }
+
+    #[test]
+    fn grazing_reflection_shares_height_but_pdf_conditions_only_on_view() {
+        // At unit slope and symmetric incidence, D = 1/pi and
+        // G2/(4 cos²) = 1/(4 cos). With cos = 1/4 these cancel to D.
+        let v = Vec3::new(15.0_f32.sqrt(), 0., 1.) * 0.25;
+        let l = Vec3::new(-v.x, 0., v.z);
+        let metal = Material {
+            metallic: 1.,
+            roughness: 1.,
+            albedo: Vec3::ONE,
+            ..Default::default()
+        };
+        let value = metal.brdf(Vec3::Z, v, l);
+        // The white conductor also restores the missing multiple bounces.
+        let energy = 1. - v.z * (1. + v.z.recip()).ln();
+        assert!(value.abs_diff_eq(Vec3::splat(FRAC_1_PI / energy), 3e-4));
+        let pdf = metal.specular_pdf(Vec3::Z, v, l);
+        assert!((pdf - 0.5 * FRAC_1_PI / (1. + v.z)).abs() < 1e-6);
+
+        // A coat over a perfectly absorbing index-matched substrate
+        // isolates the same visibility term times dielectric Fresnel.
+        let coated = Material {
+            albedo: Vec3::ZERO,
+            base_ior: 1.,
+            clearcoat: 1.,
+            coat_roughness: 1.,
+            coat_ior: 1.5,
+            ..Default::default()
+        };
+        let f = crate::shading::fresnel(v.z, coated.coat_ior.recip()).0;
+        assert!(
+            coated
+                .brdf(Vec3::Z, v, l)
+                .abs_diff_eq(Vec3::splat(FRAC_1_PI * f), 1e-6)
         );
     }
 

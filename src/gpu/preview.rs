@@ -81,6 +81,7 @@ impl Assets {
                 entry.insert((Arc::downgrade(mesh), offset));
             }
         }
+        atlas.ggx_energy()?;
         Ok((assets, atlas.data))
     }
 }
@@ -150,6 +151,7 @@ pub(super) fn prepare<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const ENERGY_BYTES: usize = crate::shading::energy::TABLE.len();
     use crate::{
         Material,
         shading::Iridescence,
@@ -194,7 +196,7 @@ mod tests {
 
         let mut scene = Scene::default();
         scene.push(inst.clone());
-        let (assets, data) = Assets::pack(&scene, 1024).unwrap();
+        let (assets, data) = Assets::pack(&scene, ENERGY_BYTES + 1024).unwrap();
         let record = assets.sets[&key(inst.textures.as_ref().unwrap())].1 as usize;
         assert_eq!(data[record + 3], 0); // no implicit transmission map
         assert_eq!(&data[record + 6..record + 8], samplers);
@@ -204,7 +206,7 @@ mod tests {
         });
         scene.push(inst.clone());
         assert!(assets.matches(&scene));
-        assert_eq!(Assets::pack(&scene, 1024).unwrap().1, data);
+        assert_eq!(Assets::pack(&scene, ENERGY_BYTES + 1024).unwrap().1, data);
         assert_eq!(atlas.iridescence(&inst).unwrap(), 0);
     }
 
@@ -217,7 +219,9 @@ mod tests {
         let mut scene = Scene::default();
         let mut instance = Instance::new(mesh, Material::default());
         scene.push(instance.clone());
-        assert_eq!(Assets::pack(&scene, 4).unwrap().1, [0]);
+        let data = Assets::pack(&scene, ENERGY_BYTES + 4).unwrap().1;
+        assert_eq!(data[0], 1);
+        assert_eq!(data.len(), 1 + ENERGY_BYTES / 4);
 
         let map = TextureMap::new(Texture::from_rgba8(1, 1, vec![1, 2, 3, 4]).unwrap());
         instance = instance.with_textures(TextureSet {
@@ -228,9 +232,9 @@ mod tests {
         for _ in 0..1024 {
             scene.push(instance.clone());
         }
-        // A null word, one shared texel, two sampler descriptors, one set,
-        // and the stride plus three UV pairs.
-        let words = 1 + 1 + 20 + 8 + 7;
+        // The lighting table and its offset, one shared texel, two sampler
+        // descriptors, one set, and the stride plus three UV pairs.
+        let words = ENERGY_BYTES / 4 + 1 + 1 + 20 + 8 + 7;
         let (assets, data) = Assets::pack(&scene, words * 4).unwrap();
         assert_eq!(data.len(), words);
         assert_eq!(data[1], 0x04030201);

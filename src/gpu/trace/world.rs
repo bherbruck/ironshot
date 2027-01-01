@@ -277,6 +277,7 @@ impl World {
         let limit = device.limits().max_storage_buffer_binding_size as usize;
         let mut atlas = Atlas::new(limit);
         atlas.grids(volumes)?;
+        atlas.ggx_energy()?;
         let mut emission = emitters::Builder::new(scene);
         let max_triangles =
             device.limits().max_storage_buffer_binding_size as usize / size_of::<Triangle>();

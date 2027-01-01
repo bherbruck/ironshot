@@ -279,16 +279,15 @@ impl Player {
 
     pub fn pose(
         &mut self,
-        phase: f32,
+        phase: f64,
         aspect: f32,
         yaw: f32,
         pitch: f32,
         zoom: f32,
         ortho: bool,
     ) -> Result<(), JsValue> {
-        if ![phase, aspect, yaw, pitch, zoom]
-            .into_iter()
-            .all(f32::is_finite)
+        if !(phase as f32).is_finite()
+            || ![aspect, yaw, pitch, zoom].into_iter().all(f32::is_finite)
             || aspect <= 0.
             || zoom <= 0.
         {

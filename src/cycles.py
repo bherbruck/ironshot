@@ -106,6 +106,12 @@ def lighting(scene, j):
             light.spot_blend = 1 - math.cos(outer) / max(math.cos(inner), 1e-8)
     for panel in j["areas"]:
         area_light(panel)
+    if j["shadow_caustics"]:
+        # MNEE is a property of native lamps, including both faces of a
+        # two-sided area light. Mesh emitters have no corresponding switch.
+        for obj in scene.objects:
+            if obj.type == "LIGHT":
+                obj.data.cycles.is_caustics_light = True
 
 
 def area_light(panel):
@@ -208,6 +214,11 @@ def surfaces(j):
         m = j["materials"].get(key)
         if not m:
             continue
+        if j["shadow_caustics"]:
+            # Use the original material factor, since a transmission map can
+            # connect a texture to the Principled socket and hide its value.
+            obj.cycles.is_caustics_caster = m["caustics_caster"]
+            obj.cycles.is_caustics_receiver = not m["caustics_caster"]
         slot = obj.material_slots[0]
         mat = slot.material.copy()
         slot.link = "OBJECT"

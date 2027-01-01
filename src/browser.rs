@@ -47,7 +47,7 @@ impl Shot {
             world: false,
         }
     }
-    fn sample(&mut self, phase: f32, view: View) -> Camera {
+    fn sample(&mut self, phase: f64, view: View) -> Camera {
         let adjust = |mut camera: Camera| {
             if self.world {
                 camera = camera.orbit(view.yaw, view.pitch);
@@ -62,10 +62,10 @@ impl Shot {
         };
         let mut camera = match &self.source {
             Source::Bearing if self.world => {
-                demo::animate(&mut self.scene, phase);
+                demo::animate(&mut self.scene, phase as f32);
                 adjust(demo::camera(view.aspect))
             }
-            Source::Bearing => view::pose(&mut self.scene, true, phase, view),
+            Source::Bearing => view::pose(&mut self.scene, true, phase as f32, view),
             Source::Model => {
                 if let Some(index) = self.rig.camera {
                     adjust(self.rig.cameras[index].camera)
@@ -74,16 +74,18 @@ impl Shot {
                     let yaw = if self.framing.fixed {
                         0.
                     } else {
-                        std::f32::consts::TAU * phase
+                        std::f32::consts::TAU * phase as f32
                     };
                     adjust(Camera::fit(lo, hi, view.aspect).orbit(yaw, 0.))
                 } else {
-                    let rotation = if self.framing.fixed { 0. } else { phase };
+                    let rotation = if self.framing.fixed { 0. } else { phase as f32 };
                     view::pose(&mut self.original, false, rotation, view)
                 }
             }
             Source::Animated(clip, lo, hi) => {
-                let seconds = phase * clip.motion.duration();
+                // Preserve the browser's double precision until the final
+                // conversion to glTF seconds, including exact STEP keys.
+                let seconds = (phase * f64::from(clip.motion.duration())) as f32;
                 clip.motion.pose(&mut self.scene, seconds);
                 let camera = self
                     .rig
@@ -97,7 +99,7 @@ impl Shot {
                 adjust(camera)
             }
             Source::Planetary => {
-                planetary::animate(&mut self.scene, phase);
+                planetary::animate(&mut self.scene, phase as f32);
                 adjust(planetary::camera(view.aspect))
             }
         };

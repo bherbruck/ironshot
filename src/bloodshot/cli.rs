@@ -127,6 +127,9 @@ pub(crate) struct Job {
     /// Use Blender Cycles for 3D shots.
     #[arg(long)]
     cycles: bool,
+    /// Enable Cycles shadow caustics (MNEE) on lamps and glass parts.
+    #[arg(long, requires = "cycles", conflicts_with = "caustics")]
+    shadow_caustics: bool,
     /// Denoise path-traced 3D shots.
     #[arg(long)]
     denoise: bool,
@@ -577,6 +580,7 @@ impl Job {
         for (name, enabled) in [
             ("--gpu", self.gpu),
             ("--cycles", self.cycles),
+            ("--shadow-caustics", self.shadow_caustics),
             ("--denoise", self.denoise),
         ] {
             if enabled {

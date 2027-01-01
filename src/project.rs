@@ -370,10 +370,10 @@ impl Edit {
         let (width, height) = (target.width(), target.height());
         let frame = self.rate.sample_frame(index, time);
         let mut coverage = std::collections::BTreeMap::new();
-        let now = if self.frame_locked {
-            self.rate.time(index)
+        let (now, source_frame) = if self.frame_locked {
+            (self.rate.time(index), index as f64)
         } else {
-            time
+            (time, frame)
         };
         let status = self.timeline.composite_grouped(
             now,
@@ -385,7 +385,7 @@ impl Edit {
                 let result = match &mut self.sources[idx] {
                     Source::Scene(scene) => scene.render(
                         renderer,
-                        position,
+                        scene.phase(position, source_frame),
                         frame,
                         [width, height],
                         seed,
@@ -646,22 +646,50 @@ impl Source {
     }
 }
 
+impl Spec {
+    // Match FilmTimeline.phase in the viewer. Converting through nanosecond
+    // timestamps first can place a frame just before its glTF STEP key.
+    // Clip validation guarantees keys span the entire local frame range.
+    fn motion_phase(&self, source_frame: f64) -> f64 {
+        let length = f64::from(self.end - self.start);
+        let frame = (source_frame - f64::from(self.start)).clamp(0., length);
+        if self.keys.is_empty() {
+            return frame / length;
+        }
+        let next = self.keys.partition_point(|&(i, _)| f64::from(i) <= frame);
+        let (i, a) = self.keys[next - 1];
+        let Some(&(j, b)) = self.keys.get(next) else {
+            return a;
+        };
+        a + (b - a) * (frame - f64::from(i)) / f64::from(j - i)
+    }
+}
+
 impl SceneSource {
-    fn pose(&mut self, position: Duration, output_frame: f64, size: [u32; 2]) -> Result<Camera> {
-        let t = position.div_duration_f32(self.duration).clamp(0., 1.);
+    fn phase(&self, position: Duration, source_frame: f64) -> f64 {
+        if self.shot.motion.is_some() {
+            self.spec.motion_phase(source_frame)
+        } else {
+            f64::from(position.div_duration_f32(self.duration).clamp(0., 1.))
+        }
+    }
+
+    fn pose(&mut self, phase: f64, output_frame: f64, size: [u32; 2]) -> Result<Camera> {
+        let t = phase as f32;
         let interp = |[a, b]: [f32; 2]| a + (b - a) * t;
+        let mut camera = self.shot.base;
         if let Some(clip) = &self.shot.motion {
-            clip.try_pose(&mut self.shot.scene, t * clip.duration())?;
+            let seconds = super::clip_seconds(phase, clip.duration());
+            clip.try_pose(&mut self.shot.scene, seconds)?;
+            if let Some(index) = self.spec.gltf_camera {
+                camera = clip.camera_at(index, seconds)?;
+                camera.lens_radius = self.shot.base.lens_radius;
+                camera.focus_distance = self.shot.base.focus_distance;
+            }
         } else if matches!(self.spec.demo, Some(Demo::Planetary)) {
             ironshot::planetary::animate(&mut self.shot.scene, t);
         } else if self.spec.input.is_none() {
             demo::animate(&mut self.shot.scene, t);
-        }
-        let mut camera = self.shot.base;
-        if let (Some(index), Some(clip)) = (self.spec.gltf_camera, &self.shot.motion) {
-            camera = clip.camera_at(index, t * clip.duration())?;
-            camera.lens_radius = self.shot.base.lens_radius;
-            camera.focus_distance = self.shot.base.focus_distance;
         }
         if self.spec.turntable {
             camera = camera.orbit(std::f32::consts::TAU * t.rem_euclid(1.), 0.);
@@ -710,7 +738,7 @@ impl SceneSource {
     fn render(
         &mut self,
         renderer: &mut Backend,
-        position: Duration,
+        phase: f64,
         output_frame: f64,
         [w, h]: [u32; 2],
         seed: u32,
@@ -718,7 +746,7 @@ impl SceneSource {
     ) -> Result<Frame> {
         let mut frame = Frame::new(w, h)?;
         frame.enable_linear();
-        let camera = self.pose(position, output_frame, [w, h])?;
+        let camera = self.pose(phase, output_frame, [w, h])?;
         let scene = &self.shot.scene;
         scene.validate()?;
         renderer.render(
@@ -733,5 +761,26 @@ impl SceneSource {
             filter.spatial(&mut frame, scene, &camera)?
         }
         Ok(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gltf_step_timing_preserves_offset_reverse_hold_and_shutter_frames() {
+        let mut spec: Spec = serde_json::from_str(r#"{"start":37,"end":181,"clip":0}"#).unwrap();
+        let seconds = |spec: &Spec, frame| crate::clip_seconds(spec.motion_phase(frame), 6.);
+        for i in 0..144 {
+            assert_eq!(seconds(&spec, 37. + f64::from(i)), i as f32 / 24.);
+        }
+        spec.keys = vec![(0, 1.), (72, 0.), (90, 0.), (144, 1.)];
+        assert_eq!(seconds(&spec, 37.), 6.);
+        assert_eq!(seconds(&spec, 103.5), 11. / 24.);
+        assert_eq!(seconds(&spec, 109.), 0.);
+        assert_eq!(seconds(&spec, 126.75), 0.);
+        assert_eq!(seconds(&spec, 154.), 3.);
+        assert_eq!(seconds(&spec, 181.), 6.);
     }
 }

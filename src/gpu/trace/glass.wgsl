@@ -13,17 +13,6 @@ fn optical_maps(offset:u32,uv:vec2f)->vec2f {
     return vec2f(sample_map(atlas[offset],uv,false).x,thickness);
 }
 
-// Dielectric Fresnel reflectance for relative IOR = incident / transmitted.
-fn boundary(cos_in:f32,eta:f32)->f32 {
-    if eta==1. {return 0.;}
-    let sin2=eta*eta*(1.-cos_in*cos_in);
-    if sin2>=1. {return 1.;}
-    let cos_out=sqrt(1.-sin2);
-    let s=(eta*cos_in-cos_out)/(eta*cos_in+cos_out);
-    let p=(cos_in-eta*cos_out)/(cos_in+eta*cos_out);
-    return 0.5*(s*s+p*p);
-}
-
 // Sample the Henyey-Greenstein phase function. Sampling the actual phase
 // density cancels its weight. Absorption is integrated along each free flight.
 fn phase(forward:vec3f,g:f32)->vec3f {

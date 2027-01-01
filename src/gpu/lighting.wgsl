@@ -14,6 +14,17 @@ fn slope(roughness: f32) -> f32 {
     return max(roughness * roughness, 0.001);
 }
 
+// Dielectric Fresnel reflectance for relative IOR = incident / transmitted.
+fn boundary(cos_in:f32,eta:f32)->f32 {
+    if eta==1. {return 0.;}
+    let sin2=eta*eta*(1.-cos_in*cos_in);
+    if sin2>=1. {return 1.;}
+    let cos_out=sqrt(1.-sin2);
+    let s=(eta*cos_in-cos_out)/(eta*cos_in+cos_out);
+    let p=(cos_in-eta*cos_out)/(cos_in+eta*cos_out);
+    return 0.5*(s*s+p*p);
+}
+
 fn schlick_edge(cosine: f32) -> f32 {
     let x = 1.0 - saturate(cosine);
     return x * x * x * x * x;
@@ -23,16 +34,23 @@ fn coat_weight(m: Material, edge: f32) -> f32 {
     return m.surface.y * mix(dielectric(m.surface.w), 1.0, edge);
 }
 
-fn smith(cosine: f32, a2: f32) -> f32 {
+fn projected_length(cosine: f32, a2: f32) -> f32 {
     let c2 = cosine * cosine;
-    return 1.0 / (cosine + sqrt(c2 + a2 * (1.0 - c2)));
+    return sqrt(c2 + a2 * (1.0 - c2));
+}
+
+// Height-correlated Smith G2 divided by both projected cosines and four.
+fn joint_visibility(nv: f32, nl: f32, v: f32, l: f32) -> f32 {
+    return 0.5 / max(nl * v + nv * l, 1e-30);
 }
 
 fn gloss(nh: f32, nv: f32, nl: f32, alpha: f32) -> f32 {
     let h2 = nh * nh;
     let a2 = alpha * alpha;
     let k = alpha / ((1.0 - h2) + h2 * a2);
-    return INV_PI * (k * k) * smith(nv, a2) * smith(nl, a2);
+    let v = projected_length(nv, a2);
+    let l = projected_length(nl, a2);
+    return INV_PI * (k * k) * joint_visibility(nv, nl, v, l);
 }
 
 // Match shading::Iridescence and trace::ThinFilm. Each polarization
@@ -97,7 +115,28 @@ fn film_response(m: Material, layer: vec3f, cosine: f32, fresnel: vec3f,
     return FilmResponse(mix(fresnel, coated, layer.x), mix(diffuse, transmitted, layer.x));
 }
 
-fn brdf(m: Material, n: vec3f, v: vec3f, l: vec3f, f0: vec3f,
+// See shading/energy.rs. Columns 0..64 sample directional albedo,
+// and column 65 contains its hemispherical average at this roughness.
+fn energy_row(start: u32, column: u32, t: f32) -> vec2f {
+    let i = start + column;
+    let e = mix(bitcast<f32>(atlas[i]), bitcast<f32>(atlas[i + 1u]), t);
+    return vec2f(e, bitcast<f32>(atlas[start + 65u]));
+}
+
+fn metal_gain(m: Material, nv: f32, r: f32) -> vec3f {
+    if m.albedo.w == 0. || r == 0. { return vec3f(1.); }
+    let mu = saturate(nv);
+    let xy = 64. * vec2f(sqrt(mu / (mu + r*r*(1.-mu))), r);
+    let cell = min(vec2u(xy), vec2u(63u));
+    let t = xy - vec2f(cell);
+    let row = atlas[0] + 66u * cell.y;
+    let e = mix(energy_row(row,cell.x,t.x),energy_row(row+66u,cell.x,t.x),t.y);
+    let f = mix(min(m.albedo.rgb,vec3f(1.)), vec3f(1.), 1./21.);
+    let multiple = f * e.y / (vec3f(1.) - f * (1.-e.y));
+    return vec3f(1.) + multiple * (1./e.x - 1.);
+}
+
+fn brdf(m: Material, n: vec3f, v: vec3f, l: vec3f, gain: vec3f,
         transmission: f32, layer: vec3f) -> vec3f {
     let nv = dot(n, v);
     let nl = dot(n, l);
@@ -106,16 +145,18 @@ fn brdf(m: Material, n: vec3f, v: vec3f, l: vec3f, f0: vec3f,
     }
     let h = normalize(v + l);
     let nh = saturate(dot(n, h));
-    let edge = schlick_edge(dot(v, h));
-    let f = mix(f0, vec3f(1.0), edge);
-    let diffuse = (1.0 - dielectric(m.surface.x)) * (1.0 - edge) * m.albedo.rgb * ((1.0 - m.albedo.w) * INV_PI);
+    let vh = saturate(dot(v,h));
+    let reflection = boundary(vh, 1. / m.surface.x);
+    let metal = mix(m.albedo.rgb, vec3f(1.), schlick_edge(vh)) * gain;
+    let f = mix(vec3f(reflection), metal, m.albedo.w);
+    let diffuse = (1.0 - reflection) * m.albedo.rgb * ((1.0 - m.albedo.w) * INV_PI);
     let response = film_response(m, layer, dot(v, h), f, diffuse, INV_PI);
     let base = response.diffuse * (1. - transmission) + response.fresnel * gloss(nh, nv, nl, slope(m.emission.w));
     if m.surface.y <= 0.0 {
         return base;
     }
     let coat = gloss(nh, nv, nl, slope(m.surface.z));
-    return mix(base, vec3f(coat), coat_weight(m, edge));
+    return mix(base, vec3f(coat), m.surface.y * boundary(vh, 1. / m.surface.w));
 }
 
 // Widen softbox edges with material slope and compensate for peak brightness.
@@ -327,7 +368,7 @@ fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f, la
     var indirect = globals.ambient.rgb * m.albedo.rgb;
     // Match Lighting::terminal for a thin pane against the viewport background.
     if weight > 0.0 {
-        let reflection = mix(f, 1.0, schlick_edge(dot(n,v)));
+        let reflection = boundary(saturate(dot(n,v)), 1. / m.surface.x);
         var backdrop = mix(globals.background.rgb, globals.ambient.rgb, reflection);
         if film_active(layer) {
             let coated = film_dielectric(layer, dot(n, v), vec3f(m.surface.x), m.emission.w);
@@ -345,6 +386,7 @@ fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f, la
         indirect += reflected;
     }
     var rgb = m.emission.rgb + indirect;
+    let gain = metal_gain(m, dot(n,v), m.emission.w);
     for (var i = 0u; i < globals.counts.x; i++) {
         let light = lights[i];
         if light.direction.w > 0. {
@@ -356,7 +398,7 @@ fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f, la
                 let cosine = dot(n, card.dir);
                 if cosine <= 0. { continue; }
                 let radiance = light.radiance.rgb * card.gain;
-                rgb += brdf(m,n,v,card.dir,f0,transmission,layer) * radiance * (0.25 * cosine / card.pdf);
+                rgb += brdf(m,n,v,card.dir,gain,transmission,layer) * radiance * (0.25 * cosine / card.pdf);
             }
             continue;
         }
@@ -371,7 +413,7 @@ fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f, la
         }
         let cosine = dot(n, l);
         if cosine > 0.0 {
-            rgb += brdf(m, n, v, l, f0, transmission, layer) * intensity * cosine;
+            rgb += brdf(m, n, v, l, gain, transmission, layer) * intensity * cosine;
         }
     }
     return rgb;

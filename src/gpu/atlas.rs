@@ -35,6 +35,16 @@ impl Atlas {
         }
     }
 
+    // Word zero is never a sampler. Use it to locate the lighting table
+    // without disturbing the fixed volume header or adding a WebGPU binding.
+    pub fn ggx_energy(&mut self) -> Result<(), GpuError> {
+        let words = crate::shading::energy::TABLE.as_chunks::<4>().0;
+        self.data[0] = self.offset(words.len())?;
+        self.data
+            .extend(words.iter().copied().map(u32::from_le_bytes));
+        Ok(())
+    }
+
     pub fn offset(&self, additional: usize) -> Result<u32, GpuError> {
         if additional > self.limit.saturating_sub(self.data.len()) {
             return Err(GpuError::Limit("texture atlas"));

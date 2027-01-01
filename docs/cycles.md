@@ -19,6 +19,22 @@ For a Rust host enable the `cycles` feature, construct [Cycles](../src/cycles.rs
 
 The GLB and BLEND exports default to a single pose. The packed BLEND includes the camera, materials, lights and baked environment. The GLB contains geometry, surface data and source identifiers. To render an existing Blender scene with its own graph, use [native Blender input](blend.md). Differences in tangent orientation, light sampling, lens limits, scattering and color transforms can change the output. Saving directly from Blender uses its own display transform.
 
+## Shadow caustics
+
+Use `--shadow-caustics` to enable manifold next event estimation in Cycles. The switch works with `--cycles`, including project renders, and with static or animated Blender exports.
+
+```sh
+ironshot examples/lens.glb --clip 0 --gltf-camera 0 --at 0 --frames 144 \
+    --cycles --shadow-caustics --gpu --trace 64 --bounces 8 --denoise -o lens.exr
+ironshot examples/lens.glb --gltf-camera 0 --shadow-caustics -o lens.blend
+```
+
+Rust callers can set `cycles::Settings::shadow_caustics`. It defaults to false. For an imported scene the bridge marks parts with positive material transmission as casters and the other parts as receivers. It enables each Blender sun, point, spot and area lamp. HDR lighting and emissive meshes, including sheared area panels exported as geometry, have no lamp switch. For authored Blender inputs edit the flags in Blender. Ironshot leaves them intact.
+
+The [projection lens](compare/lens.md) demonstrates two Blender 4.2 limitations. The focused pattern with Shadow Caustics barely responds to changes in volume absorption. With the exported zero-angle sun it is also much fainter on CPU than on OptiX. To experiment on CPU, open the exported scene in Blender and set the Sun angle to 0.53° (0.0092 radians). This broadens shadows. The exporter preserves the original directional light by default.
+
+The independent CPU and GPU renderers use [photon mapping](caustics.md) with `--caustics COUNT`. Choose one method per render.
+
 ## Export animation
 
 Use `--bake-motion` to include object keyframes. The interactive viewer plays the first GLB animation. The packed Blender project includes an editable timeline and a fixed camera.

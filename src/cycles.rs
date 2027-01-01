@@ -8,6 +8,12 @@
 //! uses a camera-invisible mesh with the same angular falloff, which can need
 //! more samples than a native lamp for very narrow spreads.
 //!
+//! [Settings::shadow_caustics] enables Cycles' manifold next event estimation
+//! (MNEE) for refractive shadows in renders and saved Blender scenes. It
+//! applies to directional, point, spot and native area lamps. Environment
+//! lighting and emissive meshes, including sheared cards, remain ordinary
+//! emitters. Casters are selected per instance before texture modulation.
+//!
 //! ```no_run
 //! use ironshot::{cycles::Cycles, demo, Frame, Renderer};
 //! let scene = demo::scene()?;
@@ -38,6 +44,9 @@ pub struct Settings {
     pub denoise: bool,
     pub adaptive: bool,
     pub transparent: bool,
+    /// Enable Cycles shadow caustics. Instances with positive material
+    /// transmission cast caustics. Other instances receive them.
+    pub shadow_caustics: bool,
     pub seed: u32,
 }
 
@@ -51,6 +60,7 @@ impl Default for Settings {
             denoise: true,
             adaptive: false,
             transparent: false,
+            shadow_caustics: false,
             seed: 0,
         }
     }
@@ -256,6 +266,7 @@ fn describe(scene: &Scene, c: &Camera, size: [u32; 2], s: &Settings, save: bool)
             (
                 p.id.to_string(),
                 json!({
+                    "caustics_caster":m.transmission > 0.,
                     "anisotropy":m.anisotropy, "subsurface":m.subsurface,
                     "coat":m.clearcoat,"coat_roughness":m.coat_roughness,"coat_ior":m.coat_ior,
                     "absorption":m.absorption.to_array(),"scatter":m.scattering,"phase":m.phase_g,
@@ -265,6 +276,7 @@ fn describe(scene: &Scene, c: &Camera, size: [u32; 2], s: &Settings, save: bool)
         .collect::<serde_json::Map<_, _>>();
     json!({
         "size":size,"save":save,"gpu":s.gpu,"samples":s.samples,"bounces":s.bounces,
+        "shadow_caustics":s.shadow_caustics,
         "denoise":s.denoise,"adaptive":s.adaptive,"seed":s.seed & 0x7fff_ffff,
         "transparent":s.transparent, "eye":xyz(c.eye),"up":xyz(c.up),"forward":xyz(c.forward()),
         "near":c.near,"far":c.far,"ortho":ortho,"extent":extent,"radius":c.lens_radius,
@@ -369,6 +381,38 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     use crate::shading::AreaLight;
+
+    #[test]
+    fn shadow_caustics_are_opt_in_and_follow_each_instance_material() {
+        use crate::{Instance, Material, geometry};
+
+        let mut scene = Scene::default();
+        let mesh = std::sync::Arc::new(geometry::cuboid(Vec3::ONE).unwrap());
+        let glass = scene.push(Instance::new(
+            mesh.clone(),
+            Material {
+                transmission: 0.25,
+                ..Material::glass()
+            },
+        ));
+        let solid = scene.push(Instance::new(mesh.clone(), Material::default()));
+        let mut hidden = Instance::new(mesh, Material::glass());
+        hidden.visible = false;
+        scene.push(hidden);
+        let camera = Camera::default();
+        let mut settings = Settings::default();
+        let ordinary = describe(&scene, &camera, [32, 24], &settings, false);
+        assert_eq!(ordinary["shadow_caustics"], false);
+        settings.shadow_caustics = true;
+        for save in [false, true] {
+            let job = describe(&scene, &camera, [32, 24], &settings, save);
+            assert_eq!(job["shadow_caustics"], true);
+            let parts = job["materials"].as_object().unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(parts[&glass.to_string()]["caustics_caster"], true);
+            assert_eq!(parts[&solid.to_string()]["caustics_caster"], false);
+        }
+    }
 
     #[test]
     fn area_job_converts_world_basis_without_losing_skew() {

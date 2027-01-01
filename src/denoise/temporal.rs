@@ -20,6 +20,7 @@ fn same_lights(a: &Lighting, b: &Lighting) -> bool {
         && a.background == b.background
         && a.studio == b.studio
         && a.lights == b.lights
+        && a.punctual == b.punctual
         && a.areas == b.areas
 }
 

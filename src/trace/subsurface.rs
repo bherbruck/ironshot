@@ -35,12 +35,9 @@ fn pigment(reflectance: Vec3, g: f32) -> Vec3 {
 /// Fraction of incident energy routed below the dielectric surface.
 /// Keep the local GGX and clearcoat lobes at the original vertex.
 pub(super) fn share(material: &Material, cosine: f32) -> f32 {
-    let transmit = |ior: f32| {
-        let f0 = ((ior - 1.0) / (ior + 1.0)).powi(2);
-        (1.0 - f0) * (1.0 - (1.0 - cosine.clamp(0.0, 1.0)).powi(5))
-    };
-    let coat = 1.0 - material.clearcoat * (1.0 - transmit(material.coat_ior));
-    coat * transmit(material.base_ior) * (1.0 - material.metallic) * material.subsurface
+    let reflect = |ior: f32| crate::shading::fresnel(cosine.clamp(0.0, 1.0), ior.recip()).0;
+    let coat = 1.0 - material.clearcoat * reflect(material.coat_ior);
+    coat * (1.0 - reflect(material.base_ior)) * (1.0 - material.metallic) * material.subsurface
 }
 
 impl PreparedScene<'_> {

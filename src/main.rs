@@ -213,6 +213,12 @@ struct Args {
     /// Use local Blender Cycles (set IRONSHOT_BLENDER if blender is not on PATH).
     #[arg(long, conflicts_with = "bevel")]
     cycles: bool,
+    /// Enable Cycles shadow caustics (MNEE) on lamps and glass parts.
+    ///
+    /// Use with --cycles or .blend output. Transmissive parts cast caustics
+    /// on the other parts. Mesh emitters and HDR environments are excluded.
+    #[arg(long, conflicts_with = "caustics")]
+    shadow_caustics: bool,
     /// Trace this many paths per pixel. Zero selects rasterization.
     #[arg(long, default_value_t = 0)]
     trace: u32,
@@ -333,6 +339,7 @@ fn cycles_renderer(args: &Args) -> Cycles {
         denoise: args.denoise,
         adaptive: args.adaptive,
         transparent: args.transparent,
+        shadow_caustics: args.shadow_caustics,
         ..Settings::default()
     })
 }
@@ -581,14 +588,29 @@ struct VariantRig {
 }
 
 impl VariantRig {
-    fn sample(&mut self, motion: Option<&import::Motion>, phase: f32) -> Result<()> {
+    fn sample(&mut self, motion: Option<&import::Motion>, phase: f64) -> Result<()> {
         if let Some(motion) = motion {
+            let seconds = clip_seconds(phase, motion.duration());
             for (i, lens) in self.cameras.iter_mut().enumerate() {
-                lens.camera = motion.camera_at(i, phase * motion.duration())?;
+                lens.camera = motion.camera_at(i, seconds)?;
             }
         }
         Ok(())
     }
+}
+
+// Frame boundaries are floored to whole nanoseconds. Anchor to the exact
+// frame number so the first frame of each loop cannot round down to its
+// predecessor. Only the shutter offset depends on the timestamp.
+fn loop_phase(rate: FrameRate, frames: u32, index: u64, time: Duration) -> f64 {
+    let period = f64::from(frames);
+    rate.sample_frame(index, time).rem_euclid(period) / period
+}
+
+// Rounding normalized time to f32 before scaling can move a STEP key one
+// ULP into the previous pose. Round once in the clip's own time units.
+fn clip_seconds(phase: f64, duration: f32) -> f32 {
+    (phase * f64::from(duration)) as f32
 }
 
 fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
@@ -933,6 +955,16 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
     let save_blend = ext.eq_ignore_ascii_case("blend");
     let save_glb = ext.eq_ignore_ascii_case("glb");
     let wav = ext.eq_ignore_ascii_case("wav");
+    if args.shadow_caustics {
+        ensure!(
+            !(save_glb || wav),
+            "--shadow-caustics requires rendered output or .blend output"
+        );
+        ensure!(
+            args.cycles || save_blend,
+            "--shadow-caustics requires --cycles or .blend output"
+        );
+    }
     ensure!(
         args.guide.is_none() || !(save_blend || save_glb || wav),
         "--guide requires rendered output"
@@ -1080,7 +1112,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         );
     }
     let rate = args.rate()?;
-    let period = f64::from(args.frames) / rate.as_f64();
+    let phase_at = |index, time| loop_phase(rate, args.frames, index, time);
     let shutter = Shutter::new(args.shutter, shutter_degrees, ShutterKernel::Box)?;
     let Shot {
         mut rig,
@@ -1093,10 +1125,9 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
     let materials = args
         .multilayer
         .then(|| ironshot::trace::passes::MaterialIds::from_scene(&scene));
-    let pose = |scene: &mut Scene, time: Duration| -> Result<Camera> {
-        let phase = (time.as_secs_f64() / period).fract() as f32;
+    let pose = |scene: &mut Scene, phase: f64| -> Result<Camera> {
         if let Some(clip) = &motion {
-            let seconds = phase * clip.duration();
+            let seconds = clip_seconds(phase, clip.duration());
             clip.try_pose(scene, seconds)?;
             if let Some(index) = args.gltf_camera {
                 let mut lens = clip.camera_at(index, seconds)?;
@@ -1108,9 +1139,9 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         } else if args.gltf_camera.is_some() {
             Ok(base)
         } else if args.input.is_some() {
-            Ok(base.orbit(TAU * phase, 0.))
+            Ok(base.orbit(TAU * phase as f32, 0.))
         } else {
-            demo::animate(scene, phase);
+            demo::animate(scene, phase as f32);
             Ok(base)
         }
     };
@@ -1130,7 +1161,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
                     && (args.frames as usize).saturating_mul(scene.instances.len()) <= 8_000_000,
                 "use at least two frames and at most eight million part poses"
             );
-            let camera = pose(&mut scene, Duration::ZERO)?;
+            let camera = pose(&mut scene, 0.)?;
             if orbit {
                 let rig = rig.get_or_insert_with(|| VariantRig {
                     variants: Vec::new(),
@@ -1152,18 +1183,18 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
                 ironshot::export::TransformClip::new(&scene, args.fps)?
             };
             for i in 1..=args.frames {
-                let t = i as f32 / args.frames as f32;
+                let t = f64::from(i) / f64::from(args.frames);
                 if let Some(motion) = &motion {
-                    motion.try_pose(&mut scene, t * motion.duration())?;
+                    motion.try_pose(&mut scene, clip_seconds(t, motion.duration()))?;
                 } else if orbit {
                     // Write a duplicate of the first key to close the loop exactly.
                     if let Some(rig) = &mut rig {
-                        rig.cameras[0].camera = camera.orbit(TAU * t.fract(), 0.);
+                        rig.cameras[0].camera = camera.orbit(TAU * t.fract() as f32, 0.);
                     }
                 } else {
                     // Keep the half-turn of the cage instead of jumping to
                     // the equivalent permutation of parts at the loop seam.
-                    demo::animate(&mut scene, t.min(1f32.next_down()));
+                    demo::animate(&mut scene, (t as f32).min(1f32.next_down()));
                 }
                 if let Some(rig) = &mut rig {
                     rig.sample(motion.as_ref(), t)?;
@@ -1185,8 +1216,9 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
             }
             return Ok(());
         }
-        let time = rate.time(u64::from(args.at));
-        let camera = pose(&mut scene, time)?;
+        let index = u64::from(args.at);
+        let phase = phase_at(index, rate.time(index));
+        let camera = pose(&mut scene, phase)?;
         if save_blend {
             cycles_renderer(&args).save_blend(
                 &scene,
@@ -1196,10 +1228,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
             )?;
         } else {
             let bytes = if let Some(mut rig) = rig {
-                rig.sample(
-                    motion.as_ref(),
-                    (time.as_secs_f64() / period).fract() as f32,
-                )?;
+                rig.sample(motion.as_ref(), phase)?;
                 ironshot::export::glb_with_variants(&scene, Some(&rig.cameras), &rig.variants)?
             } else {
                 ironshot::export::glb(&scene)?
@@ -1296,7 +1325,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
             if let Some(edit) = &mut project {
                 return edit.render(&mut renderer, time, index, target, seed);
             }
-            let cam = pose(&mut scene, time)?;
+            let cam = pose(&mut scene, phase_at(index, time))?;
             if motion.is_some() {
                 scene.validate()?;
             }
@@ -1341,7 +1370,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
                 .nth(usize::from(args.shutter) / 2)
                 .unwrap()
                 .0;
-            let cam = pose(&mut scene, center)?;
+            let cam = pose(&mut scene, phase_at(index, center))?;
             if args.temporal {
                 denoiser.temporal(&mut frame, &scene, &cam)?;
             } else {
@@ -1386,19 +1415,19 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         }
         if let Some(materials) = &materials {
             use ironshot::trace::passes::View;
-            let mut at = |time| -> Result<_> {
-                let camera = pose(&mut scene, time)?;
+            let mut at = |index, time| -> Result<_> {
+                let camera = pose(&mut scene, phase_at(index, time))?;
                 Ok((scene.clone(), camera))
             };
             // The loop supplies both neighbors without reading earlier frames.
             let prev = index.checked_sub(1).unwrap_or(u64::from(args.frames - 1));
-            let before = at(rate.time(prev))?;
-            let after = at(rate.time(index + 1))?;
-            let center = at(rate.time(index))?;
+            let before = at(prev, rate.time(prev))?;
+            let after = at(index + 1, rate.time(index + 1))?;
+            let center = at(index, rate.time(index))?;
             let mut taps = Vec::new();
             if args.shutter > 1 {
                 for (time, weight) in shutter.samples(rate, index) {
-                    taps.push((at(time)?, weight));
+                    taps.push((at(index, time)?, weight));
                 }
             }
             let views = taps
@@ -1451,4 +1480,38 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         f64::from(count) / seconds
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn loop_seam_preserves_the_exact_frame_and_subframe_offsets() {
+        for rate in [
+            FrameRate::new(24, 1).unwrap(),
+            FrameRate::new(30_000, 1_001).unwrap(),
+        ] {
+            let shutter = Shutter::new(3, 360, ShutterKernel::Box).unwrap();
+            for index in [100, 200, 4_000_000_000] {
+                let phases: Vec<_> = shutter
+                    .samples(rate, index)
+                    .map(|(time, _)| loop_phase(rate, 100, index, time))
+                    .collect();
+                assert_eq!(phases[1], 0.);
+                assert!((phases[0] - (1. - 1. / 300.)).abs() < 1e-8);
+                assert!((phases[2] - 1. / 300.).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn step_keys_at_24_fps_land_on_the_same_float_as_the_source() {
+        let rate = FrameRate::new(24, 1).unwrap();
+        for index in 0..288 {
+            let phase = loop_phase(rate, 144, index, rate.time(index));
+            let key = (index % 144) as f32 / 24.;
+            assert_eq!(clip_seconds(phase, 6.), key);
+        }
+    }
 }

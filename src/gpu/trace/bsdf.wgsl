@@ -2,7 +2,7 @@
 // Compute distribution and pdf from the same projected half-vector so tiny
 // slope values on polished surfaces survive f32 rounding.
 struct Lobe {
-    basis: mat3x3f, view: vec3f, slopes: vec2f, f0: vec3f,
+    basis: mat3x3f, view: vec3f, slopes: vec2f, gain: vec3f,
     specular: f32, coat: f32, coat_slope: f32,
 }
 struct Evaluation { value: vec3f, pdf: f32 }
@@ -35,18 +35,32 @@ fn lobe(m:Material,n:vec3f,view:vec3f,f0:vec3f,min_slope:f32)->Lobe {
     let slopes = select(stretch,stretch.yx,m.axis.w<0.);
     let specular = clamp(max(m.albedo.w,peak(f0)),0.2,1.);
     let coat = m.surface.y*0.25;
-    return Lobe(basis,transpose(basis)*view,slopes,f0,specular,coat,max(min_slope,slope(m.surface.z)));
+    let gain = metal_gain(m, dot(n,view), sqrt(max(alpha,min_slope)));
+    return Lobe(basis,transpose(basis)*view,slopes,gain,specular,coat,max(min_slope,slope(m.surface.z)));
+}
+
+fn stretched_length(dir:vec3f,alpha:vec2f)->f32 {
+    let v=dir.xy * alpha;
+    return sqrt(dot(v,v)+dir.z*dir.z);
 }
 
 fn visibility(dir:vec3f,alpha:vec2f)->f32 {
-    let v=dir.xy * alpha;
-    return 1./(dir.z+sqrt(dot(v,v)+dir.z*dir.z));
+    return 1./(dir.z+stretched_length(dir,alpha));
 }
 
 fn distribution(h:vec3f,alpha:vec2f)->f32 {
     let p=h.xy/alpha;
     let d=dot(p,p)+h.z*h.z;
     return INV_PI/(alpha.x*alpha.y*d*d);
+}
+
+// The BRDF uses correlated masking and shadowing. Sampling a visible
+// normal only conditions on the view, so its PDF uses one-sided G1.
+fn reflection_kernel(h:vec3f,v:vec3f,l:vec3f,alpha:vec2f)->vec2f {
+    let d=distribution(h,alpha);
+    let pv=stretched_length(v,alpha);
+    let pl=stretched_length(l,alpha);
+    return vec2f(d*joint_visibility(v.z,l.z,pv,pl),0.5*d/(v.z+pv));
 }
 
 fn evaluate(m:Material,b:Lobe,l:vec3f)->Evaluation {
@@ -65,9 +79,10 @@ fn evaluate(m:Material,b:Lobe,l:vec3f)->Evaluation {
         let pdf=0.5*plain*distribution(h,b.slopes)*visibility(v,b.slopes);
         return Evaluation(vec3f(2.*pdf*visibility(l,b.slopes)),pdf);
     }
-    let edge=schlick_edge(vh);
-    var fresnel=mix(b.f0,vec3f(1.),edge);
-    var diffuse=(1.-dielectric(m.surface.x))*(1.-edge)*m.albedo.rgb*((1.-m.albedo.w)*INV_PI);
+    let reflection=boundary(vh,1./m.surface.x);
+    let metal=mix(m.albedo.rgb,vec3f(1.),schlick_edge(vh))*b.gain;
+    var fresnel=mix(vec3f(reflection),metal,m.albedo.w);
+    var diffuse=(1.-reflection)*m.albedo.rgb*((1.-m.albedo.w)*INV_PI);
     // @film let response=film_response(m,base_film,vh,fresnel,diffuse,INV_PI);
     // @film fresnel=response.fresnel;
     // @film diffuse=response.diffuse;
@@ -77,15 +92,15 @@ fn evaluate(m:Material,b:Lobe,l:vec3f)->Evaluation {
         let factor=1.25*(back*(1./max(l.z+v.z,1e-6)-0.5)+0.5);
         diffuse *= mix(1.,factor,m.medium.x);
     }
-    let pdf_factor=distribution(h,b.slopes)*visibility(v,b.slopes);
-    var value=diffuse+fresnel*pdf_factor*visibility(l,b.slopes);
-    var pdf=mix(l.z*INV_PI,0.5*pdf_factor,b.specular);
+    let base=reflection_kernel(h,v,l,b.slopes);
+    var value=diffuse+fresnel*base.x;
+    var pdf=mix(l.z*INV_PI,base.y,b.specular);
     if b.coat>0. {
-        let alpha=vec2f(b.coat_slope);
-        let term=distribution(h,alpha)*visibility(v,alpha);
-        value=mix(value,vec3f(term*visibility(l,alpha)),coat_weight(m,edge));
-        // @capture diffuse*=1.-coat_weight(m,edge);
-        pdf=mix(pdf,0.5*term,b.coat);
+        let coat=reflection_kernel(h,v,l,vec2f(b.coat_slope));
+        let weight=m.surface.y*boundary(vh,1./m.surface.w);
+        value=mix(value,vec3f(coat.x),weight);
+        // @capture diffuse*=1.-weight;
+        pdf=mix(pdf,coat.y,b.coat);
     }
     // A first surface shares direct samples and the chosen continuation
     // between the diffuse and glossy passes by their actual RGB response.
