@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Focus · Motion comparison · Ironshot</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--hot:#ff744e;--ice:#72d9dc;--line:#293442;--dim:#abb8c8;--panel:#131b26}
+body{margin:0;background:#0c111a;color:#f4f6fa;font:14px/1.4 system-ui,sans-serif}
+main{max-width:1300px;margin:auto;padding:20px clamp(14px,3vw,40px)}
+header,nav,footer,.line,.row,.legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header,footer,.line{justify-content:space-between}
+header{padding-bottom:14px;border-bottom:1px solid var(--line)}
+h1{font-size:clamp(24px,3vw,36px);letter-spacing:-.035em;margin:0}
+a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
+strong{letter-spacing:-.02em;font-size:18px}
+strong i{display:inline-block;width:17px;height:17px;vertical-align:-2px;border:5px solid var(--hot);transform:rotate(30deg);margin-right:11px}
+nav,small,footer,p,.legend{font-size:13px;color:var(--dim)}
+.line{margin:16px 0}
+button,a.btn{border:1px solid #384557;border-radius:6px;background:var(--panel);color:inherit;font:inherit;padding:8px 12px;cursor:pointer}
+button:hover,a.btn:hover{background:#233046;text-decoration:none}
+button[aria-pressed=true]{border-color:var(--hot);color:var(--hot)}
+.row{gap:7px}
+section{display:grid;grid-template-columns:minmax(0,1fr) 242px;gap:18px}
+figure{margin:0;position:relative;overflow:hidden;background:#040b17;border-radius:10px;aspect-ratio:16/9;user-select:none;touch-action:pan-y}
+#images,#images img,#split,#chart input,#chart svg{position:absolute;inset:0;display:block;width:100%;height:100%;margin:0}
+#images{isolation:isolate}
+#images img:last-child{clip-path:inset(0 calc(100% - var(--pos)) 0 0)}
+.diff #images{filter:brightness(8)}
+.diff #images img:last-child{mix-blend-mode:difference;clip-path:none}
+#split,#chart input{opacity:0;cursor:ew-resize;z-index:2}
+#bar{position:absolute;left:var(--pos);border-left:2px solid #fff;top:0;bottom:0;pointer-events:none}
+#bar:after{content:"↔";color:#111;background:white;position:absolute;top:50%;transform:translate(-50%,-50%);padding:7px;border-radius:50%}
+figure b,#loading{position:absolute;top:12px;left:12px;background:#0a101cdd;padding:5px 9px;border:1px solid #374252;border-radius:6px;font-size:12px}
+figure b:last-of-type{right:12px;left:auto}
+#loading{top:auto;bottom:12px}
+.diff b,.diff #bar,[hidden]{display:none!important}
+aside{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:16px;display:flex;flex-direction:column;justify-content:space-around;gap:10px}
+output,.num,#count{font:600 18px ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.num{font-size:25px;letter-spacing:-.04em;display:block}
+aside div{display:grid;gap:2px}aside a{color:#cddcee;font-size:13px}
+aside div:nth-child(1) .num,.hot{color:var(--hot)}
+aside div:nth-child(2) .num,.ice{color:var(--ice)}
+#chart{height:98px;position:relative;background:var(--panel);border-radius:6px;overflow:hidden;border-bottom:1px solid var(--line)}
+#chart:focus-within,figure:focus-within{outline:2px solid var(--ice)}
+#cursor{position:absolute;top:0;bottom:0;border-left:2px solid white}
+footer{border-top:1px solid var(--line);padding-top:14px}
+@media(max-width:850px){section{grid-template-columns:1fr;gap:10px}aside{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px}.num{font-size:20px}nav{gap:10px}.line{margin:12px 0}.legend{gap:10px}#chart{height:72px}}
+</style>
+<main>
+<header><a href="../../#focus"><strong><i></i>Ironshot</strong></a>
+<nav><a href="../#focus/query">Still comparison</a><a href="../focus.mp4">Watch loop ↗</a><a href="https://github.com/bherbruck/ironshot/blob/main/docs/compare/focus.md">Method ↗</a></nav></header>
+<div class="line"><div><h1>Focus in motion</h1><small>960 × 540 · 24 fps · 64 samples · 8 bounces</small></div>
+<div class="row"><button id="diff" aria-pressed="false">Difference ×8</button><button id="peak">Worst frame</button><button id="step">Largest change error</button></div></div>
+<section>
+<figure style="--pos:50%">
+<div id="images"></div><b>Ironshot · Vulkan</b><b>Cycles · OptiX</b>
+<div id="bar"></div><input id="split" aria-label="Image divider" type="range" value="50">
+<span id="loading" role="status">Loading PNGs…</span>
+</figure>
+<aside>
+<div><small>Mean RGB error</small><span class="num" id="mean">…</span></div>
+<div><small>Change error <span id="from"></span></small><span class="num" id="temporal">…</span></div>
+<div><small>Peak channel error</small><span id="worst"></span></div>
+<div><small>Block SSIM</small><output id="ssim"></output></div>
+<div><a id="a">Ironshot PNG ↗</a><a id="b">Cycles PNG ↗</a></div>
+</aside>
+</section>
+<div class="line">
+<div class="row"><button id="prev" aria-label="Previous frame">←</button><button id="next" aria-label="Next frame">→</button>
+<output for="frame" id="count">…</output></div>
+<div class="legend"><span class="hot">━ RGB error</span><span class="ice">━ Change error</span><span>0 – 1.4 levels</span></div>
+</div>
+<div id="chart"><svg viewBox="0 0 950 140" preserveAspectRatio="none" aria-hidden="true"></svg><div id="cursor"></div><input type="range" min="0" max="95" id="frame" aria-label="Animation frame"></div>
+<p>Drag across the graph to inspect a frame, then drag the divider to compare original PNGs. Change error compares signed RGB changes from the previous frame, including the loop into frame 0.</p>
+<footer><span>96 poses · Mean RGB error 0.888 / 255 · Mean change error 0.925</span><a href="../focus-frames.csv">Frame data CSV ↓</a></footer>
+</main>
+<script>
+const frames=[[0.99690586,0.55637088,126,324,218,0.99160363],[0.99330183,0.55638439,127,324,218,0.99168817],[0.99693994,0.55331147,126,324,218,0.99138679],[0.99750386,0.55985918,127,324,218,0.99162355],[0.99990291,0.62230517,126,324,218,0.99149335],[1.00253408,0.80836291,112,493,152,0.99146551],[1.00206469,0.97650463,121,619,142,0.99111967],[0.99914931,1.07092207,110,493,152,0.99139264],[0.99106031,1.12478266,113,650,290,0.99186341],[0.99272569,1.16762603,112,493,152,0.99172267],[1.00176569,1.20608732,112,342,229,0.99135837],[0.99993441,1.22669496,114,493,152,0.99156743],[0.998134,1.25211163,125,353,234,0.99159769],[1.0026196,1.25469522,114,493,152,0.99168863],[1.00799254,1.26689558,110,493,152,0.99158894],[1.00524177,1.27182742,119,339,488,0.99169037],[1.00956083,1.27603202,114,621,336,0.99170109],[1.00670332,1.2789892,113,493,152,0.99179862],[1.00662744,1.27635159,140,585,304,0.99207753],[1.00452353,1.27470165,113,659,194,0.99182609],[1.00044174,1.27348637,106,534,155,0.99193221],[0.97906057,1.25781379,102,493,152,0.99194628],[0.96298675,1.23104038,133,577,376,0.99244444],[0.9488741,1.2147608,115,506,138,0.99224441],[0.94482832,1.19854167,122,400,476,0.99207357],[0.9382446,1.1905652,117,504,306,0.99209192],[0.93359375,1.17282986,113,598,223,0.99192341],[0.92435764,1.15575746,92,501,372,0.99186114],[0.91282086,1.13283693,112,431,470,0.99145949],[0.90289095,1.10908629,114,586,277,0.99118862],[0.90047968,1.07612269,107,501,428,0.99071235],[0.88796103,1.05415702,121,572,286,0.99055745],[0.86414609,1.03330568,105,557,205,0.99113656],[0.83244277,0.99358732,114,417,263,0.9913088],[0.78548483,0.92344329,116,531,432,0.99241622],[0.755634,0.86466564,109,421,331,0.99298422],[0.73766139,0.81792374,120,448,388,0.99344225],[0.72133423,0.7796322,91,521,231,0.99421613],[0.71549383,0.74740033,107,454,422,0.99431089],[0.70464185,0.70672132,96,512,446,0.99435924],[0.69619856,0.67238362,105,541,449,0.99459291],[0.68545975,0.62335712,92,506,199,0.9942644],[0.68060057,0.5468062,98,519,316,0.9944297],[0.67867927,0.4125553,130,505,239,0.99441743],[0.67783629,0.27434092,110,510,306,0.99470127],[0.67552469,0.23552019,129,524,207,0.99485841],[0.67392425,0.23327353,108,510,289,0.99486776],[0.67552662,0.23284336,124,530,210,0.99471647],[0.67599794,0.23202482,106,494,240,0.99479692],[0.67689943,0.23056327,101,451,452,0.99474048],[0.6756893,0.23305941,102,451,452,0.9947836],[0.67775913,0.2301794,130,537,218,0.99450508],[0.67798161,0.23628601,128,493,211,0.99437738],[0.67723894,0.2750135,119,509,273,0.99448069],[0.67871849,0.4131938,117,512,318,0.9944345],[0.68440265,0.54480581,104,522,286,0.9944756],[0.69761896,0.62451389,107,541,449,0.99451548],[0.70391911,0.67278807,124,437,406,0.99469008],[0.72094136,0.70552405,90,511,444,0.99440102],[0.72473508,0.74685185,117,558,245,0.99416438],[0.73255594,0.77555234,129,542,302,0.99385009],[0.75817323,0.80823431,98,485,435,0.99287167],[0.78273534,0.85927276,116,531,432,0.99253196],[0.82249807,0.90725887,121,541,198,0.99151116],[0.85878729,0.98108989,107,437,339,0.99130256],[0.884366,1.02193158,108,559,192,0.99068487],[0.89285494,1.04770833,108,576,199,0.99080086],[0.90474987,1.0737545,110,443,468,0.99110695],[0.91172775,1.11086163,115,430,397,0.9913135],[0.92228266,1.12921361,110,450,353,0.99175004],[0.93365355,1.15450874,112,463,134,0.99196302],[0.94146541,1.17680491,108,463,134,0.99206417],[0.94313014,1.18656057,122,400,476,0.9922147],[0.95478266,1.20370628,115,506,138,0.99233025],[0.96559092,1.21484761,98,493,152,0.99215659],[0.98097544,1.23362269,102,493,152,0.99193353],[0.99604681,1.2543062,104,534,155,0.9920984],[1.00174318,1.26557034,110,493,152,0.99215801],[1.00591757,1.27665252,106,599,334,0.99189072],[1.00202996,1.27883873,112,493,152,0.99186372],[1.00495499,1.27389339,106,493,152,0.9919151],[1.00248457,1.27574331,119,339,488,0.99188613],[1.01066165,1.27045075,112,493,152,0.99174426],[1.00287487,1.26818287,123,646,334,0.991624],[1.00177791,1.25600566,124,353,234,0.99138429],[1.00095486,1.25175412,113,493,152,0.99145777],[1.00216885,1.22644547,115,493,152,0.9912147],[0.99805684,1.20227559,115,493,152,0.99161452],[0.99606803,1.17421489,107,493,152,0.99148032],[0.99797068,1.12692966,120,546,381,0.99136845],[0.99599601,1.0651704,120,619,142,0.99149606],[1.00023791,0.97491705,115,493,152,0.99168125],[0.99485661,0.80765882,126,324,218,0.99150987],[0.99625772,0.62185121,127,324,218,0.99160574],[0.99529835,0.55705633,126,324,218,0.99161823],[0.99286908,0.55251029,126,324,218,0.99169]];
+const $=id=>document.getElementById(id);
+const figure=document.querySelector("figure");
+const graph=document.querySelector("svg");
+for(const [column,color] of [[0,"#ff744e"],[1,"#72d9dc"]]){
+ const line=document.createElementNS(graph.namespaceURI,"polyline");
+ line.setAttribute("points",frames.map((row,i)=>[10*i,140-row[column]*100].join(",")).join(" "));
+ line.setAttribute("fill","none");line.setAttribute("stroke",color);
+ line.setAttribute("stroke-width","2");line.setAttribute("vector-effect","non-scaling-stroke");graph.append(line);
+}
+let ticket=0;
+async function load(id){
+ const round=++ticket;
+ const file="f"+String(id).padStart(6,"0")+".png";
+ const images=["cycles","query"].map(folder=>{
+   const img=new Image();img.src=folder+"/"+file;img.alt=folder+" frame "+id;return img;
+ });
+ $("loading").hidden=false;$("loading").textContent="Loading frame "+id+"…";
+ try{await Promise.all(images.map(i=>i.decode()))}
+ catch{if(round===ticket)$("loading").textContent="Could not open frame "+id+". Select the frame to retry.";return}
+ if(round!==ticket)return;
+ $("images").replaceChildren(...images);
+ $("loading").hidden=true;
+ const [mean,change,peak,x,y,ssim]=frames[id];
+ $("mean").textContent=mean.toFixed(3);$("temporal").textContent=change.toFixed(3);
+ $("from").textContent="· "+(id+95)%96+" → "+id;
+ $("worst").textContent=peak+" at ("+x+", "+y+")";$("ssim").textContent=ssim.toFixed(5);
+ $("a").href=images[1].src;$("b").href=images[0].src;
+ $("count").textContent="Frame "+String(id).padStart(2,"0")+" / 95";
+ $("cursor").style.left=(id/95*100)+"%";
+}
+function show(id){
+ id=(id+96)%96;
+ $("frame").value=id;
+ history.replaceState(null,"","#"+id);
+ load(id);
+}
+$("split").oninput=e=>figure.style.setProperty("--pos",e.target.value+"%");
+$("diff").onclick=()=>{
+ const on=figure.classList.toggle("diff");
+ $("diff").setAttribute("aria-pressed",String(on));$("split").hidden=on;
+};
+$("prev").onclick=()=>show(+$("frame").value-1);
+$("next").onclick=()=>show(+$("frame").value+1);
+$("peak").onclick=()=>show(82);$("step").onclick=()=>show(17);
+$("frame").oninput=e=>show(+e.target.value);
+const initial=location.hash.slice(1);
+show(/^\d{1,2}$/.test(initial)&&+initial<96?+initial:19);
+</script>
+</html>

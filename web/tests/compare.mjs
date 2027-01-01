@@ -61,7 +61,8 @@ try {
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
     if (scene === "focus") {
       assert.equal(await page.getAttribute("nav a", "href"), "../#focus");
-      assert.deepEqual(keys, ["query", "gpu", "cpu", "web"]);
+      assert.ok(await page.isVisible("#motionStudy"));
+      assert.deepEqual(keys, ["query", "gpu", "cpu", "web", "raw"]);
       assert.equal(await page.textContent("#settings"), "1280 × 720 with 256");
       assert.equal(await page.textContent("#depth"), "eight");
       assert.match(await page.textContent("#note"), /frame 19/);
