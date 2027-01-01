@@ -180,11 +180,22 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --release --locked
 cargo test --release --locked --no-default-features
 # Include hardware and Blender tests with a native GPU and Blender on PATH
-cargo test --release --locked --all-features -- --include-ignored
+cargo test --release --locked --all-features -- --include-ignored --test-threads=1
 cargo run --release --locked --features gpu -- --gpu --bench --frames 96 --width 1920 --height 1080
 cargo run --release --locked -- --bench --frames 96 --width 1920 --height 1080
 ```
 
-A local Windows x64 release run on a Ryzen 7 7800X3D with 16 logical processors averaged **21.81 ms/frame at 1920×1080** and **10.20 ms/frame at 960×540** across 96 poses of the 56-instance bearing. These are single-run CPU raster measurements with one spatial and temporal sample. They include animation and rendering and exclude scene creation, image encoding, file I/O and viewport upload. Large CAD assemblies need their own measurements.
+With [Playwright installed](docs/browser.md), run `node web/tests/relight.mjs path/to/ironshot` to render a grouped EXR, open the generated mixer offline, export two grades and compare them with the same mixes rendered natively.
 
-On the same machine, the GPU rasterizer used an RTX 4090 via Vulkan and averaged **5.00 ms/frame at 1920×1080** and **1.57 ms/frame at 960×540** on the same 96 poses. This run includes synchronous frame readback and excludes device initialization and file encoding. A live application viewport has a different workload.
+### Fast preview measurements
+
+These are single runs of the [Windows x64 relighting preview](https://github.com/bherbruck/ironshot/releases/tag/relight-preview) on a Ryzen 7 7800X3D with 16 logical processors and an RTX 4090 using Vulkan. Each row covers 96 poses at one spatial and temporal sample. The bearing has 56 instances. The fan has two overlapping translucent filters and a grille with masked openings.
+
+| Assembly | Resolution | CPU ms/frame | GPU ms/frame |
+| --- | ---: | ---: | ---: |
+| Bearing | 960 × 540 | 10.74 | 1.65 |
+| Bearing | 1920 × 1080 | 22.24 | 4.93 |
+| Fan | 810 × 540 | 8.46 | 1.54 |
+| Fan | 1620 × 1080 | 28.06 | 5.14 |
+
+For the fan, use `ironshot cutouts.glb --clip 0 --gltf-camera 0 --gpu --bench --frames 96 --width 1620 --height 1080`. Omit `--gpu` for the CPU. Timings include animation, rasterization and synchronous GPU readback where applicable. They exclude device initialization, scene loading, file encoding and viewport upload. Large CAD assemblies and interactive host applications need their own measurements.
