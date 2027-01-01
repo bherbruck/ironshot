@@ -8,7 +8,9 @@
 
 The projection comes from the shape and orientation of the [glass element](../../examples/lens.py). The plate has no baked projection. The [Cycles render with Shadow Caustics](lens-cycles.png) and the [Ironshot photon map](lens-query.png) agree on the position and broad outline of the pattern. Ironshot gives it a cyan tint, softens the edges and loses fine structure inside the lobes. The background, contact shadows and reflections differ too.
 
-For controls, compare [Ironshot without photons](lens-off.png) and [Cycles with the exported defaults](lens-default.png). Neither control resolves the five lobes at this budget. The standard Cycles bridge does not set the caster, receiver and light switches. For this comparison we enabled those switches on the exported Blender scene with [shadow.py](shadow.py).
+For controls, compare [Ironshot without photons](lens-off.png) and [Cycles with the exported defaults](lens-default.png). Neither control resolves the five lobes at this budget. The [Cycles bridge](../cycles.md#shadow-caustics) now enables the caster, receiver and lamp switches with `--shadow-caustics`.
+
+**Why is the projection cyan?** The lens attenuates red more strongly than blue. In a separate Blender 4.2 OptiX test we isolated the main Sun and varied volume absorption from zero to 50 times the authored density. Mean red over the same 2,795 lit pixels changed from 0.28744 to 0.28743 with Shadow Caustics. Regular Cycles changed from 0.09589 to 0.00018. The shadow-caustic image helps check the projected shape. Its brightness and tint are unreliable targets for this absorbing glass. Ironshot traces the distance inside the lens and applies Beer–Lambert attenuation.
 
 ## Frame 0
 
@@ -16,12 +18,14 @@ Each renderer used camera 0, 960 × 540, 64 camera samples, eight bounces and de
 
 | Compared with Cycles Shadow Caustics | Mean absolute RGB error | RMS | Peak | Block SSIM |
 | --- | ---: | ---: | ---: | ---: |
-| [Hardware ray queries](lens-query.png) | 11.354 | 15.442 | 168 | 0.93567 |
-| [GPU compute](lens-gpu.png) | 11.354 | 15.442 | 168 | 0.93568 |
-| [CPU](lens-cpu.png) | 11.431 | 15.497 | 168 | 0.93306 |
-| [Hardware ray queries without photons](lens-off.png) | 13.019 | 17.441 | 154 | 0.91650 |
+| [Hardware ray queries](lens-query.png) | 1.960 | 8.127 | 168 | 0.97127 |
+| [GPU compute](lens-gpu.png) | 1.960 | 8.128 | 168 | 0.97127 |
+| [CPU](lens-cpu.png) | 1.990 | 8.170 | 168 | 0.96998 |
+| [Hardware ray queries without photons](lens-off.png) | 3.656 | 11.258 | 154 | 0.95225 |
 
 Errors are in 8-bit levels. The largest difference for each photon render is at (550, 323) on the projection. Averaging over the entire frame can obscure local differences. This study measures one lens and one lighting setup.
+
+The [previous build](https://github.com/bherbruck/ironshot/blob/lens-preview/docs/compare/lens.md) measured 11.354 levels of mean error with ray queries. The largest improvement came from reducing the spurious grazing reflection across the graphite table. The peak stayed at 168. A [144-swatch study](swatches.md) tests the surface model independently of the lens.
 
 ## All 144 poses
 
@@ -29,9 +33,9 @@ For a lower-cost motion check, we compared three **Ironshot** paths at 640 × 36
 
 | Candidate vs reference | Mean RGB error | Mean change error | Worst frame mean | Peak channel error |
 | --- | ---: | ---: | ---: | ---: |
-| Ray queries vs CPU | 1.3810 | 1.0991 | 1.4834 | 243 |
-| GPU compute vs CPU | 1.3812 | 1.0994 | 1.4831 | 243 |
-| GPU compute vs ray queries | 0.0129 | 0.0252 | 0.0154 | 158 |
+| Ray queries vs CPU | 1.3102 | 1.0660 | 1.4353 | 243 |
+| GPU compute vs CPU | 1.3104 | 1.0664 | 1.4358 | 243 |
+| GPU compute vs ray queries | 0.0111 | 0.0217 | 0.0142 | 160 |
 
 The separate [movie](lens.mp4) uses ray queries at 960 × 540, 32 camera samples, 262,144 photons and 24 fps. See [the rendering guide](../caustics.md) to change the budget.
 
@@ -49,7 +53,7 @@ shot --gpu --caustics 262144 -o gpu.exr
 shot --caustics 262144 -o cpu.exr
 shot --gpu --ray-query -o off.exr
 shot -o scene.blend
-blender --factory-startup -b --disable-autoexec scene.blend --python-exit-code 1 -P docs/compare/shadow.py
+shot --shadow-caustics -o shadow.blend
 for name in shadow scene
 do
     ironshot "$name.blend" --gpu --trace 64 --denoise --width 960 --height 540 -o "$name.exr"

@@ -8,7 +8,7 @@ Ironshot is a standalone rendering and animation engine built in Rust. It runs i
 
 [![A rotating glass element focuses light into a five-lobed pattern on ceramic](docs/compare/lens-query.png)](https://bherbruck.github.io/ironshot/#lens)
 
-Pause the lens animation to refine the WebGPU image. Under **Camera & light paths**, turn caustics off and back on to compare the projection. In the matched shot, Ironshot and Cycles differed by 11.354 levels out of 255 on average, with a peak error of 168. The [study](docs/compare/lens.md) includes the display settings, six reference images and all 144 poses of the native backend comparison.
+Pause the lens animation to refine the WebGPU image. Under **Camera & light paths**, turn caustics off and back on to compare the projection. In the matched shot, Ironshot ray queries and [Cycles with `--shadow-caustics`](docs/cycles.md#shadow-caustics) differed by 1.960 levels out of 255 on average, with a peak error of 168. The [study](docs/compare/lens.md) includes the display settings, six reference images and all 144 poses of the native backend comparison.
 
 [Browser project](https://github.com/bherbruck/ironshot/releases/download/lens-preview/lens.ironshot) · [Native film](https://github.com/bherbruck/ironshot/releases/download/lens-preview/lens.json) · [Lens GLB](examples/lens.glb) · [All 432 PNGs and measurements](https://github.com/bherbruck/ironshot/releases/download/lens-preview/lens-frames.zip)
 
