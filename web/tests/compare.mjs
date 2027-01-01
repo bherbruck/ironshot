@@ -20,13 +20,14 @@ try {
   const slider = page.locator("input");
   assert.equal(await menu.inputValue(), "query");
   let pairs = 0;
-  for (const scene of ["bearing", "coupling", "dial", "glass", "mesh", "layers", "volume", "rings", "motion"]) {
-    const motion = scene === "motion";
-    const cpuReference = scene === "volume" || scene === "rings";
+  for (const scene of ["bearing", "coupling", "dial", "glass", "mesh", "layers", "volume", "rings", "coated", "title", "motion"]) {
+    const title = scene === "title";
+    const motion = scene === "motion" || title;
+    const cpuReference = ["volume", "rings", "coated"].includes(scene);
     await page.click(`button[data-id="${scene}"]`);
-    await page.waitForSelector(`#native[src="${scene}-${motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`);
+    await page.waitForSelector(`#native[src="${scene}-${title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`);
     const keys = await menu.locator("option").evaluateAll(options => options.map(o => o.value));
-    assert.equal(keys.length, motion ? 6 : scene === "glass" ? 4 : 2);
+    assert.equal(keys.length, title ? 9 : scene === "motion" ? 6 : scene === "glass" ? 4 : 2);
     for (const key of keys) {
       await menu.selectOption(key);
       const left = `${scene}-${key}.png`;
@@ -55,6 +56,14 @@ try {
     await slider.press("Home");
     assert.equal(await slider.inputValue(), "0");
   }
+  await page.goto(url + "#title/play");
+  await page.waitForFunction(() => {
+    const video = document.querySelector("video");
+    return !video.hidden && video.currentTime > 0 && video.currentSrc.includes("title.");
+  });
+  await page.locator("video").evaluate(v => { v.pause(); v.currentTime = 0.25; });
+  await page.click("#watch");
+  await page.waitForSelector('#native[src="title-frame6.png"]');
   await page.goto(url + "#motion/play");
   await page.waitForFunction(() => {
     const video = document.querySelector("video");
