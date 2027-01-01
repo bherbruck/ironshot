@@ -97,7 +97,7 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 const notes = {
  coated:"Compare the two hub coatings against Ironshot CPU. Both GPU modes trace the same 320 and 435 nm materials at frame 26. Watch the highlights around the upper flange.",
  title:"Each frame uses the same DejaVu fonts in both renderers. Choose Frame 26 · System to see how platform defaults change the layout. Both engines use the same video.",
- motion:"Select a frame to compare the Rust compositor with Bloodshot 0.1.2 on Vulkan. Watch the moving borders, the reflections on the bolts and the soft shadows below each card.",
+ motion:"Compare the Rust compositor with Bloodshot 0.1.2 on Vulkan. Frame 86 has the largest mean error. At frame 138, inspect the left edge of the rightmost card for the largest channel difference.",
  rings:"Ironshot CPU is the reference. Look for sheen on the red velvet, colored reflections on the thin film, anisotropic highlights on the gold and the clear coat over green glaze.",
  volume:"Ironshot CPU is the reference for this shot. The hot plume glows through a second mist grid. Look at the wisps over the opening and the noise in the table reflections.",
  coupling:"Inspect the copper washers, socket recesses and the moving flange at frame 26 of the STEP assembly. The largest difference sits on the right edge of a washer.",
@@ -115,7 +115,7 @@ const version=document.getElementById("version");
 const errors={
  title:{frame0:[0.248,3.744,189,144,54],frame3:[0.811,7.039,189,144,54],frame6:[0.861,7.532,217,124,389],frame9:[0.845,7.248,219,186,385],frame14:[0.813,7.106,198,105,420],frame26:[0.836,7.915,234,130,383],frame72:[0.847,7.916,234,130,383],frame143:[0.838,7.915,234,130,383],system:[5.497,31.992,246,216,158]},
  coated:{gpu:[0.277,1.602,124,614,168],query:[0.278,1.603,124,614,168]},
- motion:{"frame0":[0.094,0.727,53,930,133],"frame37":[0.441,1.864,109,475,508],"frame48":[0.255,1.084,54,203,108],"frame84":[0.496,1.977,93,527,508],"frame96":[0.135,1.192,75,105,100],"frame135":[0.534,2.462,69,553,173]},
+ motion:{"frame0":[0.094,0.727,53,930,133],"frame37":[0.441,1.864,109,475,508],"frame48":[0.255,1.084,54,203,108],"frame84":[0.496,1.977,93,527,508],"frame86":[0.695,2.718,91,549,508],"frame96":[0.135,1.192,75,105,100],"frame128":[0.675,3.248,150,96,154],"frame135":[0.534,2.462,69,553,173],"frame138":[0.457,2.768,153,901,243]},
  "rings": {
   "gpu":[0.297,0.931,161,552,256],
   "query":[0.297,0.931,161,552,256]
@@ -151,7 +151,7 @@ const errors={
   "native": [1.099,2.465,133,207,118]
  }
 };
-const names={system:"Frame 26 · System",frame0:"Frame 0",frame3:"Frame 3",frame6:"Frame 6",frame9:"Frame 9",frame14:"Frame 14",frame26:"Frame 26",frame72:"Frame 72",frame143:"Frame 143",frame37:"Frame 37",frame48:"Frame 48",frame84:"Frame 84",frame96:"Frame 96",frame135:"Frame 135",gpu:"GPU compute",native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
+const names={system:"Frame 26 · System",frame0:"Frame 0",frame3:"Frame 3",frame6:"Frame 6",frame9:"Frame 9",frame14:"Frame 14",frame26:"Frame 26",frame72:"Frame 72",frame143:"Frame 143",frame37:"Frame 37",frame48:"Frame 48",frame84:"Frame 84",frame96:"Frame 96",frame86:"Frame 86",frame128:"Frame 128",frame135:"Frame 135",frame138:"Frame 138",gpu:"GPU compute",native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
 const byId=id=>document.getElementById(id);
 function select(scene,requested){
  const id=Object.hasOwn(errors,scene)?scene:"bearing";

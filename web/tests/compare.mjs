@@ -27,7 +27,7 @@ try {
     await page.click(`button[data-id="${scene}"]`);
     await page.waitForSelector(`#native[src="${scene}-${title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`);
     const keys = await menu.locator("option").evaluateAll(options => options.map(o => o.value));
-    assert.equal(keys.length, title ? 9 : scene === "motion" ? 6 : scene === "glass" ? 4 : 2);
+    assert.equal(keys.length, motion ? 9 : scene === "glass" ? 4 : 2);
     for (const key of keys) {
       await menu.selectOption(key);
       const left = `${scene}-${key}.png`;

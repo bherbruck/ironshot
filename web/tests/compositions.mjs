@@ -2,7 +2,7 @@
 // in a fresh viewer so a decoder from an earlier import cannot mask lost media.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as zlib from "node:zlib";
@@ -11,7 +11,8 @@ import { chromium } from "playwright-core";
 const args = process.argv.slice(2);
 const graphicsOnly = args.includes("--graphics-only");
 const compare = args.includes("--compare");
-assert.ok(!(graphicsOnly && compare), "Full reference comparisons require both H.264 plates.");
+const frames = args.find((arg) => arg.startsWith("--frames="))?.slice("--frames=".length);
+assert.ok(!(graphicsOnly && (compare || frames)), "Full comparisons require both H.264 plates.");
 const input = args.find((arg) => !arg.startsWith("--")) ?? "target/viewer/index.html";
 const source = /^https?:/.test(input) ? new URL(input).href : pathToFileURL(resolve(input)).href;
 const repo = [
@@ -279,6 +280,18 @@ try {
 
   try {
     await open([root, ...children, ...assets]);
+    if (frames) {
+      await mkdir(frames);
+      const count = Number(await page.getAttribute("#seek", "max")) + 1;
+      for (let n = 0; n < count; n++) {
+        await page.locator("#seek").fill(String(n));
+        await frame(n);
+        const png = await download("#export");
+        const name = "f" + String(n).padStart(6, "0") + ".png";
+        await writeFile(resolve(frames, name), png, { flag: "wx" });
+      }
+      console.log("Exported", count, "frames to", frames);
+    }
     // Visit the wraparound transition before seeking back to the third marker.
     for (const n of compare ? [0, 37, 48, 84, 135, 96] : markers) await sample(n);
     console.table(rows);
