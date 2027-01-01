@@ -412,6 +412,7 @@ class PlateClip {
         v.every((k) => object(k) && Number.isSafeInteger(k.at) && Number.isFinite(k.value)));
     const checks = {
       generator: typed,
+      pin: object,
       effects: (v) => Array.isArray(v) && v.every(typed),
       transform: (v) => object(v) && Object.values(v).every(curve),
       blend: name,
@@ -433,6 +434,70 @@ class PlateClip {
       fields[key] = value;
     }
     return fields;
+  }
+
+  // Native pin tracks are embedded JSON. Validate the clock and table
+  // before compiling the track geometry and loss policy in MotionMixer.
+  static #checkPin(pin, length) {
+    const pair = (v) =>
+      Array.isArray(v) &&
+      v.length === 2 &&
+      v.every(Number.isSafeInteger) &&
+      v[1] > 0 &&
+      v[1] <= 1_000_000;
+    const rate = (v) => pair(v) && v[0] >= v[1] && v[0] <= 240 * v[1];
+    const frames = pin.track?.frames;
+    if (
+      "path" in pin ||
+      "plate" in pin ||
+      !Array.isArray(frames) ||
+      frames.length < 1 ||
+      frames.length > 100_000
+    )
+      throw Error("A pin requires an embedded track with 1 to 100,000 frames.");
+    if (!rate(pin.project_rate)) throw Error("Expected pin.project_rate as a positive rate pair.");
+    if ("pictures" in pin) {
+      if (
+        "rate" in pin ||
+        "in" in pin ||
+        !Array.isArray(pin.pictures) ||
+        pin.pictures.length !== length ||
+        !pin.pictures.every((n) => Number.isInteger(n) && n >= 0 && n <= 2147483646)
+      )
+        throw Error(
+          "Use one pin picture per output frame, without an additional rate or in point.",
+        );
+    } else if (!rate(pin.rate) || ("in" in pin && !pair(pin.in))) {
+      throw Error("Use a positive pin rate and an optional signed in point as exact pairs.");
+    }
+  }
+
+  // Native placement uses local output time, independent of the layer's
+  // media clock. Derive the visible pin window without modifying the full
+  // track kept for undo, portable projects and later trim extensions.
+  pinWindow({ first, last, rate }) {
+    const { pin } = this.settings;
+    if (!pin) return;
+    if (rate !== 1)
+      throw Error("Keep pinned shots at 1× speed. Trim the in and out frames instead.");
+    if (pin.pictures) {
+      if (!first && last + 1 === pin.pictures.length) return pin;
+      return { ...pin, pictures: pin.pictures.slice(first, last + 1) };
+    }
+    if (!first) return pin;
+    // in' = in + first * track_rate / project_rate. Reduce before
+    // converting back so large fractional NTSC offsets remain exact.
+    const [offset, divisor] = (pin.in ?? [0, 1]).map(BigInt);
+    const [n, d] = pin.rate.map(BigInt);
+    const [pn, pd] = pin.project_rate.map(BigInt);
+    const num = offset * d * pn + BigInt(first) * n * pd * divisor;
+    const den = divisor * d * pn;
+    let a = num < 0n ? -num : num,
+      b = den;
+    while (b) [a, b] = [b, a % b];
+    if (den / a > 1_000_000n || !Number.isSafeInteger(Number(num / a)))
+      throw Error("This trim exceeds the precision of the pin clock. Choose another in frame.");
+    return { ...pin, in: [Number(num / a), Number(den / a)] };
   }
 
   constructor(asset, settings) {
@@ -502,6 +567,7 @@ class PlateClip {
       position,
       plate_exposure,
     };
+    if (this.settings.pin) PlateClip.#checkPin(this.settings.pin, length);
     if (this.settings.generator && (!asset.solid || asset.solid.some((v) => v !== 0)))
       throw Error("A generator cannot share a clip with a plate file or solid color.");
     if (settings.plate_rect != null) {
@@ -621,7 +687,8 @@ class PlateClip {
 
   get maxFrame() {
     const { length, offset } = this.settings;
-    if (this.timeline.keys.length || this.settings.plate_clock) return length - 1;
+    if (this.timeline.keys.length || this.settings.plate_clock || this.settings.pin)
+      return length - 1;
     if (!this.asset.video) return 71999;
     if (this.asset.composition) {
       // The child ends at its first excluded timestamp. Leave one additional
@@ -743,6 +810,7 @@ class PlateClip {
       position,
       ...this.plateClock.fields("plate_"),
     };
+    if (spec.pin) spec.pin = entry.pin ?? this.pinWindow(shot);
     // Portable viewer projects use an empty transparent solid as storage for
     // generated layers. Native JSON requires exactly one picture source.
     if (!spec.generator) {

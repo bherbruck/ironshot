@@ -23,6 +23,7 @@ struct Spec {
     position: [f32; 2],
     plate_rect: Option<[f32; 4]>,
     plate_canvas: Option<[u32; 2]>,
+    pin: Option<Value>,
     plate_exposure: f32,
     #[serde(default)]
     transform: Transform,
@@ -47,6 +48,7 @@ impl Picture {
             position,
             plate_rect: rect,
             plate_canvas: canvas,
+            pin,
             plate_exposure,
             transform,
             fit_align,
@@ -88,6 +90,7 @@ impl Picture {
         Ok(Self {
             label: None,
             placement: Placement {
+                pin: tracked::compile(pin.as_ref(), length, canvas, effects.len())?,
                 luts,
                 transform,
                 fit_align,
@@ -196,6 +199,7 @@ impl MotionMixer {
 
         let stack = self.stack.as_mut().context("missing canvas")?;
         if placement.effects.is_empty()
+            && (placement.pin.is_none() || full_canvas)
             && let Some((output, parent, opacity)) = stack.direct(&info)?
         {
             return pix.paint(

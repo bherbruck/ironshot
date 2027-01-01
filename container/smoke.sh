@@ -21,6 +21,11 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
     project sample /usr/share/doc/ironshot/bloodshot/events.json --clip assembly --events > "$tmp/events.json"
 grep -Fq '"sample_48k":96096' "$tmp/events.json"
 grep -Fq '"trimmed_out":["touch"]' "$tmp/events.json"
+for study in pin weave; do
+    docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
+        project still "/usr/share/doc/ironshot/bloodshot/$study.json" --at 24 -o "$study.png"
+    file "$tmp/$study.png" | grep -F 'PNG image data, 960 x 540'
+done
 docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
     shader /usr/share/doc/ironshot/patina.glb --material Patina --channel roughness -o patina.png
 file "$tmp/patina.png" | grep -F 'PNG image data, 512 x 512'

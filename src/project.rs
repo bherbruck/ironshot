@@ -109,6 +109,7 @@ struct Spec {
     plate_clock: Option<plate::Clock>,
     plate_ramp: Option<serde_json::Value>,
     plate_canvas: Option<[u32; 2]>,
+    pin: Option<serde_json::Value>,
     transform: Option<plate::Transform>,
     fit_align: Option<plate::FitAlign>,
     blend: Option<String>,
@@ -516,6 +517,7 @@ impl Source {
                 transform: s.transform,
                 fit_align: s.fit_align,
                 canvas: s.plate_canvas,
+                pin: s.pin,
                 clock: s.plate_clock,
                 ramp: s.plate_ramp,
                 effects: s.effects,
@@ -545,6 +547,7 @@ impl Source {
             s.plate_fps.is_none()
                 && s.plate_clock.is_none()
                 && s.plate_canvas.is_none()
+                && s.pin.is_none()
                 && s.effects.is_empty()
                 && s.transform.is_none()
                 && s.fit_align.is_none()

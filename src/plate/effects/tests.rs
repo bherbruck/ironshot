@@ -20,6 +20,7 @@ fn render(size: [u32; 2], pixels: &[Vec4], effects: &[Value], time: f64) -> Fram
     apply(
         &mut f,
         effects,
+        None,
         time,
         [0., 0., w as f32, h as f32],
         size,
@@ -48,6 +49,7 @@ fn curves_order_and_transactional_validation() {
         apply(
             &mut out,
             &[grade, invalid],
+            None,
             2.,
             [0., 0., 1., 1.],
             [1, 1],
@@ -111,6 +113,7 @@ fn geometry_and_resolution() {
     apply(
         &mut out,
         &[mask],
+        None,
         0.,
         [0., 0., 4., 2.],
         [2, 1],
@@ -200,6 +203,7 @@ fn lut_interpolates_in_requested_space_with_straight_rgb() {
         apply(
             &mut clip,
             &[fx],
+            None,
             0.5,
             [0., 0., 1., 1.],
             [1, 1],
@@ -248,6 +252,7 @@ fn light_wrap_uses_forward_pose_and_ignores_occluded_donors() {
         apply(
             &mut clip,
             &[fx],
+            None,
             time,
             [0., 0., 5., 1.],
             size,
@@ -272,6 +277,7 @@ fn missing_backdrop_is_an_error_before_frame_commit() {
         apply(
             &mut clip,
             &effects,
+            None,
             0.,
             [0., 0., 1., 1.],
             [1, 1],
@@ -299,6 +305,7 @@ fn light_wrap_has_no_seam_between_filtered_strips() {
     apply(
         &mut clip,
         &[fx],
+        None,
         0.,
         [0., 0., 1., n as f32],
         size,
@@ -327,6 +334,7 @@ fn signed_hdr_lut_outputs_and_domain_clamps_survive_the_clip_stack() {
     apply(
         &mut clip,
         &[fx],
+        None,
         0.,
         [0., 0., 1., 1.],
         [1, 1],

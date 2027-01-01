@@ -4,7 +4,7 @@ use super::*;
 use crate::plate::timing::PictureTimes;
 use std::process::Command;
 
-pub(super) struct Index {
+pub(crate) struct Index {
     pub size: [u32; 2],
     pub starts: Vec<u64>,
     bias: u64,

@@ -17,11 +17,13 @@ def main():
     parser.add_argument("reference", type=Path)
     parser.add_argument("report", type=Path)
     parser.add_argument("--ironshot", default="ironshot")
+    parser.add_argument("--study", choices=["events", "pin", "weave"], default="events")
     args = parser.parse_args()
     rows = []
-    for n in range(144):
+    prefix = "" if args.study == "events" else args.study + "-"
+    for n in range(96 if args.study == "weave" else 144):
         image = args.candidate / f"f{n:06}.png"
-        ref = args.reference / f"{n}.png"
+        ref = args.reference / f"{prefix}{n}.png"
         command = [args.ironshot, "measure", image, ref]
         result = json.loads(subprocess.check_output(command))
         if (result["metrics"]["width"], result["metrics"]["height"]) != (960, 540):

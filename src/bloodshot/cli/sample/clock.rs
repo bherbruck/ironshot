@@ -1,13 +1,17 @@
 //! The source and tracking clocks operate on absolute timeline frames.
 //! Preserve rational positions until the single conversion to local PTS.
 mod movie;
-mod pin;
+pub(crate) use movie::Index as MovieIndex;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     bloodshot::{fraction, media::Asset, rate},
-    plate::{Clock, ramp::Ramp},
+    plate::{
+        Clock,
+        pin::{Binding, PinSample},
+        ramp::Ramp,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use ironshot::animation::FrameRate;
@@ -16,13 +20,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-
-pub(super) struct PinSample {
-    pub point: Option<[f64; 2]>,
-    pub clock: String,
-    pub confidence: Value,
-    pub status: String,
-}
 
 pub(super) struct Source {
     pub size: [u32; 2],
@@ -36,7 +33,7 @@ pub(super) struct Source {
     mapping: Clock,
     ramp: Option<Ramp>,
     timeline: Timeline,
-    pin: Option<pin::Binding>,
+    pin: Option<Binding>,
 }
 
 enum Timeline {
@@ -67,10 +64,33 @@ fn read_json(path: &Path, limit: u64) -> Result<Value> {
 }
 
 impl Source {
-    pub fn new(doc: &Value, base: &Path, clip: &Value) -> Result<Self> {
+    pub fn from_film(doc: &Value, base: &Path, clip: &Value, film: &Value) -> Result<Self> {
         let mut source = Self::media(doc, base, clip)?;
-        if let Some(spec) = clip.get("pin").filter(|v| !v.is_null()) {
-            source.pin = Some(pin::Binding::new(spec, doc, base, &source)?);
+        if !clip["pin"].is_null() {
+            // Compilation keeps every pinned clip in (track, start) order.
+            // Counting only pins skips audio-only clips and empty tracks.
+            let order = |c: &Value| (c["track"].as_u64(), c["at"].as_u64());
+            let index = doc["clips"]
+                .as_array()
+                .context("missing clips")?
+                .iter()
+                .filter(|c| !c["pin"].is_null() && order(c) < order(clip))
+                .count();
+            let layer = film["tracks"]
+                .as_array()
+                .context("missing film tracks")?
+                .iter()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter(|layer| layer.get("pin").is_some())
+                .nth(index)
+                .context("missing compiled pin")?;
+            ensure!(
+                layer["start"] == source.at,
+                "compiled pin start does not match clip"
+            );
+            let canvas = serde_json::from_value(doc["size"].clone())?;
+            source.pin = Some(Binding::new(&layer["pin"], source.length, canvas)?);
         }
         Ok(source)
     }

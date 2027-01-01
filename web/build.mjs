@@ -80,7 +80,7 @@ const titles = JSON.parse(readFileSync(join(root, "examples/bloodshot/coating.js
 titles.media.hub = "coated.webm";
 // MP4 support varies by browser. The standalone studies use VP9 proxies
 // with the same canvas, cadence and frame count as their source movies.
-const motion = ["motion", "shutter", "retime", "events", "assembly", "alloy", "fan"].map((name) => {
+const motion = ["motion", "shutter", "retime", "events", "assembly", "alloy", "fan", "pin", "weave"].map((name) => {
   const file = name + ".json";
   const project = JSON.parse(readFileSync(join(root, "examples/bloodshot", file), "utf8"));
   if (name === "assembly") project.media.studio = "coupling.webm";
@@ -88,6 +88,8 @@ const motion = ["motion", "shutter", "retime", "events", "assembly", "alloy", "f
   if (name === "fan") project.media.studio = "airflow.webm";
   return [file, Buffer.from(JSON.stringify(project)).toString("base64"), "application/json"];
 });
+for (const name of ["deck.track", "weave.track"])
+  motion.push([name, readFileSync(join(root, "examples/bloodshot", name)).toString("base64"), "application/json"]);
 for (const name of ["coupling.webm", "airflow.webm"])
   motion.push([name, readFileSync(join(root, "web", name)).toString("base64"), "video/webm"]);
 motion.push([

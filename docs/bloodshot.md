@@ -70,7 +70,7 @@ ironshot project sample examples/bloodshot/motion.json --clip card1 --inside ass
 
 ## Limits
 
-Unknown fields, unsupported generators, nested isolation and deeper compositions fail import. External track pins are available to the sampler only. Rendered overlays and full track-file validation remain open. Ironshot uses its own sampling, filtering, linear-light blending, text rasterization and audio mixer. Validation prepares the timeline without decoding every image or sound sample. Video and audio can still fail during rendering.
+Unknown fields, unsupported generators, nested isolation and deeper compositions fail import. [Plane and surface pins](project-pins.md) work in the sampler, native films and browser playback. Complex folds and print finishes need wider comparison. Ironshot uses its own sampling, filtering, linear-light blending, text rasterization and audio mixer. Validation prepares the timeline without decoding every image or sound sample. Video and audio can still fail during rendering.
 
 The [composition tests](../tests/compositions.rs) check frame mapping, direct seeks, reverse, hold, layering, relocation and cache invalidation. The [CLI tests](../tests/bloodshot.rs) exercise conversion, anchored markers, negative sequence origins, reverse and hold, rejected edits, a direct seek against a sequential decode, MP4 rate and a sample-counted WAV excerpt.
 

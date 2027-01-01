@@ -78,6 +78,15 @@ fn check_media(input: &Input, root: &Path) -> Result<()> {
 }
 
 fn check_document(document: &Value, root: &Path, child: bool) -> Result<()> {
+    for clip in document["clips"].as_array().into_iter().flatten() {
+        if let Some(pin) = clip.get("pin") {
+            local(
+                root,
+                pin["path"].as_str().context("missing pin path")?,
+                false,
+            )?;
+        }
+    }
     if let Some(media) = document["media"].as_object() {
         for source in media.values() {
             if let Some(name) = crate::plate::custom_font(source) {
@@ -282,7 +291,11 @@ pub(super) fn write(input: &Input, destination: &Path) -> Result<()> {
         Ok(())
     })?;
     let path = package.join(FILM);
-    fs::write(&path, serde_json::to_vec_pretty(&film)?)?;
+    {
+        let mut writer = io::BufWriter::new(File::create_new(&path)?);
+        super::write_film(&mut writer, &film)?;
+        writer.flush()?;
+    }
     validate(&path)?;
     let (digest, bytes) = fingerprint(&path, io::sink())?;
     files.insert(FILM.into(), entry(digest, bytes));

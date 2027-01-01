@@ -277,12 +277,19 @@ class BloodshotEvents {
     if (asset.frames || settings.plate_ramp) return (position) => plate.compositionFrame(position);
     if (settings.plate_clock?.pictures)
       return (position) => settings.plate_clock.first + Math.floor(position);
+    const select = this.movie(asset, plate.clock);
+    return (position) => select(plate.frameTime(position));
+  }
+
+  // Shared with plate-bound tracking pins. Convert elapsed source seconds
+  // to picture ordinals even when timestamps are irregular or quantized.
+  static movie(asset, clock) {
     const times = MovieClock.presentation(asset);
-    const bias = this.#bias(asset, times, plate.clock);
-    return (position) => {
+    const bias = this.#bias(asset, times, clock);
+    return (seconds) => {
       // A normal movie clock addresses seconds, not project frame numbers.
       // Select the last presented picture at or before the local timestamp.
-      const time = plate.frameTime(position) + bias + 1e-9;
+      const time = seconds + bias + 1e-9;
       let lo = 0,
         hi = times.length;
       while (lo < hi) {

@@ -4,6 +4,7 @@ mod init;
 mod ops;
 mod package;
 mod sample;
+pub(crate) use sample::MovieIndex;
 mod svg;
 use super::{Prepared, prepare};
 use anyhow::{Context, Result, ensure};
@@ -324,6 +325,18 @@ impl Input {
 
     fn convert(&self, output: &Path) -> Result<()> {
         let mut film = self.native()?;
+        // Conversion has no renderer to compile these bindings later. Do
+        // the same geometry and clock checks before persisting a film.
+        for layer in pinned_layers(&film) {
+            let start = layer["start"].as_u64().context("missing pin start")?;
+            let length = layer["end"]
+                .as_u64()
+                .and_then(|n| n.checked_sub(start))
+                .context("invalid pin duration")?;
+            let canvas = serde_json::from_value(layer["plate_canvas"].clone())
+                .context("pin requires plate_canvas")?;
+            crate::plate::pin::Binding::new(&layer["pin"], length.try_into()?, canvas)?;
+        }
         ensure!(
             film.get("bin").is_none(),
             "add clips before converting a bin"
@@ -335,7 +348,7 @@ impl Input {
         let mut temp = tempfile::NamedTempFile::new_in(target)?;
         {
             let mut writer = BufWriter::new(temp.as_file_mut());
-            serde_json::to_writer_pretty(&mut writer, &film)?;
+            write_film(&mut writer, &film)?;
             writeln!(writer)?;
             writer.flush()?;
         }
@@ -343,6 +356,30 @@ impl Input {
             .with_context(|| format!("creating {} without overwriting", output.display()))?;
         Ok(())
     }
+}
+
+fn pinned_layers(film: &Value) -> impl Iterator<Item = &Value> {
+    std::iter::once(film)
+        .chain(
+            film["compositions"]
+                .as_object()
+                .into_iter()
+                .flat_map(|c| c.values()),
+        )
+        .flat_map(|f| f["tracks"].as_array().into_iter().flatten())
+        .flat_map(|row| row.as_array().into_iter().flatten())
+        .filter(|layer| !layer["pin"].is_null())
+}
+
+fn write_film(output: &mut impl Write, film: &Value) -> Result<()> {
+    // Indentation can multiply the size of a dense grid several times,
+    // making the same native document too large to open in the browser.
+    if pinned_layers(film).next().is_some() {
+        serde_json::to_writer(output, film)?;
+    } else {
+        serde_json::to_writer_pretty(output, film)?;
+    }
+    Ok(())
 }
 
 fn active(tracks: &Value, frame: u32) -> Value {

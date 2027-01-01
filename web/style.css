@@ -880,7 +880,7 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
 #filmRate {
   margin-bottom: 10px;
 }
-#filmIO :is(#sampleFilm, #sampleMotion, #sampleShutter, #sampleRetime, #sampleEvents) {
+#filmIO :is(#sampleFilm, #sampleMotion, #sampleShutter, #sampleRetime, #sampleEvents, #samplePin, #sampleWeave) {
   display: inline;
   width: auto;
   height: auto;

@@ -1170,6 +1170,11 @@ impl Project {
             }
             Ok(())
         };
+        for clip in &mut self.clips {
+            if let Some(pin) = clip.get_mut("pin") {
+                change(&mut pin["path"])?;
+            }
+        }
         for asset in self.media.values_mut() {
             if asset.is_string() {
                 change(asset)?;

@@ -134,7 +134,7 @@ python3 scripts/check_samples.py bloodshot --record sample-reference.json
 python3 scripts/check_samples.py ironshot --check sample-reference.json
 ```
 
-The 20 cases use 1,572 sample rows across the assembly, edit, coating, shutter, retiming and event projects. They cover picture filters, event filters, nested composition clocks, UV projection, rotation, crop margins and stepped or marker-bounded ranges. The runs matched all integer positions, timestamps, event hits, skipped IDs and revision hashes. The maximum absolute difference in floating-point coordinates was below 0.000000000001 pixels. The checker requires exact metadata and integers and allows 0.000001 absolute difference for projection values.
+The 26 cases use 2,244 sample rows across the assembly, edit, coating, shutter, retiming, event, plane and surface projects. They cover picture filters, event filters, nested composition clocks, UV projection, tracked quads and deforming surfaces, rotation, crop margins and stepped or marker-bounded ranges. The runs matched all integer positions, timestamps, event hits, skipped IDs and revision hashes. Coordinates agreed within 0.000001 pixels. The checker requires exact metadata and integers and allows 0.000001 absolute difference for projection values.
 
 At frame 48 the default Windows and Linux fonts produced a mean absolute RGB difference of 4.716 out of 255. With explicit DejaVu fonts in the Ironshot render the mean fell to 0.868. The largest channel difference was 195 on the text. To repeat the matched-font check, copy the [bundled fonts](../web/fonts) next to a copy of the project. Set the text sources' `font` fields to `DejaVuSans.ttf`, `DejaVuSansMono.ttf` or `DejaVuSans-Bold.ttf` and remove `weight` on bold sources.
 
@@ -142,4 +142,4 @@ At frame 48 the default Windows and Linux fonts produced a mean absolute RGB dif
 
 The CLI samples Bloodshot v1 projects. One child composition can be selected by passing the parent clip to `--clip` and the child clip to `--inside`. The Rust library exposes `ironshot::events::validate` and `resolve` with the `import` feature. Inputs are source events and sampled rows. The output includes repeated encounters, signed sample offsets and skipped event IDs.
 
-The sampler can read selected plane and surface tracking files. Tracking pins remain outside rendered v1 playback. Malformed tracking data and arbitrary surface deformations have less test coverage than ordinary movie and sequence sampling.
+[Plane and surface pins](project-pins.md) follow the same tracking clock in the sampler and rendered v1 playback. Sampling reports the selected UV point. Effects, glyphs and clipping can change whether the artwork covers that point.

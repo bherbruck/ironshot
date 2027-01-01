@@ -1,6 +1,7 @@
 //! Translate supported Bloodshot v1 edits before constructing the renderer.
 mod cli;
 mod media;
+mod pin;
 mod span;
 use anyhow::{Context, Result, bail, ensure};
 pub(super) use cli::Command;
@@ -123,6 +124,7 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct Clip {
     matte: Option<crate::project::masks::Mask>,
+    pin: Option<Value>,
     #[serde(default)]
     matte_visible: bool,
     parent: Option<String>,
@@ -244,6 +246,7 @@ impl Document {
         }
         let events = media::compile_events(self.events, &sources)?;
         self.clips.sort_by_key(|c| (c.track, c.at));
+        let mut pins = pin::Compiler::new(base, fps, size, &self.clips, &sources);
         let mut ids = BTreeSet::new();
         let mut picture: BTreeMap<u16, Vec<Value>> = BTreeMap::new();
         let mut sound: BTreeMap<u16, Vec<Value>> = BTreeMap::new();
@@ -281,6 +284,11 @@ impl Document {
                 .layers(src, fps, size, end)
                 .with_context(|| format!("clip {}", c.id))?;
             if let Some(mut layer) = image {
+                if let Some(spec) = &c.pin {
+                    layer["pin"] = pins
+                        .compile(c, spec)
+                        .with_context(|| format!("clip {}.pin", c.id))?;
+                }
                 if events.contains_key(&c.src) {
                     layer["event_source"] = json!({"media":c.src,"clip":c.id});
                 }
@@ -293,6 +301,7 @@ impl Document {
                 }
                 picture.entry(c.track).or_default().push(layer);
             } else {
+                ensure!(c.pin.is_none(), "pin requires a picture");
                 ensure!(
                     c.matte.is_none() && c.parent.is_none(),
                     "matte and parent require a picture"
@@ -338,7 +347,9 @@ impl Document {
                 json!({"solid":[0,0,0,0],"start":picture_end,"end":length,"fit":"stretch"}),
             ]);
         }
-        let mut film = json!({"rate":[fps.numerator(),fps.denominator()],"tracks":tracks,"sound":sound.into_values().collect::<Vec<_>>(),"tone_map":"clip","markers":markers,"frame_locked":true});
+        let mut film = json!({"rate":[fps.numerator(),fps.denominator()],"sound":sound.into_values().collect::<Vec<_>>(),"tone_map":"clip","markers":markers,"frame_locked":true});
+        // Move embedded motion tracks instead of copying them through json!().
+        film["tracks"] = Value::Array(tracks.into_iter().map(Value::Array).collect());
         if !events.is_empty() {
             film["events"] = Value::Object(events);
         }
@@ -353,7 +364,7 @@ impl Document {
             film["bin"] = json!(sources.keys().chain(luts.keys()).collect::<BTreeSet<_>>());
         }
         if !compositions.is_empty() {
-            film["compositions"] = json!(compositions);
+            film["compositions"] = Value::Object(compositions.into_iter().collect());
         }
         Ok(film)
     }

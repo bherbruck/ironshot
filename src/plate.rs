@@ -2,8 +2,10 @@
 mod effects;
 pub(crate) mod generator;
 pub(crate) mod groups;
+pub(crate) mod pin;
 pub(crate) mod ramp;
 mod text;
+mod tracked;
 pub(crate) mod transform;
 pub(crate) use text::TextPlate;
 pub(crate) use transform::{FitAlign, Transform};
@@ -92,6 +94,7 @@ struct Layer<'a> {
     full_canvas: bool,
 }
 struct Placement {
+    pin: Option<Box<tracked::Pin>>,
     luts: Luts,
     transform: Transform,
     fit_align: FitAlign,
@@ -204,7 +207,20 @@ impl Pixels {
                 .inverse(local_frame, corner * pixels, area * pixels, canvas)
                 * layer.parent;
         let opacity = placement.transform.opacity(local_frame);
-        let has_effects = !placement.effects.is_empty();
+        let pin = if let Some(binding) = &placement.pin {
+            let Some(sample) = binding.at(local_frame, corner, area)? else {
+                return Ok(());
+            };
+            Some(sample)
+        } else {
+            None
+        };
+        // A generated path already contains the full premultiplied canvas.
+        // For a lone tracking warp, read it directly. This skips the copy
+        // through a second canvas and the intervening 8-bit alpha rounding.
+        let direct = layer.full_canvas && placement.effects.is_empty();
+        let mapped = pin.as_ref().filter(|_| direct);
+        let has_effects = !placement.effects.is_empty() || (pin.is_some() && !direct);
         let lookup = if has_effects {
             Affine2::IDENTITY
         } else {
@@ -223,7 +239,11 @@ impl Pixels {
             && origin == Vec2::ZERO;
         // Skip rows outside unrotated labels, while retaining the original
         // per-pixel crop for fractional edges. Paths may extend outside the rect.
-        let [start, end] = if crop && !layer.full_canvas && lookup == Affine2::IDENTITY {
+        let [start, end] = if let Some(map) = mapped
+            && lookup == Affine2::IDENTITY
+        {
+            map.rows(pixels.y, [w, h])
+        } else if crop && !layer.full_canvas && lookup == Affine2::IDENTITY {
             [corner.y.floor() - 1., (corner.y + area.y).ceil() + 1.]
                 .map(|y| y.clamp(0., h as f32) as usize * w as usize)
         } else {
@@ -241,6 +261,12 @@ impl Pixels {
             .for_each(|(i, (rgb, rgba))| {
                 let i = i + start;
                 let at = |image: &Pixels| {
+                    if let Some(map) = mapped {
+                        let p = vec2((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
+                        return map.color(lookup.transform_point2(p * pixels), |q| {
+                            image.sample(q / out)
+                        });
+                    }
                     if native {
                         image.data[i]
                     } else {
@@ -288,10 +314,11 @@ impl Pixels {
                     }
                 }
             });
-        if !placement.effects.is_empty() {
+        if has_effects {
             effects::apply(
                 frame,
                 &placement.effects,
+                pin,
                 local_frame,
                 [origin.x, origin.y, extent.x, extent.y],
                 authored,

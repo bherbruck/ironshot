@@ -57,6 +57,7 @@ pub(crate) struct Settings {
     pub child: Option<Rc<RefCell<Child>>>,
     pub clock: Option<Clock>,
     pub canvas: Option<[u32; 2]>,
+    pub pin: Option<serde_json::Value>,
     pub transform: Option<Transform>,
     pub effects: Vec<serde_json::Value>,
     pub fit_align: Option<FitAlign>,
@@ -269,6 +270,12 @@ impl Plate {
             start: settings.span.start,
             clock: settings.clock,
             placement: Placement {
+                pin: tracked::compile(
+                    settings.pin.as_ref(),
+                    span,
+                    settings.canvas,
+                    settings.effects.len(),
+                )?,
                 luts: settings.luts,
                 fit_align,
                 transform,

@@ -19,6 +19,10 @@ try {
   const candidate = page.locator("#native");
   const slider = page.locator("input");
   assert.equal(await menu.inputValue(), "query");
+  const tracked = {
+    pin: { initial: 36, frames: [0, 1, 2, 36, 37, 72, 108, 143], length: 144 },
+    weave: { initial: 24, frames: [0, 1, 23, 24, 25, 39, 72, 95], length: 96 },
+  };
   let pairs = 0;
   for (const scene of [
     "bearing",
@@ -36,6 +40,8 @@ try {
     "motion",
     "retime",
     "events",
+    "pin",
+    "weave",
     "shutter",
     "sweep",
   ]) {
@@ -44,14 +50,20 @@ try {
     const flux = scene === "flux";
     const sweep = scene === "sweep" || flux;
     const retime = scene === "retime" || scene === "events";
-    const motion = scene === "motion" || title || shutter || retime;
+    const study = tracked[scene];
+    const motion = scene === "motion" || title || shutter || retime || !!study;
     const cpuReference = ["volume", "rings", "coated"].includes(scene);
     await page.click(`button[data-id="${scene}"]`);
     await page.waitForSelector(
-      `#native[src="${scene}-${flux ? "frame72-native" : sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
+      `#native[src="${scene}-${study ? "frame" + study.initial : flux ? "frame72-native" : sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
     );
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
-    assert.equal(keys.length, scene === "patina" || flux ? 5 : sweep ? 3 : scene === "events" ? 13 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
+    if (study) {
+      assert.deepEqual(keys, study.frames.map((frame) => "frame" + frame));
+      assert.match(await page.getAttribute("#guide", "href"), /\/docs\/project-pins\.md$/);
+      assert.equal(await page.getAttribute("nav a", "href"), "../#" + scene);
+      assert.ok((await page.textContent("#edit")).includes("24 fps. " + study.length + " frames."));
+    } else assert.equal(keys.length, scene === "patina" || flux ? 5 : sweep ? 3 : scene === "events" ? 13 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
     const poses = flux
       ? ["frame0", "frame24", "frame48", "frame72", "frame96", "frame120"]
       : sweep
@@ -106,6 +118,23 @@ try {
     assert.equal(await slider.inputValue(), "100");
     await slider.press("Home");
     assert.equal(await slider.inputValue(), "0");
+  }
+  for (const [scene, study] of Object.entries(tracked)) {
+    await page.goto(url + "#" + scene + "/play");
+    await page.waitForFunction((id) => {
+      const video = document.querySelector("video");
+      return !video.hidden && video.currentTime > 0 && video.currentSrc.includes(id + ".");
+    }, scene);
+    assert.equal(await page.getAttribute("#a", "href"), scene + ".mp4");
+    const target = study.initial + 1;
+    const duration = await page.locator("video").evaluate((video, frame) => {
+      video.pause();
+      video.currentTime = frame / 24;
+      return video.duration;
+    }, target);
+    assert.equal(Math.round(duration * 24), study.length);
+    await page.click("#watch");
+    await page.waitForSelector(`#native[src="${scene}-frame${target}.png"]`);
   }
   await page.goto(url + "#events/play");
   await page.waitForFunction(() => {

@@ -1,5 +1,6 @@
 //! Resolve the source picture, event and screen-space position of each sample.
 mod clock;
+pub(crate) use clock::MovieIndex;
 mod projection;
 
 use super::{Input, Position, ops, parent};
@@ -62,7 +63,7 @@ fn number(value: &Value) -> Result<u32> {
         .try_into()?)
 }
 impl<'a> Layer<'a> {
-    fn read(doc: &'a Value, path: &Path, id: &str) -> Result<Self> {
+    fn read(doc: &'a Value, path: &Path, id: &str, film: &Value) -> Result<Self> {
         let clip = doc["clips"]
             .as_array()
             .context("expected a Bloodshot v1 project")?
@@ -83,11 +84,11 @@ impl<'a> Layer<'a> {
             clip,
             canvas: serde_json::from_value(doc["size"].clone())?,
             span: first..end,
-            source: Source::new(doc, parent(path), clip)?,
+            source: Source::from_film(doc, parent(path), clip, film)?,
         })
     }
     fn pinned(&self) -> bool {
-        self.clip.get("pin").is_some()
+        !self.clip["pin"].is_null()
     }
     fn project(&self, frame: u32) -> Result<projection::Projection> {
         projection::project(self.doc, self.clip, self.canvas, self.source.size, frame)
@@ -237,16 +238,8 @@ impl Options {
             uv.iter().all(|x| (0.0..=1.0).contains(x)),
             "expected normalized UV coordinates in 0..1"
         );
-        let mut render_doc = doc.clone();
-        // Tracking data is evaluated by the sampler on source pictures.
-        // Validate the underlying edit separately from these bindings.
-        if let Some(clips) = render_doc["clips"].as_array_mut() {
-            for clip in clips.iter_mut().filter_map(Value::as_object_mut) {
-                clip.remove("pin");
-            }
-        }
-        let prepared = crate::bloodshot::prepare_value(render_doc, path, false)?;
-        let outer = Layer::read(&doc, path, &self.clip)?;
+        let prepared = crate::bloodshot::prepare_value(doc.clone(), path, false)?;
+        let outer = Layer::read(&doc, path, &self.clip, &prepared.film)?;
         let resolve = |p: &Position| p.resolve(rate, &prepared.markers);
         let lo = self
             .from
@@ -277,7 +270,15 @@ impl Options {
                 .as_ref()
                 .context("--inside requires a composition")?;
             child = crate::batch::project(path, &[])?;
-            Some(Layer::read(&child, path, id)?)
+            let media = outer.clip["src"]
+                .as_str()
+                .context("missing composition source")?;
+            Some(Layer::read(
+                &child,
+                path,
+                id,
+                &prepared.film["compositions"][media],
+            )?)
         } else {
             None
         };

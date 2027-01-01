@@ -10,7 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
+HERE = Path(__file__).resolve().parent
+ROOT = HERE if (HERE / "bloodshot").is_dir() else HERE.parent / "examples"
 CASES = (
     "events assembly --events",
     "events assembly --event-id align --uv 0.494 0.4375",
@@ -32,6 +33,12 @@ CASES = (
     "events sheet --uv 0 0",
     "motion indicator --uv 0 0",
     "events assembly --from @rush --to 84 --event-kind inspection --step 2",
+    "pin plate --uv 0.5 0.5",
+    "pin name --uv 0.75 0.3",
+    "weave weave --uv 0.5 0.5",
+    "weave weave --uv 0.31 0.73",
+    "weave weave --uv 0 0",
+    "weave weave --uv 1 1",
 )
 
 
@@ -55,7 +62,7 @@ def compare(actual, expected, path):
 
 def run(program, case):
     file, *args = case.split()
-    cmd = [program, "project", "sample", f"examples/bloodshot/{file}.json", "--clip", *args]
+    cmd = [program, "project", "sample", f"bloodshot/{file}.json", "--clip", *args]
     sample = json.loads(subprocess.check_output(cmd, cwd=ROOT))
     if not sample.get("ok"):
         raise ValueError(f"{case} failed: {sample}")

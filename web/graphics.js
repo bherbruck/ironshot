@@ -28,6 +28,7 @@ class FilmGraphics {
           return (
             s &&
             (s.generator ||
+              s.pin ||
               s.transform ||
               s.fit_align ||
               s.effects?.length ||
@@ -93,7 +94,7 @@ class FilmGraphics {
     this.mixer = new wasm_bindgen.MotionMixer(JSON.stringify({ groups, group_canvas, spans }));
     try {
       for (const [id, path] of Object.entries(luts ?? {})) this.mixer.lut(id, resource(path));
-      for (const { shot, index } of sequence.entries) {
+      for (const { shot, index, pin, length } of sequence.entries) {
         if (!shot.plate) continue;
         const s = shot.plate.settings;
         let font = new Uint8Array();
@@ -104,7 +105,8 @@ class FilmGraphics {
             : resource(name);
         }
         try {
-          this.#indices.set(index, this.mixer.add(JSON.stringify(s), font));
+          const placement = pin ? { ...s, pin, length } : s;
+          this.#indices.set(index, this.mixer.add(JSON.stringify(placement), font));
         } catch (e) {
           throw Error("Clip " + shot.name + ". " + (e.message ?? e));
         }

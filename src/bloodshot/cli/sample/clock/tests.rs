@@ -11,7 +11,7 @@ fn sequence_clock_holds_integral_pictures_and_keeps_fractional_rate_pts() -> Res
             "files":["frame.png","frame.png","frame.png"]}}
     });
     let clip = json!({"at":9,"src":"s","in":2,"speed":"-1/2","duration":5});
-    let source = Source::new(&doc, root.path(), &clip)?;
+    let source = Source::media(&doc, root.path(), &clip)?;
     assert_eq!(source.size, [2, 1]);
     assert_eq!(source.frame_origin, 71);
     assert_eq!(source.speed_sign, -1);
@@ -30,7 +30,7 @@ fn sequence_clock_holds_integral_pictures_and_keeps_fractional_rate_pts() -> Res
     );
     let clip = json!({"at":3,"src":"s","duration":4,"ramp":{"offset":1,
         "keys":[{"at":0,"speed":"1/2"},{"at":5,"speed":"1/2"}]}});
-    let source = Source::new(&doc, root.path(), &clip)?;
+    let source = Source::media(&doc, root.path(), &clip)?;
     assert_eq!(source.picture(3)?.0, 0);
     assert_eq!(source.picture(4)?.0, 1);
     assert_eq!(source.picture(5)?.0, 1);
@@ -53,9 +53,16 @@ fn pin_samples_fractional_motion_then_holds_only_while_inside_the_track() -> Res
         ]
     });
     fs::write(root.path().join("track.json"), serde_json::to_vec(&track)?)?;
-    let doc = json!({"size":[64,64],"rate":"24","media":{"card":{"type":"solid"}}});
-    let clip = json!({"src":"card","at":50,"duration":7,"pin":{"path":"track.json","rate":"12"}});
-    let source = Source::new(&doc, root.path(), &clip)?;
+    let doc = json!({"version":1,"size":[64,64],"rate":"24","media":{"card":{"type":"solid"}},"clips":[
+        {"id":"selected","src":"card","track":7,"at":50,"in":0,"duration":7,"pin":{"path":"track.json","rate":"12"}},
+        {"id":"other","src":"card","track":1,"at":50,"in":0,"duration":7,"pin":{"path":"track.json","rate":"24"}}
+    ]});
+    let film =
+        crate::bloodshot::prepare_value(doc.clone(), &root.path().join("project.json"), false)?
+            .film;
+    // The query reuses the compiled data even if the track subsequently changes.
+    fs::remove_file(root.path().join("track.json"))?;
+    let source = Source::from_film(&doc, root.path(), &doc["clips"][0], &film)?;
     let pin = |frame| source.pin(frame, [0.5, 0.5])?.context("missing pin");
     let half = pin(51)?;
     assert_eq!(half.clock, "1/2");

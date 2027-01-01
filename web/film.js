@@ -69,10 +69,16 @@ class FilmFiles {
     this.files = Array.from(files);
     if (this.files.length > 4096) throw Error("Select a smaller folder with up to 4,096 files.");
     const projects = this.files.filter((f) => /\.json$/i.test(f.name));
-    if (!projects.length || projects.length > 5)
-      throw Error("Select one film JSON file and at most four linked compositions.");
+    // JSON sidecars can accompany every clip. Keep the same aggregate
+    // discovery budget as five 4 MiB projects, and count films after parsing.
+    if (!projects.length || projects.reduce((sum, f) => sum + f.size, 0) > 20 << 20)
+      throw Error(
+        "Select one film JSON file and at most four linked compositions (20 MiB total JSON).",
+      );
     this.#shared = {
       projects,
+      tracks: new Map(),
+      trackBytes: 0,
       cache: new Map(),
       plates: new Map(),
       waves: new Map(),
@@ -90,6 +96,11 @@ class FilmFiles {
     return file.webkitRelativePath?.split("/").slice(0, -1) ?? [];
   }
 
+  static async #readText(file) {
+    if (file.text) return file.text();
+    return new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+  }
+
   // Select by composition links, never by filename or file-picker order.
   // Inspect only bounded JSON candidates. No media decoders run here.
   async #discover() {
@@ -100,10 +111,17 @@ class FilmFiles {
     for (const file of projects) {
       let text, raw;
       try {
-        text = await file.text();
+        text = await FilmFiles.#readText(file);
         raw = JSON.parse(text);
       } catch {
         throw Error("The film must be valid JSON. Check " + file.name + ".");
+      }
+      // Track documents have their own version field, but no timeline.
+      // Do not mistake them for alternate roots, even if selected first.
+      if (Array.isArray(raw?.frames) && !raw.media && !raw.clips && !raw.tracks) {
+        this.#shared.tracks.set(file, raw);
+        this.#shared.trackBytes += file.size;
+        continue;
       }
       const links = new Map();
       const directory = FilmFiles.#directory(file);
@@ -123,13 +141,16 @@ class FilmFiles {
       }
       documents.set(file, { file, text, directory, links, version: raw?.version });
     }
-    const roots = projects.filter((file) => !referenced.has(file));
+    if (!documents.size) throw Error("Select one film JSON file alongside the tracking data.");
+    if (documents.size > 5) throw Error("Choose at most four linked compositions.");
+    const roots = [...documents.keys()].filter((file) => !referenced.has(file));
     if (!roots.length) throw Error("Composition cycle in the selected JSON files.");
     if (roots.length !== 1)
       throw Error("Ambiguous film selection. Select one film JSON and only its linked children.");
     const root = documents.get(roots[0]);
     for (const child of referenced) {
       const doc = documents.get(child);
+      if (!doc) throw Error("A motion track cannot be used as a composition.");
       if (doc.links.size)
         throw Error("Only one level of linked compositions is supported. Check for cycles.");
       if (doc.version !== 1) throw Error("A composition must be a Bloodshot v1 project.");
@@ -158,6 +179,31 @@ class FilmFiles {
     if (!child || child.directory.join("/") !== directory.join("/"))
       throw Error("No linked child composition for " + input + ".");
     return child;
+  }
+
+  async track(input) {
+    await this.#initialize();
+    if (typeof input !== "string" || !/\.(track|json)$/i.test(input))
+      throw Error("A pin needs a local .track or .json file.");
+    const { file } = this.#resolve(input, "motion track");
+    const { tracks } = this.#shared;
+    if (!tracks.has(file)) {
+      if (/\.json$/i.test(file.name)) throw Error("Expected tracking frames in " + input + ".");
+      if (file.size > 4 << 20 || this.#shared.trackBytes + file.size > 20 << 20)
+        throw Error("Use motion tracks up to 4 MiB each and 20 MiB in total.");
+      this.#shared.trackBytes += file.size;
+      tracks.set(
+        file,
+        FilmFiles.#readText(file).then((text) => {
+          try {
+            return JSON.parse(text);
+          } catch {
+            throw Error("Invalid motion track JSON in " + input + ".");
+          }
+        }),
+      );
+    }
+    return tracks.get(file);
   }
 
   async plate(input) {
@@ -426,7 +472,10 @@ class FilmProject {
           if (names?.has(spec)) item.name = names.get(spec).slice(0, 80);
           items.push({ ...item, track });
           previousEnd = spec.end;
-          if (new ShotSequence(items, clock, { ...children, events: film.events }).entries.at(-1).end !== previousEnd)
+          if (
+            new ShotSequence(items, clock, { ...children, events: film.events }).entries.at(-1)
+              .end !== previousEnd
+          )
             throw Error(
               "Shots cannot nest or overlap twice. Leave one clean frame between transitions.",
             );
@@ -469,6 +518,7 @@ class FilmProject {
             "plate_rate",
             "plate_clock",
             "event_source",
+            "pin",
             "plate_ramp",
             "plate_keys",
             "plate_exposure",
@@ -804,7 +854,11 @@ class FilmProject {
         return input(name, bytes);
       });
     }
-    const bytes = new TextEncoder().encode(JSON.stringify(document, null, 2) + "\n");
+    // Dense tracking grids contain thousands of short coordinate pairs.
+    // Try compact JSON before rejecting a valid film for indentation alone.
+    const encode = (spaces) => new TextEncoder().encode(JSON.stringify(document, null, spaces) + "\n");
+    let bytes = encode(2);
+    if (bytes.length > 4 << 20) bytes = encode(0);
     if (bytes.length > 4 << 20) throw Error("Film JSON exceeds 4 MiB. Trim long animated shots.");
     return { bytes, assets, notices: [...notices] };
   }

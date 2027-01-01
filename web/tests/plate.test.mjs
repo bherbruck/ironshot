@@ -14,7 +14,16 @@ const ramp = {
   ],
 };
 const rampClock = { first: 2, speed: [1, 1], rate: [24, 1] };
-const source = ["timeline", "audio", "movie", "movie-clock", "plate", "sequence", "film"]
+const source = [
+  "timeline",
+  "audio",
+  "movie",
+  "movie-clock",
+  "plate",
+  "graphics",
+  "sequence",
+  "film",
+]
   .map((file) => readFileSync(new URL("../" + file + ".js", import.meta.url), "utf8"))
   .join("\n");
 const {
@@ -23,18 +32,26 @@ const {
   ShotSequence,
   FilmProject,
   ViewerProject,
+  FilmGraphics,
   PlatePool,
   filmArchive,
   MovieClock,
   webm,
 } = runInNewContext(
   source +
-    "\n({PlateAsset,PlateClip,ShotSequence,FilmProject,ViewerProject,PlatePool,filmArchive,MovieClock,webm})",
+    "\n({PlateAsset,PlateClip,ShotSequence,FilmProject,ViewerProject,FilmGraphics,PlatePool,filmArchive,MovieClock,webm})",
   {
     Blob,
     TextEncoder,
     TextDecoder,
     wasm_bindgen: {
+      MotionMixer: class {
+        placements = [];
+        add(json) {
+          return this.placements.push(JSON.parse(json)) - 1;
+        }
+        free() {}
+      },
       ramp_clock(json, n, d, first, length) {
         const { keys, offset = 0 } = JSON.parse(json);
         assert.deepEqual(keys, ramp.keys);
@@ -798,6 +815,102 @@ test("plate layer settings reject malformed controls and competing generator sou
   const generator = { type: "gradient", from: "#ffffff", to: "#000000" };
   for (const asset of [still, video, PlateAsset.solid([0, 0, 0, 1])])
     assert.throws(() => new PlateClip(asset, { ...base, generator }), /generator/);
+});
+
+const pinTrack = JSON.parse(
+  readFileSync(new URL("../../examples/bloodshot/deck.track", import.meta.url), "utf8"),
+);
+
+test("pinned plates share trimmed native and Wasm clocks while portable edits retain original keys", async () => {
+  const rate = [30000, 1001];
+  const moviePin = {
+    track: pinTrack,
+    project_rate: rate,
+    pictures: [4, 3, 3, 7, 9, 12],
+    picture_blur: 0.25,
+  };
+  const timePin = { track: pinTrack, project_rate: rate, rate: [8, 1], in: [-1, 2], loss: "hold" };
+  const film = {
+    rate,
+    size: [960, 540],
+    tracks: [moviePin, timePin].map((pin) => [
+      {
+        solid: [1, 0, 0, 1],
+        start: 0,
+        end: 6,
+        pin,
+        plate_canvas: [960, 540],
+        plate_rect: [160, 94, 640, 352],
+      },
+    ]),
+  };
+  const read = async (text) =>
+    FilmProject.read([{ name: "pin.json", size: text.length, text: async () => text }], output);
+  const loaded = await read(JSON.stringify(film));
+  const original = loaded.sequence;
+  const items = original.items.map((item) => ({ ...item, first: 2, last: 4 }));
+  const trimmed = new ShotSequence(items, rate, original.meta);
+  assert.ok(FilmGraphics.required(trimmed), "A solid with only a pin must use MotionMixer");
+  const compiled = new FilmGraphics(trimmed);
+  const expected = [
+    { ...moviePin, pictures: [3, 7, 9] },
+    { ...timePin, in: [127, 3750] },
+  ];
+  for (const [index, placement] of compiled.mixer.placements.entries()) {
+    assert.equal(placement.length, 3);
+    assert.deepEqual(placement.pin, expected[index]);
+  }
+  compiled.free();
+  const packed = ViewerProject.packSequence(loaded, trimmed, loaded.edit);
+  const { sequence } = await ViewerProject.unpack(packed);
+  assert.deepEqual(JSON.parse(JSON.stringify(sequence.items.map((s) => s.plate.settings.pin))), [
+    moviePin,
+    timePin,
+  ]);
+  const bundle = FilmProject.write(sequence, 1, undefined, true);
+  const json = new TextDecoder().decode(bundle.bytes);
+  assert.deepEqual(
+    JSON.parse(json).tracks.map((row) => row[0].pin),
+    expected,
+  );
+  assert.equal(bundle.assets.size, 0, "No external tracker sidecar");
+  assert.ok(Buffer.from(await filmArchive(bundle).arrayBuffer()).includes(bundle.bytes));
+  const restored = await read(json);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(restored.sequence.entries.map((entry) => entry.pin))),
+    expected,
+  );
+  const scaled = JSON.parse(new TextDecoder().decode(FilmProject.write(sequence, 2).bytes));
+  assert.deepEqual(
+    scaled.tracks.map((row) => row[0].pin),
+    expected,
+  );
+});
+
+test("pin clock validation rejects unresolved paths, wrong spans, bad ratios and accidental retiming", () => {
+  const clip = (extras) =>
+    new PlateClip(still, {
+      ...base,
+      plate_canvas: [960, 540],
+      pin: { track: pinTrack, project_rate: [24, 1], ...extras },
+    });
+  for (const invalid of [
+    { rate: [1, 1], path: "deck.track" },
+    { rate: [24, 1], in: [1, 0] },
+    { rate: [24, 1], project_rate: [0, 1] },
+    { rate: [0, 1] },
+    { pictures: [1] },
+    { pictures: Array(48).fill(-1) },
+    { pictures: Array(48).fill(2), rate: [1, 1] },
+  ])
+    assert.throws(() => clip(invalid), /pin/i);
+  const plate = clip({ rate: [8, 1] });
+  assert.throws(() => new ShotSequence([{ ...shot, plate, rate: -1 }]), /pinned/);
+  assert.throws(() => new ShotSequence([{ ...shot, plate, last: 48 }]), /out frame/);
+  const precise = clip({ rate: [8, 1], in: [1, 1_000_000] });
+  assert.throws(() => new ShotSequence([{ ...shot, plate: precise, first: 1 }]), /precision/);
+  const cut = new ShotSequence([{ ...shot, plate: precise, first: 3 }]);
+  assert.deepEqual([...cut.entries[0].pin.in], [1_000_001, 1_000_000]);
 });
 
 test("portable v4 keeps WAV and plate pools separate", async () => {

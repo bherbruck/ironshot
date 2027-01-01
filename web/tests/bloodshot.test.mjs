@@ -985,3 +985,181 @@ test("unsupported v1 fields, unresolved files and invalid source spans fail befo
     await assert.rejects(read(doc), message);
   }
 });
+
+const guideTrack = JSON.parse(example("deck.track"));
+const jsonFile = (name, doc) => {
+  const text = JSON.stringify(doc);
+  return { name, size: Buffer.byteLength(text), text: async () => text };
+};
+const pinDoc = (pin = {}) => ({
+  version: 1,
+  rate: 24,
+  size: [960, 540],
+  media: { card: { type: "solid", color: "#33cc99" }, rush: "coupling.mp4" },
+  clips: [clip("card", "card", 0, { duration: 4, pin: { path: "deck.track", ...pin } })],
+});
+
+test("the planar study opens with its local deck track and exports self-contained pin data", async () => {
+  const doc = JSON.parse(example("pin.json"));
+  const project = await read(doc, [file("deck.track", example("deck.track"))]);
+  const pinned = doc.clips.filter((c) => c.pin);
+  assert.ok(pinned.length);
+  const film = exportFilm(project.sequence);
+  const layers = film.tracks.flat().filter((shot) => shot.pin);
+  assert.equal(layers.length, pinned.length);
+  for (const { pin } of layers) {
+    assert.equal(pin.path, undefined);
+    assert.deepEqual(pin.track, guideTrack);
+  }
+});
+
+test("a shared .track is read once, preserving raw homographies and reduced signed rates on native and portable export", async () => {
+  const source = jsonFile("deck.track", guideTrack);
+  let reads = 0;
+  const doc = pinDoc({
+    rate: "48000/2002",
+    in: "-3/6",
+    loss: "hide",
+    min_confidence: 0.4,
+    after_effects: 0,
+  });
+  doc.clips.push(clip("again", "card", 1, { duration: 4, pin: { path: "deck.track", rate: 8 } }));
+  const project = await read(doc, [
+    {
+      ...source,
+      text: () => {
+        reads++;
+        return source.text();
+      },
+    },
+  ]);
+  assert.equal(reads, 1);
+  const expected = {
+    rate: [24000, 1001],
+    in: [-1, 2],
+    project_rate: [24, 1],
+    track: guideTrack,
+    loss: "hide",
+    min_confidence: 0.4,
+    after_effects: 0,
+  };
+  for (const { sequence } of [project, await pack(project)]) {
+    assert.deepEqual(plain(sequence.items[0].plate.settings.pin), expected);
+    const native = exportFilm(sequence);
+    assert.deepEqual(native.tracks[0][0].pin, expected);
+    assert.deepEqual(native.tracks[1][0].pin.in, [0, 1]);
+    const reopened = await read(native, []);
+    assert.deepEqual(plain(reopened.sequence.items[0].plate.settings.pin), expected);
+  }
+});
+
+test("tracking JSON sidecars are not project roots and resolve relative to child folders", async () => {
+  const doc = pinDoc({ rate: 12, path: "camera.json" });
+  const parent = {
+    ...parentEdit(),
+    rate: 24,
+    size: doc.size,
+    clips: [clip("parent", "unit", 0, { duration: 4 })],
+  };
+  const selected = [
+    jsonFile("assets/camera.json", guideTrack),
+    jsonFile("camera.json", { ...guideTrack, from: 99 }),
+    jsonFile("assets/unit.json", doc),
+    jsonFile("edit.json", parent),
+  ].map((f) => ({ ...f, name: f.name.split("/").at(-1), webkitRelativePath: "project/" + f.name }));
+  const { sequence } = await FilmProject.read(selected, output);
+  assert.deepEqual(
+    plain(sequence.meta.compositions.unit.items[0].plate.settings.pin.track),
+    guideTrack,
+  );
+  await assert.rejects(
+    read(doc, [jsonFile("camera.json", guideTrack), jsonFile("other.json", doc)]),
+    /Ambiguous film/,
+  );
+  await assert.rejects(
+    read(doc, [jsonFile("camera.json", guideTrack), jsonFile("camera.json", guideTrack)]),
+    /Ambiguous motion track/,
+  );
+});
+
+test("plate binding follows movie PTS, picture clocks, holds and reverse across cuts", async () => {
+  const doc = pinDoc({ plate: { track: 1, src: "rush" }, picture_blur: 0.5 });
+  doc.clips[0].duration = 9;
+  // Local movie PTS are 0,22,42,79,103,118 ms. At 24 fps the time clock skips
+  // pictures 2 and 4. A direct pictures clock indexes them independently.
+  doc.clips.push(
+    clip("reverse", "rush", 1, { at: 7, duration: 2, in: 3, speed: -1, audio: false }),
+    clip("hold", "rush", 1, { at: 4, duration: 3, in: 1, speed: 0, audio: false }),
+    clip("before", "rush", 1, { duration: 4, audio: false }),
+    clip("ordinal", "rush", 2, { in: 1, duration: 4, clock: "pictures", audio: false }),
+    clip("label", "card", 3, { duration: 4, pin: { plate: "ordinal", path: "deck.track" } }),
+  );
+  const project = await read(doc, [...files, jsonFile("deck.track", guideTrack)]);
+  for (const { sequence } of [project, await pack(project)]) {
+    const tracks = exportFilm(sequence).tracks;
+    assert.deepEqual(tracks[0][0].pin, {
+      pictures: [0, 1, 3, 5, 1, 1, 1, 5, 3],
+      project_rate: [24, 1],
+      track: guideTrack,
+      picture_blur: 0.5,
+    });
+    assert.deepEqual(tracks[3][0].pin.pictures, [1, 2, 3, 4]);
+  }
+});
+
+test("a plate binding uses the ramp's integrated ordinals even when media time differs", async () => {
+  const doc = pinDoc({ plate: "ramp" });
+  doc.rate = "30000/1001";
+  doc.clips[0].at = 1;
+  doc.clips.push(
+    clip("ramp", "rush", 1, {
+      in: 1,
+      duration: 5,
+      audio: false,
+      ramp: { offset: 1, keys: rampKeys },
+    }),
+  );
+  const { sequence } = await read(doc, [...files, jsonFile("deck.track", guideTrack)]);
+  assert.deepEqual(plain(sequence.items[0].plate.settings.pin.pictures), [2, 3, 5, 7]);
+});
+
+test("clone donors must show the plate movie at identical picture ordinals", async () => {
+  const doc = pinDoc({ plate: "source", clone: { offset: [-8, 2], smooth: 1 } });
+  const assets = [...files, jsonFile("deck.track", guideTrack)];
+  const target = doc.clips[0];
+  Object.assign(target, { src: "rush", audio: false });
+  doc.clips.push(clip("source", "rush", 1, { duration: 4, audio: false }));
+  const { sequence } = await read(doc, assets);
+  assert.deepEqual(exportFilm(sequence).tracks[0][0].pin.clone, target.pin.clone);
+  target.in = 1;
+  await assert.rejects(read(doc, assets), /same movie pictures/);
+  target.in = 0;
+  target.rect = [0, 0, 16, 16];
+  await assert.rejects(read(doc, assets), /full-frame/);
+});
+
+test("pin preflight rejects partial coverage, invalid clocks, track paths and malformed observations", async () => {
+  const assets = [...files, jsonFile("deck.track", guideTrack)];
+  for (const [pin, error] of [
+    [{}, /tracking rate/],
+    [{ plate: "x", rate: 24 }, /either/],
+    [{ plate: "x", in: 0 }, /either/],
+    [{ rate: "1/2" }, /tracking rate/],
+    [{ rate: 24, in: "1/1000001" }, /denominator/],
+    [{ rate: 24, in: 0.125 }, /fraction/],
+    [{ plate: "absent" }, /Unknown movie/],
+    [{ plate: "card" }, /enabled movie/],
+    [{ rate: 24, after_effects: 1 }, /after_effects/],
+    [{ rate: 24, pictures: [] }, /field/],
+    [{ rate: 24, path: "../deck.track" }, /folder/],
+    [{ rate: 24, path: "missing.track" }, /Missing motion track/],
+  ])
+    await assert.rejects(read(pinDoc(pin), assets), error);
+  const doc = pinDoc({ plate: "source" });
+  doc.clips.push(clip("source", "rush", 1, { duration: 3, audio: false }));
+  await assert.rejects(read(doc, assets), /cover frame 3/);
+  await assert.rejects(
+    read(pinDoc({ rate: 24 }), [jsonFile("deck.track", { ...guideTrack, to: 2 })]),
+    /motion track/,
+  );
+});

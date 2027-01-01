@@ -83,6 +83,7 @@ pub(crate) fn validate(effects: &[Value], duration: u32, luts: &Luts) -> Result<
 pub(crate) fn apply(
     frame: &mut Frame,
     effects: &[Value],
+    pin: Option<super::tracked::Sample>,
     local_frame: f64,
     fitted: [f32; 4],
     authored: [u32; 2],
@@ -91,14 +92,24 @@ pub(crate) fn apply(
     luts: &Luts,
     backdrop: Option<&Frame>,
 ) -> Result<()> {
-    if effects.is_empty() {
+    if effects.is_empty() && pin.is_none() {
         return Ok(());
     }
     ensure!(
         local_frame.is_finite() && !authored.contains(&0),
         "invalid effect time or canvas"
     );
-    let ops = stack(effects, local_frame, luts)?;
+    let mut ops = stack(effects, local_frame, luts)?;
+    if let Some(pin) = pin {
+        ops.insert(
+            pin.after,
+            Effect::Local(Box::new(move |image| {
+                image.filter(|source, pixel, _| {
+                    pin.color(pixel / source.scale, |at| source.sample(at, true))
+                });
+            })),
+        );
+    }
     let w = frame.width() as usize;
     let h = frame.height() as usize;
     let planes = frame.planes_mut();

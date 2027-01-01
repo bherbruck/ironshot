@@ -1027,9 +1027,14 @@
         motion: { marker: "fan", shot: "card3" },
         retime: { marker: "rush", shot: "assembly" },
         events: { marker: "rush", shot: "assembly" },
+        pin: { marker: "swing", shot: "drawing" },
+        weave: { marker: "rise", shot: "weave" },
       };
       const files = source
         .filter(([name]) => {
+          if (study === "pin" || study === "weave")
+            return name === study + ".json" || name === (study === "pin" ? "deck.track" : "weave.track");
+          if (name.endsWith(".track")) return false;
           if (study === "retime" || study === "events")
             return name === study + ".json" || name === "coupling.webm";
           return !Object.hasOwn(target, name.split(".")[0]) || name === study + ".json";
@@ -1514,6 +1519,8 @@
     $("sampleShutter").onclick = () => openStudy("shutter");
     $("sampleRetime").onclick = () => openStudy("retime");
     $("sampleEvents").onclick = () => openStudy("events");
+    $("samplePin").onclick = () => openStudy("pin");
+    $("sampleWeave").onclick = () => openStudy("weave");
     $("file").onchange = (event) => openFiles(event.target.files);
     for (const [button, input] of [
       ["openFilm", "filmFiles"],
@@ -1848,7 +1855,7 @@
     backend.disabled = false;
     if (["#coupling", "#coated", "#patina", "#flux"].includes(location.hash)) openExample(location.hash.slice(1));
     draw();
-    if (["#titles", "#motion", "#shutter", "#retime", "#events"].includes(location.hash)) await openStudy(location.hash.slice(1));
+    if (["#titles", "#motion", "#shutter", "#retime", "#events", "#pin", "#weave"].includes(location.hash)) await openStudy(location.hash.slice(1));
     loading.hidden = true;
     document.body.dataset.ready = "true";
   } catch (error) {

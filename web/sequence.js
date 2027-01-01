@@ -237,6 +237,7 @@ class ShotSequence {
       this.length = Math.max(this.length, end);
       if (this.length > 72000) throw RangeError("Trim the sequence to 72,000 frames or fewer.");
       const entry = { index, shot, start, end, length, mix };
+      if (shot.plate?.settings.pin) entry.pin = shot.plate.pinWindow(shot);
       row.push(entry);
       this.entries.push(entry);
     }
@@ -846,6 +847,7 @@ class SequenceEditor {
         source.plateGrade ??
         (items.find((s) => s.project?.state.film?.grade)?.project.state.film.grade || "clip");
       const old = replace ? selected.plate.settings : {};
+      if (old.pin) throw Error("Add a new shot instead of replacing a tracked plate.");
       const plate = new PlateClip(asset, {
         ...source.clock.fields(),
         length,
@@ -1206,6 +1208,13 @@ class SequenceEditor {
     $("programMode").disabled = !entry;
     $("addShot").hidden = this.preview || this.editingChild;
     const plate = entry?.shot.plate;
+    const pinned = Boolean(entry?.pin);
+    $("rate").disabled = pinned;
+    $("rate").title = pinned ? "Pinned shots keep the authored tracking speed" : "";
+    $("replacePlate").disabled = pinned;
+    $("replacePlate").title = pinned
+      ? "Add a new shot instead of replacing a tracked plate"
+      : "Choose a different still or movie";
     $("editChild").hidden = plate?.asset.composition == null;
     $("updateShot").hidden = !entry || Boolean(plate) || this.preview;
     $("loadShot").hidden = !entry || Boolean(plate) || !this.preview;
@@ -1217,11 +1226,14 @@ class SequenceEditor {
       const source = plate.settings.plate_clock;
       const ramp = plate.settings.plate_ramp;
       $("editRamp").hidden =
-        !plate.asset.video || plate.asset.composition != null || !!plate.timeline.keys.length;
+        pinned ||
+        !plate.asset.video ||
+        plate.asset.composition != null ||
+        !!plate.timeline.keys.length;
       $("editRamp").toggleAttribute("data-active", !!ramp);
       $("editRamp").textContent = ramp ? "Ramp · " + ramp.keys.length + " keys" : "Speed ramp";
       $("sourceFirst").parentElement.hidden = $("sourceSpeed").parentElement.hidden =
-        !source || !!ramp;
+        pinned || !source || !!ramp;
       if (source) {
         $("sourceFirst").value = source.first;
         $("sourceSpeed").value = source.speed[1] === 1 ? source.speed[0] : source.speed.join("/");
@@ -1268,8 +1280,8 @@ class SequenceEditor {
       $("plateFps").value = plate.plateClock.toString();
       $("plateOffset").value = offset;
       $("plateFps").parentElement.hidden =
-        !plate.asset.video || plate.asset.composition != null || !!ramp;
-      $("plateOffset").parentElement.hidden = !plate.asset.video || !!ramp;
+        pinned || !plate.asset.video || plate.asset.composition != null || !!ramp;
+      $("plateOffset").parentElement.hidden = pinned || !plate.asset.video || !!ramp;
       $("plateSize").textContent = plate.settings.generator
         ? "Generated"
         : plate.asset.composition != null
@@ -1283,6 +1295,8 @@ class SequenceEditor {
                 plate.asset.height +
                 (plate.asset.linear ? " · " + plate.asset.linear.toUpperCase() : "") +
                 (plate.asset.video ? " · " + plate.asset.duration.toFixed(2) + " s" : "");
+      if (pinned)
+        $("plateSize").textContent += entry.pin.pictures ? " · Picture pin" : " · Tracked";
     }
     $("undoShot").disabled =
       !this.#previous || Boolean(this.sound.track.clips.length && !this.#previous.sequence.length);

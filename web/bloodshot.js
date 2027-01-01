@@ -364,6 +364,187 @@ class Bloodshot {
     }
   }
 
+  static #pinRatio(raw, trackingRate = false) {
+    if (
+      !Number.isSafeInteger(raw) &&
+      (typeof raw !== "string" || !/^[+-]?\d{1,16}(?:\/\d{1,9})?$/.test(raw))
+    )
+      throw Error("Use an integer or fraction string for the tracking clock.");
+    const [n, d = 1n] = String(raw).split("/").map(BigInt);
+    if (!d) throw Error("A pin denominator must be positive.");
+    let a = n < 0n ? -n : n,
+      b = d;
+    while (b) [a, b] = [b, a % b];
+    if (d / a > 1_000_000n) throw Error("A pin denominator cannot exceed 1,000,000.");
+    if (!Number.isSafeInteger(Number(n / a)))
+      throw Error("Tracking offset exceeds integer precision.");
+    if (trackingRate && (n < d || n > 240n * d))
+      throw Error("Choose a tracking rate from 1 to 240 fps.");
+    return [Number(n / a), Number(d / a)];
+  }
+
+  static #movieClock(entry, clock) {
+    if (!entry.plate?.video) throw Error(entry.clip.id + " must be an enabled movie clip.");
+    if (!entry.pick) {
+      const { plate_clock } = entry.shot;
+      if (plate_clock.pictures) entry.pick = (delta) => plate_clock.first + delta;
+      else if (entry.ramp) entry.pick = (delta) => entry.ramp[1 + 2 * delta];
+      else {
+        const sampler = new PlateClock(plate_clock, entry.clip.duration);
+        const select = BloodshotEvents.movie(entry.plate, clock);
+        entry.pick = (delta) => select(Number(sampler.time(delta)) / 1e9);
+      }
+    }
+    return entry.pick;
+  }
+
+  // Resolve the plate only after all clips have been checked. A selector
+  // may span several edits or refer to a track above the pinned layer.
+  static #pinPictures(target, clips, clock, track) {
+    const { clip, shot, plate } = target;
+    const { plate: selector, clone } = clip.pin;
+    let parts;
+    if (typeof selector === "string") {
+      this.#id(selector);
+      if (!clips.has(selector)) throw Error("Unknown movie plate " + selector + ".");
+      parts = [clips.get(selector)];
+    } else {
+      this.#fields(selector, ["track", "src"], "pin.plate");
+      this.#id(selector.src);
+      if (!Number.isInteger(selector.track) || selector.track < 0 || selector.track > 65535)
+        throw Error("Use an integer pin.plate.track from 0 to 65535.");
+      parts = [...clips.values()].filter(
+        ({ clip: c }) => c.track === selector.track && c.src === selector.src,
+      );
+    }
+    let donor;
+    if (clone !== undefined) {
+      this.#fields(clone, ["offset", "smooth"], "pin.clone");
+      const { offset, smooth = 0 } = clone;
+      const [w, h] = shot.plate_canvas;
+      if (
+        clip.pin.surface !== undefined ||
+        track.model === "surface" ||
+        track.width !== w ||
+        track.height !== h ||
+        plate?.width !== w ||
+        plate?.height !== h ||
+        clip.rect?.some((x, i) => x !== [0, 0, w, h][i])
+      )
+        throw Error("A clone requires a full-frame movie and planar track matching the canvas.");
+      if (
+        !Array.isArray(offset) ||
+        offset.length !== 2 ||
+        !offset.every((n, i) => Number.isFinite(n) && Math.abs(n) < shot.plate_canvas[i]) ||
+        !Number.isFinite(smooth) ||
+        smooth < 0 ||
+        smooth > 12
+      )
+        throw Error("Choose a clone offset overlapping the canvas and smoothing from 0 to 12.");
+      donor = this.#movieClock(target, clock);
+    }
+    const pictures = [];
+    for (const part of parts) {
+      const lo = Math.max(shot.start, part.shot.start);
+      const hi = Math.min(shot.end, part.shot.end);
+      if (lo >= hi) continue;
+      if (lo !== shot.start + pictures.length)
+        throw Error(
+          "Expected exactly one movie plate at frame " + (shot.start + pictures.length) + ".",
+        );
+      const pick = this.#movieClock(part, clock);
+      for (let frame = lo; frame < hi; frame++) {
+        const ordinal = pick(frame - part.shot.start);
+        if (donor && (plate !== part.plate || ordinal !== donor(frame - shot.start)))
+          throw Error("A clone must show the same movie pictures as its plate.");
+        pictures.push(ordinal);
+      }
+    }
+    if (pictures.length !== clip.duration)
+      throw Error("Movie plate does not cover frame " + (shot.start + pictures.length) + ".");
+    return pictures;
+  }
+
+  static async #pin(entry, clips, clock, pool) {
+    const { clip, shot } = entry;
+    this.#fields(
+      clip.pin,
+      [
+        "path",
+        "rate",
+        "in",
+        "plate",
+        "loss",
+        "min_confidence",
+        "after_effects",
+        "picture_blur",
+        "surface",
+        "clone",
+        "cloth",
+        "material",
+      ],
+      "pin",
+    );
+    const { path, plate, rate, in: offset = 0, ...options } = clip.pin;
+    if (Object.values(clip.pin).includes(null)) throw Error("A pin field cannot be null.");
+    if (clock.d > 1_000_000)
+      throw Error("Use a project rate denominator up to 1,000,000 for pins.");
+    const { loss = "hold", min_confidence = 0, picture_blur, after_effects = 0 } = options;
+    if (
+      !["hold", "hide", "error"].includes(loss) ||
+      !Number.isFinite(min_confidence) ||
+      min_confidence < 0 ||
+      min_confidence > 1
+    )
+      throw Error("Choose hold, hide or error for loss and a confidence from 0 to 1.");
+    const n = shot.effects?.length ?? 0;
+    if (n >= 16 || !Number.isInteger(after_effects) || after_effects < 0 || after_effects > n)
+      throw Error(
+        "A pin requires at most 15 effects and an after_effects index from zero to the effect count.",
+      );
+    if (plate !== undefined) {
+      if (rate !== undefined || Object.hasOwn(clip.pin, "in"))
+        throw Error("Choose either a movie plate or a tracking rate with an optional in point.");
+      if (
+        picture_blur !== undefined &&
+        (!Number.isFinite(picture_blur) || picture_blur < 0 || picture_blur > 1)
+      )
+        throw Error("Use a picture_blur value from 0 to 1.");
+    } else if (rate === undefined || picture_blur !== undefined || options.clone !== undefined)
+      throw Error(
+        "Give a tracking rate or bind a movie plate. Clone and picture_blur require a plate.",
+      );
+    const track = await pool.track(path);
+    if (
+      track?.version !== 1 ||
+      !Array.isArray(track.frames) ||
+      track.frames.length < 1 ||
+      track.frames.length > 100000 ||
+      !Number.isInteger(track.from) ||
+      track.from < 0 ||
+      track.from > 2147483646 ||
+      track.to !== track.from + track.frames.length ||
+      !["homography", "translation", "similarity", "affine", "surface"].includes(track.model) ||
+      track.frames.some((row, i) => row?.frame !== track.from + i)
+    )
+      throw Error("Invalid motion track or nonconsecutive frames in " + path + ".");
+    if (
+      track.model === "surface" &&
+      (options.surface !== undefined ||
+        options.clone !== undefined ||
+        track.width !== shot.plate_canvas[0] ||
+        track.height !== shot.plate_canvas[1])
+    )
+      throw Error("A mesh track must match the canvas and already defines its surface.");
+    const spec = { ...options, track, project_rate: [clock.n, clock.d] };
+    if (plate !== undefined) spec.pictures = this.#pinPictures(entry, clips, clock, track);
+    else {
+      spec.rate = this.#pinRatio(rate, true);
+      spec.in = this.#pinRatio(offset);
+    }
+    return spec;
+  }
+
   static #layers(tracks, names, ids, owners) {
     const shots = [...tracks.values()].flat();
     if (shots.length > 32) throw Error("Use up to 32 picture shots on 32 tracks.");
@@ -461,6 +642,7 @@ class Bloodshot {
     );
     const mix = { pool, child, warnings };
     const checked = new Set();
+    const pictures = new Map();
     const ids = new Map(),
       tracks = new Map(),
       sound = new Map();
@@ -484,6 +666,7 @@ class Bloodshot {
             "track",
             "speed",
             "ramp",
+            "pin",
             "clock",
             "audio",
             "video",
@@ -583,6 +766,7 @@ class Bloodshot {
           if (!input || c.audio === false) throw Error("The clip has no enabled streams.");
           if (n <= 0) throw Error("Audio clips require a positive speed.");
           if (
+            c.pin !== undefined ||
             c.parent != null ||
             c.matte != null ||
             c.effects?.length ||
@@ -672,10 +856,19 @@ class Bloodshot {
             this.#compositionRange(shot, compositions.get(asset.composition), duration);
         } else if (n <= 0) throw Error("Reverse or freeze needs moving pictures with audio:false.");
         names.set(shot, id);
+        pictures.set(id, { clip: c, shot, plate, ramp });
         append(tracks, track, shot);
         pictureEnd = Math.max(pictureEnd, end);
       } catch (e) {
         throw Error("Clip " + (c?.id ?? "?") + ". " + (e.message ?? e));
+      }
+    }
+    for (const entry of pictures.values()) {
+      if (entry.clip.pin === undefined) continue;
+      try {
+        entry.shot.pin = await this.#pin(entry, pictures, clock, pool);
+      } catch (e) {
+        throw Error("Clip " + entry.clip.id + " pin. " + (e.message ?? e));
       }
     }
     if (pictureEnd < length)
