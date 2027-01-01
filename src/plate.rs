@@ -1,6 +1,9 @@
 //! Local stills, numbered sequences and video for a timeline clip.
 //! Pixels are premultiplied and scene-linear until the final frame write.
+mod relight;
+pub(super) mod studio;
 mod video;
+pub(super) use relight::Adjustments;
 
 use std::{
     path::{Path, PathBuf},
@@ -11,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ironshot::{
     Frame,
     animation::FrameRate,
-    glam::{Vec2, Vec4, vec2, vec4},
+    glam::{Vec2, Vec3, Vec4, vec2, vec4},
 };
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -26,6 +29,8 @@ pub(super) enum Fit {
 }
 
 pub(super) struct Settings {
+    pub span: std::ops::Range<u32>,
+    pub relight: Adjustments,
     pub exr_pass: Option<String>,
     pub fit: Fit,
     pub position: [f32; 2],
@@ -46,6 +51,7 @@ enum Media {
 }
 
 pub(super) struct Plate {
+    relight: relight::Relight,
     exr_pass: Option<String>,
     media: Media,
     fit: Fit,
@@ -72,6 +78,12 @@ impl Plate {
             "plate timestamps must fit in 64-bit nanoseconds"
         );
         let ext = extension(&path);
+        ensure!(
+            settings.relight.is_empty() || (ext == "exr" && settings.exr_pass.is_none()),
+            "relight requires a multilayer EXR plate without exr_pass"
+        );
+        let relight =
+            relight::Relight::new(settings.span.start, settings.span.end, settings.relight)?;
         ensure!(
             settings.exr_pass.as_deref().is_none_or(|pass| ext == "exr"
                 && !pass.is_empty()
@@ -114,6 +126,7 @@ impl Plate {
             }
         };
         Ok(Self {
+            relight,
             exr_pass: settings.exr_pass,
             media,
             fit: settings.fit,
@@ -127,13 +140,19 @@ impl Plate {
     }
 
     pub fn release(&mut self) {
+        self.relight.clear();
         self.cache = None;
         if let Media::Movie(movie) = &mut self.media {
             movie.release();
         }
     }
 
-    pub fn render(&mut self, position: Duration, size: [u32; 2]) -> Result<Frame> {
+    pub fn render(
+        &mut self,
+        position: Duration,
+        output_frame: f64,
+        size: [u32; 2],
+    ) -> Result<Frame> {
         // A remap may sample exactly 100%, i.e. the exclusive end of a shot.
         // Clamp to the last instant and tolerate fractional frame timestamps
         // rounded down once by the timeline and once by the remap.
@@ -156,7 +175,7 @@ impl Plate {
         {
             self.cache = None;
             let pixels = match &mut self.media {
-                Media::Still(path) => Pixels::read(path, self.exr_pass.as_deref())?,
+                Media::Still(path) => self.relight.read(path, self.exr_pass.as_deref())?,
                 Media::Sequence {
                     path,
                     pattern,
@@ -173,17 +192,20 @@ impl Plate {
                             pattern.as_str(),
                             &format!("{number:0width$}", width = pattern.len()),
                         );
-                    Pixels::read(&path.with_file_name(name), self.exr_pass.as_deref())?
+                    self.relight
+                        .read(&path.with_file_name(name), self.exr_pass.as_deref())?
                 }
                 Media::Movie(movie) => movie.read(index)?,
             };
             self.cache = Some((index, pixels));
         }
-        self.cache
-            .as_ref()
-            .unwrap()
-            .1
-            .frame(size, self.fit, self.center, self.scale)
+        self.cache.as_ref().unwrap().1.frame(
+            size,
+            self.fit,
+            self.center,
+            self.scale,
+            &self.relight.deltas(output_frame),
+        )
     }
 }
 
@@ -359,7 +381,14 @@ impl Pixels {
         row(y).lerp(row((y + 1).min(self.height - 1)), f.y)
     }
 
-    fn frame(&self, [w, h]: [u32; 2], fit: Fit, center: Vec2, scale: f32) -> Result<Frame> {
+    fn frame(
+        &self,
+        [w, h]: [u32; 2],
+        fit: Fit,
+        center: Vec2,
+        scale: f32,
+        gains: &[(&Pixels, Vec3)],
+    ) -> Result<Frame> {
         let mut frame = Frame::new(w, h)?;
         frame.enable_linear();
         let out = vec2(w as f32, h as f32);
@@ -387,14 +416,21 @@ impl Pixels {
             .zip(planes.rgba.par_chunks_exact_mut(4))
             .enumerate()
             .for_each(|(i, (rgb, rgba))| {
-                let sample = if native {
-                    self.data[i]
-                } else {
-                    let p = vec2((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
-                    self.sample((p - origin) / extent)
+                let at = |image: &Pixels| {
+                    if native {
+                        image.data[i]
+                    } else {
+                        let p = vec2((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
+                        image.sample((p - origin) / extent)
+                    }
                 };
+                let sample = at(self);
                 if sample.w > 0. {
-                    *rgb = sample.truncate() / sample.w;
+                    let mut color = sample.truncate();
+                    for &(layer, delta) in gains {
+                        color += at(layer).truncate() * delta;
+                    }
+                    *rgb = color / sample.w;
                     rgba[3] = (sample.w * 255.).round() as u8;
                 }
             });

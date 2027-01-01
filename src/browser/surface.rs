@@ -70,9 +70,12 @@ impl SurfaceRenderer {
             .map_err(|e| format!("Cannot open WebGPU canvas: {e}"))?;
         // WebGPU prefers either RGBA8 or BGRA8 unorm. The first draw
         // configures the actual backing size, in physical pixels.
-        let config = surface
+        let mut config = surface
             .get_default_config(&adapter, 1, 1)
             .ok_or("No WebGPU canvas format available")?;
+        // WebGPU canvases consume premultiplied RGBA. The render target
+        // remains straight alpha until the presentation pass below.
+        config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
         let device = renderer.device();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let blit = blit_pipeline(device, config.format);
@@ -93,6 +96,16 @@ impl SurfaceRenderer {
 
     pub(super) fn trace_error(&self) -> Option<String> {
         self.tracer.as_ref().err().cloned()
+    }
+
+    pub(super) fn transparent(&mut self, enabled: bool) {
+        self.renderer.transparent = enabled;
+        if let Ok(tracer) = &mut self.tracer
+            && tracer.transparent != enabled
+        {
+            tracer.transparent = enabled;
+            tracer.reset();
+        }
     }
 
     pub(super) fn bounces(&mut self, depth: u32) -> Result<(), String> {
@@ -269,7 +282,8 @@ fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
 
 @fragment
 fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    return textureLoad(source_image, vec2i(pos.xy), 0);
+    let color = textureLoad(source_image, vec2i(pos.xy), 0);
+    return vec4f(color.rgb * color.a, color.a);
 }
 "#;
 

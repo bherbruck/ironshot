@@ -6,9 +6,11 @@ use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+mod groups;
 mod lighting;
-pub(super) use lighting::Recorder;
+pub use groups::{LightGroups, LightSource};
 pub use lighting::{LightPass, LightPasses, LightSample};
+pub(super) use lighting::{PixelLayers, Recorder};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -20,6 +22,18 @@ pub enum Error {
     Size,
     #[error("lighting passes require matching frame sizes or an integer supersampling factor")]
     Mismatch,
+    #[error(
+        "light group names must have 1 to 64 ASCII letters, digits, hyphens or underscores, excluding reserved name Other"
+    )]
+    GroupName,
+    #[error("at most 31 named light groups are supported in addition to Other")]
+    GroupLimit,
+    #[error("light source {0:?} has already been assigned to a group")]
+    DuplicateSource(LightSource),
+    #[error("light source {0:?} does not exist in this scene")]
+    MissingSource(LightSource),
+    #[error("light group assignments must match across shutter taps")]
+    GroupMismatch,
 }
 
 /// Center ray sample. Background pixels have part ID zero and zero vectors.

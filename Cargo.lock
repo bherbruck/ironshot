@@ -628,6 +628,7 @@ dependencies = [
  "bytemuck",
  "clap",
  "exr",
+ "flate2",
  "gif",
  "glam",
  "gltf",

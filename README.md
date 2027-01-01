@@ -4,6 +4,10 @@
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
+**[Relight the bearing](https://bherbruck.github.io/ironshot/compare/relight/)** · [Download its source EXR](https://github.com/bherbruck/ironshot/releases/download/relight-preview/bearing.exr) · [Try a two-track film](https://github.com/bherbruck/ironshot/releases/download/relight-preview/finishes.zip)
+
+Change the key, rim and overhead light after the render. Save a PNG or export the settings to [animate light groups](docs/film.md#relight-an-exr). For the two-track film, extract the ZIP and open the JSON and GLB together in the viewer.
+
 [![Exploded bearing rendered on the GPU at 128 samples per pixel](docs/studio.png)](https://bherbruck.github.io/ironshot/)
 
 [Watch the four-second animation](https://github.com/bherbruck/ironshot/raw/main/docs/bearing.mp4) · [Render this shot](docs/studio.md) · [Raster preview GIF](docs/bearing.gif)
@@ -14,7 +18,7 @@ The example builds both races, the bronze cage, steel balls and fasteners proced
 
 [Watch Airflow](https://github.com/bherbruck/ironshot/releases/download/coverage-preview/airflow.mp4) or [download the editable project](https://github.com/bherbruck/ironshot/releases/download/coverage-preview/airflow.zip). Extract it and open both files together in the browser. The camera moves across a cutout grille and overlapping translucent filters while the rotor pauses. The [film guide](docs/film.md) shows how to rebuild the model and render the same edit from the CLI.
 
-[CPU transparency](docs/transparency.md) · [Tracing through layers](docs/trace-alpha.md) · [GPU coverage](docs/gpu-alpha.md) · [Strand dynamics](docs/hair.md) · [3D reconstruction](docs/reconstruction.md)
+[CPU transparency](docs/transparency.md) · [Tracing through layers](docs/trace-alpha.md) · [GPU coverage](docs/gpu-alpha.md) · [Strand dynamics](docs/hair.md) · [3D reconstruction](docs/reconstruction.md) · [Adaptive remeshing](docs/remeshing.md) · [Cloth contact](docs/mesh-contact.md) · [Dialogue timing](docs/dialogue.md)
 
 Try [hardware ray queries](docs/ray-query.md) on supported Vulkan devices. Use the [offline catalog](docs/catalog.md) to search by Rust name or workflow, such as `ironshot catalog Camera::fit`. For models with their own cameras, choose a [glTF scene and lens](docs/import.md) or follow an animation clip.
 
@@ -40,7 +44,7 @@ Download [the single-file viewer](dist/ironshot.html) and open it locally. Play 
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/coverage-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/relight-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 

@@ -13,9 +13,8 @@
 //! Instances share data across frames, including animated poses.
 //!
 //! [crate::shading::AlphaMode] controls base-color coverage. The preview
-//! composes blended triangles back to front in linear light before grading.
-//! Centroid sorting can misorder intersecting surfaces. The path tracer
-//! tests actual intersections. Both pick the nearest positive coverage.
+//! orders transparent fragments per pixel, composites them in linear
+//! light and picks the nearest surface with positive coverage.
 mod atlas;
 mod blend;
 mod light;
@@ -85,6 +84,7 @@ pub struct GpuRenderer {
     queue: Queue,
     adapter_name: Option<String>,
     pipeline: wgpu::RenderPipeline,
+    masked: std::sync::OnceLock<wgpu::RenderPipeline>,
     module: wgpu::ShaderModule,
     layers: Option<blend::Layers>,
     meshes: meshes::MeshCache,
@@ -159,6 +159,7 @@ impl GpuRenderer {
             queue,
             adapter_name: None,
             pipeline,
+            masked: Default::default(),
             module,
             layers: None,
             transparent: false,
@@ -217,26 +218,24 @@ impl GpuRenderer {
         let device = &self.device;
         self.meshes.prepare(device, scene)?;
         let textures = preview::prepare(&mut self.textures, device, scene)?;
-        let layered = scene
-            .instances
-            .iter()
-            .any(|i| i.visible && i.material.alpha_mode != crate::shading::AlphaMode::Opaque);
-        let layers = layered.then(|| {
-            let layers = self
-                .layers
-                .get_or_insert_with(|| blend::Layers::new(device, &self.module, size));
-            if layers.accumulation.size() != size {
-                layers.accumulation = texture(device, size, LINEAR);
-            }
-            layers
+        let plan = blend::plan(device, scene, camera, size)?;
+        let layers = plan
+            .as_ref()
+            .map(|plan| blend::Layers::prepare(&mut self.layers, device, &self.module, plan));
+        let masked = scene.instances.iter().any(|i| {
+            i.visible
+                && matches!(
+                    i.material.alpha_mode,
+                    crate::shading::AlphaMode::Mask { .. }
+                )
         });
-        let order = if layered {
-            blend::Order::new(device, scene, camera)?
+        let pipeline = if masked {
+            self.masked
+                .get_or_init(|| pipeline::create(device, &self.module, true))
         } else {
-            None
+            &self.pipeline
         };
-        let pipeline = layers.as_ref().map_or(&self.pipeline, |l| &l.draw);
-        let (bindings, globals) = pipeline::snapshot(
+        let (bindings, buffers) = pipeline::snapshot(
             device,
             pipeline,
             textures,
@@ -250,11 +249,9 @@ impl GpuRenderer {
         if a.depth.size() != size {
             *a = Attachments::new(device, size)
         }
-        let [color, linear, ids, depth] =
-            [target, &a.linear, &a.ids, &a.depth].map(|tex| tex.create_view(&Default::default()));
-        let accumulation = layers
-            .as_ref()
-            .map(|l| l.accumulation.create_view(&Default::default()));
+        let base = layers.map_or(&*a, |l| &l.base);
+        let [color, linear, ids, depth] = [target, &base.linear, &base.ids, &base.depth]
+            .map(|tex| tex.create_view(&Default::default()));
         let light = &scene.lighting;
         let bg = light.background;
         let mapped = light.tone_map.apply(bg * light.exposure.exp2());
@@ -272,7 +269,7 @@ impl GpuRenderer {
         };
         let colors = [
             (&color, clear(mapped)),
-            (accumulation.as_ref().unwrap_or(&linear), clear(bg)),
+            (&linear, clear(bg)),
             (&ids, wgpu::Color::TRANSPARENT),
         ]
         .map(|(view, value)| {
@@ -301,13 +298,21 @@ impl GpuRenderer {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bindings, &[]);
-        self.meshes.draw(&mut pass, scene);
-        if let Some(order) = order {
-            order.draw(&mut pass, &self.meshes, scene);
-        }
+        self.meshes.draw(&mut pass, scene, false);
         drop(pass);
-        if let (Some(layers), Some(source)) = (layers, accumulation) {
-            layers.display(device, encoder, &globals, &source, [&color, &linear]);
+        if let (Some(layers), Some(plan)) = (layers, plan.as_ref()) {
+            layers.encode(
+                encoder,
+                blend::Pass {
+                    device,
+                    scene,
+                    meshes: &self.meshes,
+                    buffers: &buffers,
+                    output: a,
+                    target: &color,
+                },
+                plan,
+            );
         }
         Ok(())
     }

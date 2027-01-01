@@ -1,0 +1,53 @@
+{
+  "fps": 24,
+  "tracks": [
+    [
+      {
+        "start": 0,
+        "end": 72,
+        "input": "cutouts.glb",
+        "clip": 0,
+        "gltf_camera": 0,
+        "gltf_variant": 0,
+        "camera_keys": [
+          { "frame": 0, "zoom": 0.94, "pan_x": 0, "pan_y": 0, "roll": 0 },
+          { "frame": 14, "zoom": 0.94, "pan_x": 0, "pan_y": 0, "roll": 0 },
+          { "frame": 33, "zoom": 0.59, "pan_x": -0.237, "pan_y": 0.04, "roll": 0 },
+          { "frame": 71, "zoom": 0.59, "pan_x": -0.237, "pan_y": 0.04, "roll": 0 }
+        ]
+      },
+      {
+        "start": 64,
+        "end": 112,
+        "input": "cutouts.glb",
+        "clip": 0,
+        "gltf_camera": 0,
+        "gltf_variant": 2,
+        "camera_keys": [
+          { "frame": 0, "zoom": 1.46, "pan_x": 0.14, "pan_y": 0, "roll": -3 },
+          { "frame": 28, "zoom": 0.96, "pan_x": 0, "pan_y": 0, "roll": 0 },
+          { "frame": 47, "zoom": 0.96, "pan_x": 0, "pan_y": 0, "roll": 0 }
+        ],
+        "transition": "wipe"
+      }
+    ],
+    [
+      {
+        "start": 19,
+        "end": 64,
+        "input": "cutouts.glb",
+        "clip": 0,
+        "gltf_camera": 0,
+        "gltf_variant": 1,
+        "camera_keys": [
+          { "frame": 0, "zoom": 0.59, "pan_x": 0.51, "pan_y": -0.04, "roll": 0 },
+          { "frame": 14, "zoom": 0.59, "pan_x": 0.237, "pan_y": -0.04, "roll": 0 },
+          { "frame": 44, "zoom": 0.59, "pan_x": 0.237, "pan_y": -0.04, "roll": 0 }
+        ],
+        "transparent": true,
+        "fade_in": 8,
+        "fade_out": 8
+      }
+    ]
+  ]
+}

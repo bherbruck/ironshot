@@ -5,7 +5,13 @@ use super::{
     budget::Budget,
     buffers, directory, parse, read_gltf, scene,
 };
+use crate::export::MaterialVariant;
 use std::path::Path;
+
+enum Selection<'a> {
+    One(Option<usize>),
+    All(&'a mut Vec<MaterialVariant>),
+}
 
 /// Select a scene and, optionally, an animation clip. Both use zero-based
 /// indices in the source document, even when the default scene is not first.
@@ -59,7 +65,7 @@ impl GltfOptions {
     /// Read a .gltf or .glb file. External buffers and images are restricted
     /// to the directory containing the model.
     pub fn load(self, path: impl AsRef<Path>) -> Result<GltfScene, ImportError> {
-        self.file(path.as_ref(), None)
+        self.file(path.as_ref(), Selection::One(None))
     }
 
     /// Select a zero-based KHR_materials_variants finish at load time.
@@ -68,10 +74,22 @@ impl GltfOptions {
         path: impl AsRef<Path>,
         variant: usize,
     ) -> Result<GltfScene, ImportError> {
-        self.file(path.as_ref(), Some(variant))
+        self.file(path.as_ref(), Selection::One(Some(variant)))
     }
 
-    fn file(self, path: &Path, variant: Option<usize>) -> Result<GltfScene, ImportError> {
+    /// Load the default scene together with all its alternative finishes.
+    /// All surfaces on each primitive must share one final UV layout.
+    /// For independent layouts, select one finish with [Self::load_variant].
+    pub fn load_variants(
+        self,
+        path: impl AsRef<Path>,
+    ) -> Result<(GltfScene, Vec<MaterialVariant>), ImportError> {
+        let mut variants = Vec::new();
+        let model = self.file(path.as_ref(), Selection::All(&mut variants))?;
+        Ok((model, variants))
+    }
+
+    fn file(self, path: &Path, variant: Selection<'_>) -> Result<GltfScene, ImportError> {
         if !path
             .extension()
             .and_then(|s| s.to_str())
@@ -87,7 +105,7 @@ impl GltfOptions {
 
     /// Read a self-contained glTF or GLB in memory. No file or network access.
     pub fn from_slice(self, bytes: &[u8]) -> Result<GltfScene, ImportError> {
-        self.memory(bytes, None)
+        self.memory(bytes, Selection::One(None))
     }
 
     /// Select a material variant of a self-contained glTF or GLB.
@@ -96,10 +114,20 @@ impl GltfOptions {
         bytes: &[u8],
         variant: usize,
     ) -> Result<GltfScene, ImportError> {
-        self.memory(bytes, Some(variant))
+        self.memory(bytes, Selection::One(Some(variant)))
     }
 
-    fn memory(self, bytes: &[u8], variant: Option<usize>) -> Result<GltfScene, ImportError> {
+    /// In-memory equivalent of [Self::load_variants] for self-contained assets.
+    pub fn from_slice_variants(
+        self,
+        bytes: &[u8],
+    ) -> Result<(GltfScene, Vec<MaterialVariant>), ImportError> {
+        let mut variants = Vec::new();
+        let model = self.memory(bytes, Selection::All(&mut variants))?;
+        Ok((model, variants))
+    }
+
+    fn memory(self, bytes: &[u8], variant: Selection<'_>) -> Result<GltfScene, ImportError> {
         self.decode(bytes, None, variant, |_, _| {
             Err(Invalid("in-memory glTF must contain all buffers"))
         })
@@ -111,16 +139,20 @@ impl GltfOptions {
         bytes: &[u8],
         external: impl FnMut(&str, usize) -> Result<Vec<u8>, ImportError>,
     ) -> Result<GltfScene, ImportError> {
-        self.decode(bytes, None, None, external)
+        self.decode(bytes, None, Selection::One(None), external)
     }
 
     fn decode(
         self,
         bytes: &[u8],
         root: Option<&Path>,
-        variant: Option<usize>,
+        selection: Selection<'_>,
         external: impl FnMut(&str, usize) -> Result<Vec<u8>, ImportError>,
     ) -> Result<GltfScene, ImportError> {
+        let (variant, alternatives) = match selection {
+            Selection::One(id) => (id, None),
+            Selection::All(out) => (None, Some(out)),
+        };
         let super::Parsed {
             document,
             blob,
@@ -154,9 +186,12 @@ impl GltfOptions {
         scene::assemble(
             &document,
             selected,
-            &surfaces,
-            &buffers,
-            root,
+            scene::Resources {
+                surfaces: &surfaces,
+                buffers: &buffers,
+                root,
+            },
+            alternatives,
             motion,
             &mut budget,
         )

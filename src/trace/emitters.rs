@@ -31,7 +31,7 @@ pub(super) struct LightSample {
 /// A radiance sample on a world-space triangle, before a direction
 /// has been chosen. Forward photon transport needs an area density.
 pub(super) struct Point {
-    key: (usize, usize),
+    pub key: (usize, usize),
     pub position: Vec3,
     pub normal: Vec3,
     pub radiance: Vec3,

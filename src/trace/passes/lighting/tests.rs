@@ -307,17 +307,24 @@ fn multilayer_file_reconstructs_premultiplied_combined_and_protects_names() {
         .lights
         .push(DirectionalLight::new(Vec3::Z, Vec3::ONE));
     let mut frame = Frame::new(8, 8).unwrap();
+    let mut groups = LightGroups::default();
+    groups.assign("Key", LightSource::Directional(0)).unwrap();
+    groups.assign("Backdrop", LightSource::Background).unwrap();
     let lights = PathTracer::default()
         .prepare(&scene)
-        .render_lighting(&camera, &mut frame, None)
+        .render_grouped(&camera, &mut frame, None, &groups)
         .unwrap();
     frame.rgba[3] = 128;
     let data = Passes::render([8, 8], View::new(&scene, &camera), None, None, &[], 4).unwrap();
     let wrong_size = LightPasses::new([1, 1]).unwrap();
+    let mut collision = Multilayer::new(&frame, &data).unwrap();
+    collision.value("Combined_Key", |_| 1.).unwrap();
+    assert!(collision.lighting(&lights).is_err());
     let mut output = Multilayer::new(&frame, &data).unwrap();
     assert!(output.lighting(&wrong_size).is_err());
     output.lighting(&lights).unwrap();
     assert!(output.value("TransInd", |_| 1.).is_err());
+    assert!(output.color("Combined_Key", |_| Vec3::ZERO).is_err());
     assert!(output.lighting(&lights).is_err());
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("passes.exr");
@@ -337,8 +344,23 @@ fn multilayer_file_reconstructs_premultiplied_combined_and_protects_names() {
         };
         values
     };
-    for c in ["R", "G", "B"] {
+    for (component, c) in ["R", "G", "B"].into_iter().enumerate() {
         let combined = channel(&format!("Combined.{c}"));
+        let mut grouped = vec![0.0; combined.len()];
+        for (index, name) in groups.names().iter().enumerate() {
+            let values = channel(&format!("Combined_{name}.{c}"));
+            for (pixel, &value) in values.iter().enumerate() {
+                let alpha = f32::from(frame.rgba()[pixel * 4 + 3]) / 255.0;
+                assert_eq!(value, lights.group_pixel(pixel)[index][component] * alpha);
+                grouped[pixel] += value;
+            }
+        }
+        assert!(
+            grouped
+                .iter()
+                .zip(combined)
+                .all(|(a, b)| (a - b).abs() < 1e-5)
+        );
         let mut sum = vec![0.0; combined.len()];
         for pass in LightPass::ALL {
             let values = channel(&format!("{}.{c}", pass.name()));

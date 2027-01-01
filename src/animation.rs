@@ -16,6 +16,7 @@
 mod ease;
 mod path;
 pub mod rig;
+pub mod speech;
 #[cfg(test)]
 mod tests;
 mod time;

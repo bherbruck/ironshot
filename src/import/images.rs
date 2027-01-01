@@ -45,6 +45,10 @@ impl<'a> Maps<'a> {
         }
     }
 
+    pub fn buffers(&self) -> &'a [Vec<u8>] {
+        self.buffers
+    }
+
     pub fn get(
         &mut self,
         material: &gltf::Material<'_>,

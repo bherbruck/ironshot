@@ -241,48 +241,55 @@ try {
     assert.equal(clip.suggestedFilename(), "bearing.webm");
     const video = await readFile(await clip.path());
     assert.equal(video.readUInt32BE(), 0x1a45dfa3);
-    const playback = await page.evaluate(async (encoded) => {
-      const data = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
-      const url = URL.createObjectURL(new Blob([data], { type: "video/webm" }));
-      const video = document.createElement("video");
-      // loadeddata and seeked can fire before the decoded frame reaches
-      // the compositor. Read back only after the actual frame is presented.
-      const presented = () =>
-        new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(Error("Timed out decoding WebM")), 8000);
-          video.onerror = () => reject(Error(video.error.message));
-          video.requestVideoFrameCallback((_, metadata) => {
-            clearTimeout(timer);
-            resolve(metadata.mediaTime);
-          });
-        });
-      try {
-        const ready = presented();
-        video.src = url;
-        const start = await ready;
-        const canvas = document.createElement("canvas");
-        const ctx = canvas.getContext("2d", { willReadFrequently: true });
-        const capture = () => {
-          ctx.drawImage(video, 0, 0, 64, 40);
-          return ctx.getImageData(0, 0, 64, 40).data;
-        };
-        const first = capture();
-        const seeking = presented();
-        video.currentTime = 2.1;
-        const sought = await seeking;
-        const middle = capture();
-        return {
-          size: [video.videoWidth, video.videoHeight],
-          duration: video.duration,
-          start,
-          sought,
-          lit: [first, middle].map((data) => data.filter((v, i) => i % 4 === 0 && v > 105).length),
-          changed: first.filter((v, i) => Math.abs(v - middle[i]) > 45).length,
-        };
-      } finally {
-        URL.revokeObjectURL(url);
-      }
-    }, video.toString("base64"));
+    const decodeMovie = (bytes, time) =>
+      page.evaluate(
+        async ({ encoded, time }) => {
+          const data = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+          const url = URL.createObjectURL(new Blob([data], { type: "video/webm" }));
+          const video = document.createElement("video");
+          // loadeddata and seeked can fire before the decoded frame reaches
+          // the compositor. Read back only after the actual frame is presented.
+          const presented = () =>
+            new Promise((resolve, reject) => {
+              const timer = setTimeout(() => reject(Error("Timed out decoding WebM")), 8000);
+              video.onerror = () => reject(Error(video.error.message));
+              video.requestVideoFrameCallback((_, metadata) => {
+                clearTimeout(timer);
+                resolve(metadata.mediaTime);
+              });
+            });
+          try {
+            const ready = presented();
+            video.src = url;
+            const start = await ready;
+            const canvas = document.createElement("canvas");
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            const capture = () => {
+              ctx.drawImage(video, 0, 0, 64, 40);
+              return ctx.getImageData(0, 0, 64, 40).data;
+            };
+            const first = capture();
+            const seeking = presented();
+            video.currentTime = time;
+            const sought = await seeking;
+            const middle = capture();
+            return {
+              size: [video.videoWidth, video.videoHeight],
+              duration: video.duration,
+              start,
+              sought,
+              lit: [first, middle].map(
+                (data) => data.filter((v, i) => i % 4 === 0 && v > 105).length,
+              ),
+              changed: first.filter((v, i) => Math.abs(v - middle[i]) > 45).length,
+            };
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+        },
+        { encoded: bytes.toString("base64"), time },
+      );
+    const playback = await decodeMovie(video, 2.1);
     assert.deepEqual(playback.size, [320, 176]);
     assert.equal(playback.start, 0);
     assert.ok(Math.abs(playback.sought - 25 / 12) < 0.001, "Expected the frame containing 2.1 s");
@@ -929,6 +936,109 @@ try {
       );
       console.log("Variant colors and native indices restored");
     }
+    // A gap, a fully covered interval, then only a fading transparent layer.
+    const stack = {
+      tracks: [
+        [{ start: 2, end: 6 }],
+        [
+          {
+            start: 4,
+            end: 8,
+            demo: "planetary",
+            opacity: 0.6,
+            transparent: true,
+            fade_in: 2,
+            fade_out: 2,
+          },
+        ],
+      ],
+    };
+    await page.setInputFiles("#filmFiles", [filmInput(Buffer.from(JSON.stringify(stack)))]);
+    await page.waitForFunction(() => document.getElementById("total").textContent === " / 007");
+    const stackFrame = async (frame) => {
+      await page.locator("#seek").fill(String(frame));
+      await page.waitForFunction(
+        (f) => Number(document.getElementById("frame").value) === f,
+        frame,
+      );
+      return page.evaluate(async () => {
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+        const canvas = document.getElementById("program");
+        const rgba = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+        let min = 255,
+          max = 0;
+        for (let i = 3; i < rgba.length; i += 4) {
+          min = Math.min(min, rgba[i]);
+          max = Math.max(max, rgba[i]);
+        }
+        return [min, max];
+      });
+    };
+    assert.deepEqual(await stackFrame(0), [0, 0]);
+    assert.deepEqual(await stackFrame(5), [255, 255]);
+    assert.deepEqual(await stackFrame(6), [0, 153]);
+    const tail = await stackFrame(7);
+    assert.ok(tail[0] === 0 && Math.abs(tail[1] - 76.5) <= 0.5);
+    await page.click("#strip button:last-child");
+    assert.equal(await page.inputValue("#opacity"), "60");
+    assert.equal(await page.inputValue("#gap"), "4");
+    assert.ok(await page.isChecked("#transparent"));
+    await setField("#opacity", 40);
+    assert.deepEqual(await stackFrame(6), [0, 102]);
+    await page.click("#trackDown");
+    assert.equal(await page.textContent("#trackNumber"), "V1");
+    await page.click("#trackUp");
+    assert.equal(await page.textContent("#trackNumber"), "V2");
+    await page.click("#overlayShot");
+    assert.equal(await page.locator("#strip button").count(), 3);
+    await page.click("#undoShot");
+    assert.equal(await page.locator("#strip button").count(), 2);
+    await stackFrame(6);
+    const beforeLayers = mode === "cpu" ? await programPixels() : null;
+    await page.click("#studio summary");
+    await page.selectOption("#format", "png");
+    await page.selectOption("#resolution", "0");
+    const layersEvent = page.waitForEvent("download");
+    await page.click("#saveProject");
+    const layerBytes = await readFile(await (await layersEvent).path());
+    await page.click("#deleteShot");
+    await model("layers.ironshot", layerBytes);
+    await page.waitForFunction(() => document.querySelectorAll("#strip button").length === 2);
+    if (mode === "cpu")
+      assert.ok(beforeLayers === (await programPixels()), "Layered project restores all pixels");
+    const pngEvent = page.waitForEvent("download");
+    await page.click("#export");
+    const pngBytes = await readFile(await (await pngEvent).path());
+    const pngAlpha = await page.evaluate(async (bytes) => {
+      const bitmap = await createImageBitmap(
+        new Blob([Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0))], { type: "image/png" }),
+      );
+      const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
+      ctx.drawImage(bitmap, 0, 0);
+      const rgba = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+      let max = 0;
+      for (let i = 3; i < rgba.length; i += 4) max = Math.max(max, rgba[i]);
+      bitmap.close();
+      return [rgba[3], max];
+    }, pngBytes.toString("base64"));
+    assert.deepEqual(pngAlpha, [0, 102]);
+    await page.click("#studio summary");
+    await page.selectOption("#format", "webm");
+    await page.selectOption("#frameStep", "1");
+    await page.selectOption("#movieSize", "320");
+    const stackMovie = page.waitForEvent("download", { timeout: 90000 });
+    await page.click("#export");
+    const movieBytes = await readFile(await (await stackMovie).path());
+    const layered = await decodeMovie(movieBytes, 5.1 / 24);
+    assert.ok(Math.abs(layered.duration - 8 / 24) < 0.001);
+    assert.equal(layered.lit[0], 0, "A gap in a video must be black");
+    assert.ok(
+      layered.lit[1] > 20 && layered.changed > 50,
+      "The layered frame is visible in the movie",
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.body.scrollWidth), 390);
+    console.log("Picture layers", mode, layerBytes.length, "bytes, transparent PNG alpha verified");
     assert.deepEqual(errors, []);
     await page.close();
   }

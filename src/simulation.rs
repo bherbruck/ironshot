@@ -29,6 +29,9 @@ use thiserror::Error;
 
 use crate::{Mesh, MeshError};
 
+mod contact;
+pub use contact::{ContactStats, MeshCollider};
+
 #[derive(Debug, Error)]
 pub enum SimulationError {
     #[error("invalid particle position, velocity or inverse mass")]
@@ -39,6 +42,10 @@ pub enum SimulationError {
     Spring,
     #[error("invalid plane normal, offset, restitution or friction")]
     Plane,
+    #[error("invalid mesh collider, vertex key, clearance or response coefficients")]
+    Collider,
+    #[error("mesh contact work limit exceeded during one simulation tick")]
+    ContactBudget,
     #[error("invalid cloth dimensions, pose or material")]
     Grid,
     #[error("invalid gravity, damping, tick rate or solver iteration count")]
@@ -142,6 +149,9 @@ pub struct World {
     particles: Vec<Particle>,
     springs: Vec<Spring>,
     planes: Vec<Plane>,
+    meshes: Vec<MeshCollider>,
+    /// Maximum candidate feature pairs tested per tick, across all sweeps.
+    pub mesh_contact_limit: usize,
     triangles: Vec<[u32; 3]>,
     uvs: Vec<Vec2>,
 }
@@ -156,6 +166,8 @@ impl Default for World {
             particles: Vec::new(),
             springs: Vec::new(),
             planes: Vec::new(),
+            meshes: Vec::new(),
+            mesh_contact_limit: 2_000_000,
             triangles: Vec::new(),
             uvs: Vec::new(),
         }
@@ -220,6 +232,14 @@ impl World {
             return Err(SimulationError::Plane);
         }
         self.planes.push(plane);
+        Ok(())
+    }
+
+    /// Add a static or animated kinematic triangle surface. The same mesh
+    /// can be shared by the simulator and a scene instance.
+    pub fn add_mesh(&mut self, collider: MeshCollider) -> Result<(), SimulationError> {
+        collider.validate()?;
+        self.meshes.push(collider);
         Ok(())
     }
 
@@ -305,6 +325,7 @@ impl World {
     /// Create an independent timeline with reusable scratch storage.
     pub fn solver(&self) -> Result<Solver<'_>, SimulationError> {
         if self.ticks_per_second == 0
+            || self.mesh_contact_limit == 0
             || self.iterations == 0
             || !self.gravity.is_finite()
             || self.damping < 0.0
@@ -319,6 +340,7 @@ impl World {
             display: self.particles.clone(),
             previous: vec![Vec3::ZERO; self.particles.len()],
             multipliers: vec![0.0; self.springs.len()],
+            contacts: contact::Workspace::new(self)?,
         })
     }
 }
@@ -331,9 +353,15 @@ pub struct Solver<'a> {
     display: Vec<Particle>,
     previous: Vec<Vec3>,
     multipliers: Vec<f32>,
+    contacts: contact::Workspace,
 }
 
 impl Solver<'_> {
+    /// Mesh contact work performed for the most recently evaluated tick.
+    pub fn contact_stats(&self) -> ContactStats {
+        self.contacts.stats
+    }
+
     pub fn particles(&self) -> &[Particle] {
         &self.display
     }
@@ -347,6 +375,7 @@ impl Solver<'_> {
         if whole < self.tick {
             self.state.copy_from_slice(&self.world.particles);
             self.tick = 0;
+            self.contacts.stats = ContactStats::default();
         }
         while self.tick < whole {
             if let Err(err) = step(
@@ -354,6 +383,8 @@ impl Solver<'_> {
                 &mut self.state,
                 &mut self.previous,
                 &mut self.multipliers,
+                &mut self.contacts,
+                self.tick,
             ) {
                 self.state.copy_from_slice(&self.world.particles);
                 self.tick = 0;
@@ -369,6 +400,8 @@ impl Solver<'_> {
                 &mut self.display,
                 &mut self.previous,
                 &mut self.multipliers,
+                &mut self.contacts,
+                self.tick,
             ) {
                 self.display.copy_from_slice(&self.state);
                 return Err(error);
@@ -409,16 +442,19 @@ impl Solver<'_> {
 }
 
 // Small-step XPBD. Velocity prediction, positional corrections and contact
-// response run in stable insertion order. No allocation on the stepping path.
+// response run in stable insertion order. Contact buffers retain capacity.
 fn step(
     world: &World,
     particles: &mut [Particle],
     previous: &mut [Vec3],
     multipliers: &mut [f32],
+    contacts: &mut contact::Workspace,
+    tick: u64,
 ) -> Result<(), SimulationError> {
     let hz = f32::from(world.ticks_per_second);
     let dt = hz.recip();
     let decay = (-world.damping * dt).exp();
+    contacts.prepare(world, tick, particles)?;
     for (p, last) in particles.iter_mut().zip(previous.iter_mut()) {
         *last = p.position;
         if p.inverse_mass != 0.0 {
@@ -463,6 +499,7 @@ fn step(
                 }
             }
         }
+        contacts.project(world, particles, previous)?;
     }
 
     for (p, &last) in particles.iter_mut().zip(previous.iter()) {
@@ -489,6 +526,7 @@ fn step(
             return Err(SimulationError::Diverged);
         }
     }
+    contacts.respond(world, particles)?;
     Ok(())
 }
 

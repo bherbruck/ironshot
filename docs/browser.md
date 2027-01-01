@@ -13,7 +13,8 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Timeline | Seek to an absolute pose |
 | Animation clip | Switch between animations in a local GLB or glTF |
 | Studio → Model scene or Model camera | Choose a glTF scene or view through an authored camera when available |
-| Sequence | Arrange snapshots of scenes and clips, trim, change speed and add transitions |
+| Sequence | Arrange shots on picture tracks, trim, change speed and add transitions |
+| Sequence → Layers | Overlay a scene, reorder tracks, adjust opacity and add gaps or fades |
 | Clip time | Enter seconds and press Enter to inspect an exact pose |
 | Loop | Repeat the clip or stop at its final key |
 | Drag or touch | Orbit relative to the image |
@@ -70,7 +71,16 @@ Sequences use version 2 with the same header. JSON holds the source, edit state,
 
 Choose **Edit source** to load the selected shot into the source editor. This replaces the current source. Change its camera keys, clip or look and press **Replace** to update the shot. Switching to **Source** alone returns to the previous source without loading the selected shot. Closing the panel also returns to Source.
 
-Sequences support 32 shots and up to 72,000 frames. The default is 24 fps. Change **Studio → Native film JSON → Sequence fps** to set the sequence clock without changing frame numbers. Preview and export evaluate the same absolute frame plan. Overlaps render two scenes consecutively. The Rust compositor mixes opaque sRGB renders in linear light for fades and copies whole columns for a left-to-right wipe. On the GPU, tracing an overlap completes each layer's sample budget separately before displaying the refined result. Preview may skip frames while decoding a new model.
+Sequences support up to eight picture tracks, 32 shots in total and 72,000 frames. The default is 24 fps. Change **Studio → Native film JSON → Sequence fps** to set the sequence clock without changing frame numbers. Preview and export evaluate the same absolute frame plan.
+
+### Layer shots
+
+1. Add a shot, choose **Sequence** and seek to the first frame of the overlay. Open **Layers**. Click **Overlay** to copy the selected shot onto a new track at the playhead. To overlay a different scene, switch to **Source**, prepare the view and click **Overlay** there. **Add shot** appends to the selected track.
+2. The top row draws last. Select a shot and use the arrows next to its track number to raise or lower the entire track. **Transparent** removes the world background. A ground plane remains visible until you turn it off in the source and replace the shot.
+3. Set **Opacity** as a percentage. **Gap** inserts empty frames before a shot and removes its incoming transition. On the first shot it sets the track's start frame. A fresh transition removes the gap.
+4. Enter **Fade in** and **Out** in sequence frames. Fade-in starts at zero opacity on the first frame. Fade-out reaches zero at the exclusive end. Fades multiply the shot's opacity, including during transitions.
+
+Transitions mix within each track before the result covers lower tracks. CPU rendering applies each shot's exposure, composites premultiplied scene-linear colors and applies the first active shot's tone map once. WebGPU returns graded 8-bit pixels, which the viewer converts back to linear display light for compositing. Traced layers each complete their sample budget before the viewer displays the refined composite. Preview can skip frames while decoding assets. PNG preserves uncovered pixels and partial opacity. The preview, WebM and GIF show uncovered areas over black.
 
 ## Exchange films with the native CLI
 
@@ -95,7 +105,7 @@ MP4 rendering requires FFmpeg. The JSON records the sequence frame rate multipli
 - The viewer supports image-relative and world-relative camera angles, orthographic projection, zoom from 0.35 to 4.5, shifts up to 75% of the frame, roll up to 180°, aperture ratios through 0.12 and focus ratios from 0.1 to 2. Each shot supports 2,048 camera keys and 8,192 motion keys. A film can have up to 4 MiB of JSON and 64 MiB of model data.
 - Assembly finishes, ground planes, clip or AgX tone mapping and native strip, softbox and catalog studios transfer. Choose the **Native film** group in the lighting menu for the CLI rigs. Viewer strip lights map to the native strip rig. Viewer softbox and warm presets map to native softbox. Differences in lighting, display transforms and the stage at which layers are blended can change pixel values.
 
-The browser accepts one continuous picture track beginning at zero. Additional layers, gaps, audio, plates, tracking pins, clip opacity and explicit fades need the native renderer. Native JSON export rejects per-part finish overrides, active HDR lighting and nondefault environment strength, rotation or exposure. Use **Save project** to keep all viewer-specific settings, original key timing, assets and the editable source in a portable `.ironshot` file.
+Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty tracks are omitted. Audio, plates and tracking pins need the native renderer. Native JSON export rejects per-part finish overrides, active HDR lighting and nondefault environment strength, rotation or exposure. Use **Save project** to keep all viewer-specific settings, original key timing, assets and the editable source in a portable `.ironshot` file.
 
 ## Part finishes
 

@@ -136,7 +136,16 @@ impl TransformClip {
     }
 
     pub fn glb(&self) -> Result<Vec<u8>, ExportError> {
-        encode_scene(&self.base, self.cameras.as_deref(), Some(self))
+        self.glb_with_variants(&[])
+    }
+
+    /// Encode one animation shared by the default surface and all finishes.
+    /// Overrides refer to part IDs in the first frame.
+    pub fn glb_with_variants(
+        &self,
+        variants: &[super::MaterialVariant],
+    ) -> Result<Vec<u8>, ExportError> {
+        encode_scene(&self.base, self.cameras.as_deref(), Some(self), variants)
     }
 
     pub(super) fn write(&self, doc: &mut Value, data: &mut Buffers) -> Result<(), ExportError> {

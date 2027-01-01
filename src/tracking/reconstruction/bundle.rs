@@ -12,7 +12,13 @@ struct Block {
     track: usize,
     inverse: DMat3,
     rhs: DVec3,
-    cross: Vec<(usize, [DVec3; 6])>,
+    cross: Vec<(usize, DVec3)>,
+}
+
+struct System {
+    a: Vec<f64>,
+    b: Vec<f64>,
+    blocks: Vec<Block>,
 }
 
 struct Bundle<'a> {
@@ -33,7 +39,7 @@ impl Bundle<'_> {
                 if !self.mask[k][i] {
                     continue;
                 }
-                let Some(p) = model.poses[i].unwrap().project(x) else {
+                let Some(p) = model.project(i, x) else {
                     return f64::INFINITY;
                 };
                 let error = p.distance_squared(obs);
@@ -52,9 +58,8 @@ impl Bundle<'_> {
             let Some(x) = point else { continue };
             for (i, &obs) in self.data.obs[k].iter().enumerate() {
                 let Some(obs) = obs else { continue };
-                self.mask[k][i] = model.poses[i]
-                    .unwrap()
-                    .project(x)
+                self.mask[k][i] = model
+                    .project(i, x)
                     .is_some_and(|p| self.robust || p.distance(obs) <= self.data.tolerance);
             }
             if self.mask[k].iter().filter(|&&m| m).count() < 2
@@ -65,8 +70,11 @@ impl Bundle<'_> {
         }
     }
 
-    fn step(&self, model: &Model, lambda: f64) -> Option<Model> {
-        let n = self.data.views * 6;
+    fn linearize(&self, model: &Model, lambda: f64) -> Option<System> {
+        let lens = model.intrinsics;
+        let shared = self.data.fit.parameters();
+        let offset = self.data.views * 6;
+        let n = offset + shared;
         let mut a = vec![0.; n * n];
         let mut b = vec![0.; n];
         let mut blocks = Vec::new();
@@ -77,6 +85,7 @@ impl Bundle<'_> {
             let mut h = DMat3::ZERO;
             let mut g = DVec3::ZERO;
             let mut cross = Vec::new();
+            let mut lens_cross = [DVec3::ZERO; 2];
             for (i, &uv) in self.data.obs[k].iter().enumerate() {
                 let Some(uv) = uv else { continue };
                 if !self.mask[k][i] {
@@ -86,7 +95,8 @@ impl Bundle<'_> {
                 let pose = model.poses[i]?;
                 let q = pose.local(point);
                 let p = q.truncate() / q.z;
-                let r = uv - p;
+                let prediction = lens.distort(p)?;
+                let r = uv - prediction;
                 let weight = if self.robust {
                     1. / (1. + r.length_squared() / scale2)
                 } else {
@@ -94,34 +104,58 @@ impl Bundle<'_> {
                 };
                 let mut coupling = [DVec3::ZERO; 6];
                 let base = 6 * i;
-                for (direction, residual) in [
-                    (DVec3::new(1., 0., -p.x), r.x),
-                    (DVec3::new(0., 1., -p.y), r.y),
-                ] {
-                    let v = direction / q.z;
+                // The distortion derivative is gain * ((1 + k*r^2)I + 2k pp^T).
+                // Two additional columns encode log focal length and k1.
+                let radius2 = p.length_squared();
+                let diagonal = lens.gain * (1. + lens.k1 * radius2);
+                for axis in 0..2 {
+                    let residual = r[axis];
+                    let mut grad = p * (2. * lens.gain * lens.k1 * p[axis]);
+                    grad[axis] += diagonal;
+                    let v = grad.extend(-grad.dot(p)) / q.z;
                     let w = q.cross(v);
-                    let row = [v.x, v.y, v.z, w.x, w.y, w.z];
+                    let row = [
+                        v.x,
+                        v.y,
+                        v.z,
+                        w.x,
+                        w.y,
+                        w.z,
+                        prediction[axis],
+                        lens.gain * radius2 * p[axis],
+                    ];
+                    let index = |u: usize| if u < 6 { base + u } else { offset + u - 6 };
+                    let active = (if camera { 0 } else { 6 })..6 + shared;
                     let j = pose.rotation.conjugate() * v;
                     if movable {
                         h += outer(j, j) * weight;
                         g += j * (weight * residual);
                     }
-                    if camera {
-                        for u in 0..6 {
-                            let factor = weight * row[u];
-                            b[base + u] += factor * residual;
-                            for v in 0..6 {
-                                a[(base + u) * n + base + v] += factor * row[v];
-                            }
-                            if movable {
-                                coupling[u] += j * factor;
-                            }
+                    for u in active.clone() {
+                        let factor = weight * row[u];
+                        b[index(u)] += factor * residual;
+                        for v in active.clone() {
+                            a[index(u) * n + index(v)] += factor * row[v];
+                        }
+                        if movable && u < 6 {
+                            coupling[u] += j * factor;
+                        } else if movable {
+                            lens_cross[u - 6] += j * factor;
                         }
                     }
                 }
                 if movable && camera {
-                    cross.push((base, coupling));
+                    cross.extend(coupling.into_iter().enumerate().map(|(j, c)| (base + j, c)));
                 }
+            }
+            if movable && self.mask[k].iter().any(|&active| active) {
+                cross.extend(
+                    lens_cross
+                        .into_iter()
+                        .take(shared)
+                        .enumerate()
+                        .map(|(j, c)| (offset + j, c)),
+                );
             }
             if movable && !cross.is_empty() {
                 let diag = DVec3::new(h.x_axis.x, h.y_axis.y, h.z_axis.z).max(DVec3::splat(1e-16));
@@ -143,22 +177,35 @@ impl Bundle<'_> {
         // S = A - B H^-1 B^T. Cross blocks exist only for observations
         // of a single common landmark, so missing data needs no padding.
         for block in &blocks {
-            for &(i, ref left) in &block.cross {
-                for u in 0..6 {
-                    let row = block.inverse * left[u];
-                    b[i + u] -= row.dot(block.rhs);
-                    for &(j, ref right) in &block.cross {
-                        for v in 0..6 {
-                            a[(i + u) * n + j + v] -= row.dot(right[v]);
-                        }
-                    }
+            for &(i, left) in &block.cross {
+                let row = block.inverse * left;
+                b[i] -= row.dot(block.rhs);
+                for &(j, right) in &block.cross {
+                    a[i * n + j] -= row.dot(right);
                 }
             }
         }
+        Some(System { a, b, blocks })
+    }
+
+    fn step(&self, model: &Model, lambda: f64) -> Option<Model> {
+        let System {
+            mut a,
+            mut b,
+            blocks,
+        } = self.linearize(model, lambda)?;
         if !solve(&mut a, &mut b) {
             return None;
         }
         let mut next = model.clone();
+        let shared = &b[self.data.views * 6..];
+        if let Some(&log_gain) = shared.first() {
+            next.intrinsics.gain *= log_gain.exp();
+            next.intrinsics.k1 += shared.get(1).copied().unwrap_or_default();
+            if !next.intrinsics.valid(self.data) {
+                return None;
+            }
+        }
         for (pose, d) in next.poses.iter_mut().zip(b.as_chunks::<6>().0) {
             let pose = pose.as_mut()?;
             let [x, y, z, rx, ry, rz] = *d;
@@ -169,9 +216,7 @@ impl Bundle<'_> {
         for block in blocks {
             let mut rhs = block.rhs;
             for (i, row) in block.cross {
-                for u in 0..6 {
-                    rhs -= row[u] * b[i + u];
-                }
+                rhs -= row * b[i];
             }
             *next.points[block.track].as_mut()? += block.inverse * rhs;
         }
@@ -237,4 +282,57 @@ pub(super) fn optimize(
         }
     }
     Ok(updates)
+}
+
+/// Marginal standard errors from the undamped joint normal equations.
+/// Point coordinates have been eliminated exactly. Solve against each
+/// shared unit vector to marginalize pose uncertainty as well.
+pub(super) fn uncertainty(
+    model: &Model,
+    data: &Input,
+    mask: &[Vec<bool>],
+    error: f64,
+) -> Option<[f64; 2]> {
+    let anchored = data.anchors.iter().any(Option::is_some);
+    let problem = Bundle {
+        data,
+        anchored,
+        mask: mask.to_vec(),
+        robust: false,
+    };
+    let System { mut a, b, blocks } = problem.linearize(model, 0.)?;
+    let n = b.len();
+    let mut unknowns = n + blocks.len() * 3;
+    if !anchored {
+        // The first seed is fixed in the Jacobian. Constrain only the
+        // length of the baseline to remove the remaining scale null mode.
+        for i in model.seed[0] * 6..model.seed[0] * 6 + 6 {
+            a[i * n + i] = 1.;
+        }
+        let base = model.seed[1] * 6;
+        let axis = model.poses[model.seed[1]]?.offset.normalize();
+        for i in 0..3 {
+            for j in 0..3 {
+                a[(base + i) * n + base + j] += axis[i] * axis[j];
+            }
+        }
+        unknowns -= 7;
+    }
+    let observed = mask.iter().flatten().filter(|&&used| used).count() * 2;
+    if observed <= unknowns {
+        return None;
+    }
+    // Perfect synthetic correspondences still need an observability test.
+    let variance = (error / (observed - unknowns) as f64).max((0.25 / data.focal).powi(2));
+    let mut sigma = [0.; 2];
+    for (j, s) in sigma.iter_mut().enumerate().take(data.fit.parameters()) {
+        let i = data.views * 6 + j;
+        let mut rhs = vec![0.; n];
+        rhs[i] = 1.;
+        if !solve(&mut a.clone(), &mut rhs) || rhs[i] <= 0. {
+            return None;
+        }
+        *s = (variance * rhs[i]).sqrt();
+    }
+    Some(sigma)
 }

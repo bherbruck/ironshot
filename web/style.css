@@ -1058,6 +1058,7 @@ body[data-editor] {
   border: 1px solid #ffffff22;
 }
 #editSequence[aria-expanded="true"],
+#layersToggle[aria-expanded="true"],
 .modes [aria-pressed="true"] {
   color: #ff9e85;
   background: #fb76511a;
@@ -1137,6 +1138,86 @@ body[data-editor] {
   background: transparent;
   padding: 0;
 }
+#program {
+  background: black;
+}
+#strip.stacked {
+  display: grid;
+  max-height: 146px;
+  overflow: auto;
+  background: #0e141e;
+  align-items: stretch;
+}
+#strip.stacked span {
+  font: 11px var(--mono);
+  display: grid;
+  place-items: center;
+  color: #bed1e5;
+  background: #1e2938;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+}
+#strip.stacked button {
+  min-width: 0;
+  height: 38px;
+  padding-inline: 6px;
+}
+#overlayShot {
+  background: #2a3747;
+  color: var(--text);
+}
+#layerControls {
+  flex-wrap: nowrap;
+}
+#layerControls:before {
+  content: none;
+}
+#layerControls #transparent {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin: 0;
+  accent-color: #ff876e;
+}
+.track-order {
+  display: flex;
+  align-items: center;
+  font: 12px var(--mono);
+  gap: 2px;
+}
+#trackNumber {
+  margin-right: 4px;
+}
+#layerControls .track-order button {
+  padding: 0 4px;
+  background: #ffffff09;
+}
+#trackUp svg {
+  transform: rotate(-90deg);
+}
+#trackDown svg {
+  transform: rotate(90deg);
+}
+@media (max-height: 700px) {
+  #strip.stacked {
+    max-height: 84px;
+  }
+}
+@media (max-width: 650px) {
+  #layerControls {
+    gap: 9px;
+  }
+  #layerControls input {
+    width: 50px;
+  }
+  #layerControls label {
+    font-size: 11px;
+  }
+  #strip.stacked {
+    max-height: 86px;
+  }
+}
 #strip button {
   display: grid;
   align-content: center;
@@ -1175,7 +1256,13 @@ body[data-editor] {
 #strip [aria-pressed="true"] small {
   color: #ffb49f;
 }
-#strip [data-live]::after {
+#strip.stacked i {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+#strip.stacked i::after,
+#strip:not(.stacked) [data-live]::after {
   content: "";
   position: absolute;
   left: var(--head);

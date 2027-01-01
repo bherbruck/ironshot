@@ -1,8 +1,9 @@
 # Match a CAD assembly to a moving camera
 
-Ironshot's [calibrated reconstruction solver](../src/tracking/reconstruction.rs)
+Ironshot's [reconstruction solver](../src/tracking/reconstruction.rs)
 uses overlapping views of a rigid scene. It returns an Ironshot camera for
-each view, sparse 3D landmarks and an inlier mask. Add surveyed control
+each view, sparse 3D landmarks, a shared lens and an inlier mask. Supply a
+known lens or estimate it from the motion. Add surveyed control
 points to recover the coordinates and scale of your CAD model.
 
 ## Run a measured example
@@ -26,10 +27,102 @@ that the solver never saw. Its largest displacement from the true image
 position was 0.188 pixels. Real footage depends on calibration, feature
 distribution, motion and tracking quality.
 
+## Estimate a missing focal length
+
+Use at least three translated views with changes in viewing direction.
+A lateral dolly with parallel optical axes can have many plausible focal
+lengths even with excellent tracks. Include near and far details. For
+distortion, include features that move between the center and edges of
+the image. Keep zoom and crop fixed.
+
+| Lens information | Last CLI argument | Rust mode | Measurements |
+| --- | --- | --- | --- |
+| Known vertical field of view | Angle in degrees | `LensFit::Fixed` | Undistorted |
+| Unknown focal length | `auto` | `LensFit::Focal` | Undistorted |
+| Unknown focal length and radial distortion | `radial` | `LensFit::FocalAndRadial` | Original plate |
+
+The stand-alone `--auto` demonstration adds barrel distortion to the
+fixture, starts from 60 degrees and fits both parameters. To repeat the
+solve through the CSV interface, run the second and third commands.
+
+```sh
+cargo run --release --no-default-features --example reconstruct -- --auto
+cargo run --release --no-default-features --example reconstruct -- --radial-fixture > raw.csv
+cargo run --release --no-default-features --example reconstruct -- raw.csv 1280 960 radial > cameras.csv
+```
+
+The test lens uses a 44 degree vertical field of view and a radial
+coefficient of -0.18. The recovered angle was 44.0404 degrees and the
+coefficient was -0.1851. The fit retained 565/600 observations, with a
+0.357 pixel RMS and 0.189 pixel peak error on the withheld hole. Estimated
+lenses add `focal_px` and `k1` to each camera row. Diagnostics include
+local standard errors. These synthetic numbers describe this one fixture.
+
+In Rust, the angle supplied to `Reconstructor::new` becomes an initial guess
+when estimating a lens.
+
+```rust
+use ironshot::tracking::{
+    FeatureTrack, LensFit, Reconstruction, ReconstructionError, Reconstructor,
+};
+
+fn estimate(tracks: &[FeatureTrack]) -> Result<Reconstruction, ReconstructionError> {
+    Reconstructor::new([1280, 960], 60_f32.to_radians())
+        .calibrate(tracks, LensFit::FocalAndRadial)
+}
+```
+
+The solver compares several initial focal lengths using a cost that
+penalizes missing inliers. It optimizes log focal length and optionally
+one radial coefficient alongside the camera poses and 3D points. The
+residual is measured in the **original input pixels**. For a centered
+ideal point `p` in pixels, let `v = p / focal_px`. The centered distorted
+location is `p * (1 + k1 * dot(v, v))`. Negative values produce barrel
+distortion and positive values produce pincushion distortion.
+
+`focal_sigma_px` and `k1_sigma` report first-order standard errors from
+the undamped joint normal equations after marginalizing the landmarks
+and poses. The noise estimate uses residual degrees of freedom with a
+0.25 pixel floor per coordinate. A fixed parameter has no standard error.
+These estimates assume independent measurement noise, correct anchors and
+a correct lens model. They cannot detect all local minima or systematic
+tracking errors. Singular fits, relative focal uncertainty above 12% and
+radial uncertainty above 0.25 fail calibration. Estimated vertical FOV must
+be between 8 and 120 degrees and the magnitude of k1 must be below 1.5.
+
+## Align a render with the lens
+
+The recovered cameras render ideal perspective views. Use
+`result.lens.distort(pixel)` to place a single ideal annotation over a
+raw plate, or `undistort(pixel)` for the reverse direction. The methods
+return `None` beyond the invertible portion of the radial model. For known
+intrinsics, construct the same mapping with
+`Calibration::new([width, height], focal_px, k1)`.
+
+For a whole sequence, build one lookup table and reuse it for every frame.
+Choose `rectification_map()` to remove distortion from the plate, or
+`distortion_map()` to match the ideal render to the original plate.
+
+```rust
+use ironshot::{Frame, Lighting, tracking::{LensMap, TrackingError}};
+
+fn warp_render(
+    map: &LensMap, render: &Frame, output: &mut Frame, view: &Lighting,
+) -> Result<(), TrackingError> {
+    map.apply(render, output, view)
+}
+```
+
+Input and output must match the calibration size. Filtering uses linear
+light and premultiplied alpha. The map copies nearest depth and picking
+labels. Missing source pixels become transparent. For decoded sRGB plates,
+choose `ToneMap::Clip` with zero exposure. For HDR renders, retain linear
+frame data and pass the render's view transform.
+
 ## Prepare a shot
 
-1. Undistort the frames and use the resolution and vertical field of view
-   **after** any crop. Use constant focal length, square pixels and a
+1. Use the resolution and vertical field of view **after** any centered crop.
+   Undistort first unless fitting radial distortion. Use constant focal length, square pixels and a
    centered principal point. For focal length `fy` in pixels, the vertical
    angle is `2 * atan(height / (2 * fy))` radians.
 2. Choose 2 to 96 keyframes. Move the camera through space and include
@@ -73,7 +166,7 @@ adding depth of field.
 
 ## Work directly from decoded images
 
-To start from a short sequence of undistorted PNG or JPEG images, list the
+To start from a short sequence of PNG or JPEG images, list the
 files in chronological order. The first command writes measured tracks.
 You can review them and add known XYZ controls before the second command.
 Replace the dimensions and vertical angle with your own calibration.
@@ -132,9 +225,10 @@ observations within 2.5 pixels by default. With controls, a similarity fit
 establishes the model coordinate system and a second bundle pass fixes the
 accepted surveyed positions.
 
-This CPU solver targets short calibrated sequences. It produces sparse
-points. It does not estimate focal length, lens distortion, rolling shutter,
-a dense mesh or a continuous camera spline. A low pixel residual alone
+This CPU solver targets short sequences with a common centered lens.
+It produces sparse points. It does not solve for a moving principal point,
+zoom, tangential or higher-order distortion, rolling shutter, a dense mesh
+or a continuous camera spline. A low pixel residual alone
 cannot establish metric accuracy. Check withheld landmarks before using a
 solve for dimensional comparisons.
 

@@ -120,16 +120,12 @@ impl MeshCache {
         Ok(())
     }
 
-    pub(super) fn buffer(&self, mesh: &Arc<Mesh>) -> &wgpu::Buffer {
-        &self.buffers[&key(mesh)].buffer
-    }
-
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene) {
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene, blended: bool) {
         // Preserve scene order and first-instance indexing, including gaps for
         // hidden parts. Only contiguous equal meshes may share a draw call.
         let mut first = 0;
         let draw = |i: &crate::Instance| {
-            i.visible && i.material.alpha_mode != crate::shading::AlphaMode::Blend
+            i.visible && (i.material.alpha_mode == crate::shading::AlphaMode::Blend) == blended
         };
         for run in scene
             .instances

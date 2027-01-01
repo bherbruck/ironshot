@@ -1,6 +1,6 @@
 //! Accept a ray only when its first hit is its chosen part, so
 //! overlapping glass projections never count the same beam twice.
-use super::super::emitters::luminance;
+use super::super::{emitters::luminance, passes::LightSource};
 use super::{PreparedScene, Ray, Sample};
 use crate::shading::{AreaLight, PunctualLight};
 use glam::{Vec2, Vec3};
@@ -8,11 +8,13 @@ use std::f32::consts::TAU;
 
 enum Beam {
     Point {
+        index: usize,
         light: PunctualLight,
         center: Vec3,
         radius: f32,
     },
     Parallel {
+        index: usize,
         center: Vec3,
         u: Vec3,
         v: Vec3,
@@ -21,12 +23,13 @@ enum Beam {
     },
     Cone {
         // None samples the scene-wide mesh distribution.
-        light: Option<AreaLight>,
+        light: Option<(usize, AreaLight)>,
         center: Vec3,
         radius: f32,
     },
 }
 pub(super) struct Launch {
+    pub source: LightSource,
     pub target: usize,
     pub ray: Ray,
     pub flux: Vec3,
@@ -71,7 +74,7 @@ impl Sources {
             }
             sources.footprint += radius * radius;
 
-            for light in &scene.lighting.lights {
+            for (index, light) in scene.lighting.lights.iter().enumerate() {
                 let w = light.direction;
                 let (x, y) = w.any_orthonormal_pair();
                 let width = 2.0 * projected(x);
@@ -83,6 +86,7 @@ impl Sources {
                     id,
                     luminance(flux),
                     Beam::Parallel {
+                        index,
                         center: center + w * depth,
                         u: x * width,
                         v: y * height,
@@ -91,7 +95,7 @@ impl Sources {
                     },
                 );
             }
-            for &light in &scene.lighting.punctual {
+            for (index, &light) in scene.lighting.punctual.iter().enumerate() {
                 let delta = center - light.position;
                 if light
                     .range
@@ -104,13 +108,14 @@ impl Sources {
                     id,
                     luminance(light.intensity) * f64::from(angle),
                     Beam::Point {
+                        index,
                         light,
                         center,
                         radius,
                     },
                 );
             }
-            for &light in &scene.lighting.areas {
+            for (index, &light) in scene.lighting.areas.iter().enumerate() {
                 let delta = center - light.center;
                 let cosine = light.normal().dot(delta.normalize_or_zero());
                 if !light.two_sided && light.normal().dot(delta) + radius <= 0.0 {
@@ -122,7 +127,7 @@ impl Sources {
                     id,
                     luminance(estimate),
                     Beam::Cone {
-                        light: Some(light),
+                        light: Some((index, light)),
                         center,
                         radius,
                     },
@@ -187,8 +192,9 @@ impl Sources {
             .targets
             .get(self.targets.partition_point(|p| p.cumulative <= choice))?;
         let mut punctual = None;
-        let (ray, flux) = match target.beam {
+        let (ray, flux, source) = match target.beam {
             Beam::Point {
+                index,
                 light,
                 center,
                 radius,
@@ -197,9 +203,14 @@ impl Sources {
                 // Evaluate the spot falloff and finite range once the
                 // distance to the first glass boundary is known.
                 punctual = Some(light);
-                (Ray::new(light.position, direction), Vec3::splat(angle))
+                (
+                    Ray::new(light.position, direction),
+                    Vec3::splat(angle),
+                    LightSource::Punctual(index),
+                )
             }
             Beam::Parallel {
+                index,
                 center,
                 u,
                 v,
@@ -207,34 +218,41 @@ impl Sources {
                 flux,
             } => {
                 let point = center + u * (sample.draw(0) - 0.5) + v * (sample.draw(1) - 0.5);
-                (Ray::new(point, direction), flux)
+                (
+                    Ray::new(point, direction),
+                    flux,
+                    LightSource::Directional(index),
+                )
             }
             Beam::Cone {
                 light,
                 center,
                 radius,
             } => {
-                let (mut point, normal, two_sided, power) = if let Some(card) = light {
-                    (
-                        card.point(sample.pair(0)),
-                        card.normal(),
-                        card.two_sided,
-                        card.radiance * card.area(),
-                    )
-                } else {
-                    let p = prepared.emitters.point(
-                        prepared.scene,
-                        Vec3::ZERO,
-                        sample.draw(5),
-                        sample.pair(0),
-                    )?;
-                    (
-                        p.position,
-                        p.normal,
-                        true,
-                        p.radiance * p.area_pdf.recip() as f32,
-                    )
-                };
+                let (mut point, normal, two_sided, power, source) =
+                    if let Some((index, card)) = light {
+                        (
+                            card.point(sample.pair(0)),
+                            card.normal(),
+                            card.two_sided,
+                            card.radiance * card.area(),
+                            LightSource::Area(index),
+                        )
+                    } else {
+                        let p = prepared.emitters.point(
+                            prepared.scene,
+                            Vec3::ZERO,
+                            sample.draw(5),
+                            sample.pair(0),
+                        )?;
+                        (
+                            p.position,
+                            p.normal,
+                            true,
+                            p.radiance * p.area_pdf.recip() as f32,
+                            LightSource::Mesh(prepared.scene.instances[p.key.0].id),
+                        )
+                    };
                 let (direction, angle) = cone(center - point, radius, normal, sample);
                 let facing = direction.dot(normal);
                 let cosine = if two_sided { facing.abs() } else { facing };
@@ -247,12 +265,13 @@ impl Sources {
                     point += normal * (facing.signum() * bias);
                 }
                 let flux = power * (cosine * angle);
-                (Ray::new(point, direction), flux)
+                (Ray::new(point, direction), flux, source)
             }
         };
         // Divide by launched paths, including misses and occluded beams.
         let inv_probability = (self.total / (target.mass * f64::from(photons))) as f32;
         Some(Launch {
+            source,
             target: target.instance,
             ray,
             flux: flux * inv_probability,

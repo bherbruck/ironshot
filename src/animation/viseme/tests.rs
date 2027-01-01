@@ -25,6 +25,8 @@ fn spelling_handles_digraphs_exceptions_and_closures() {
         ("should", &[Ch, Ooh, Dd]),
         ("talk", &[Dd, Ah, Dd]),
         ("moon", &[Mm, Ooh, Dd]),
+        ("Move", &[Mm, Ooh, Fv]),
+        ("blue", &[Mm, Dd, Ooh]),
         ("ship", &[Ch, Ee, Mm]),
         ("phone", &[Fv, Oh, Dd]),
         ("half", &[Ah, Fv]),

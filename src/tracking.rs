@@ -17,6 +17,7 @@ use thiserror::Error;
 mod composite;
 mod features;
 mod fit;
+mod lens_map;
 mod pose;
 mod reconstruction;
 #[cfg(test)]
@@ -24,8 +25,11 @@ mod tests;
 
 pub use composite::corner_pin;
 pub use features::FeatureDetector;
+pub use lens_map::LensMap;
 pub use pose::{Pin, Solution, solve, track};
-pub use reconstruction::{FeatureTrack, Reconstruction, ReconstructionError, Reconstructor};
+pub use reconstruction::{
+    Calibration, FeatureTrack, LensFit, Reconstruction, ReconstructionError, Reconstructor,
+};
 
 /// Boundary points corresponding to the overlay's TL, TR, BR, BL, in order.
 pub type Quad = [Vec2; 4];

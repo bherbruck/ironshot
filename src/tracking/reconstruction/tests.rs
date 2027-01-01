@@ -296,3 +296,167 @@ fn invalid_inputs_missing_views_and_ambiguous_controls_are_rejected() {
         Err(ReconstructionError::Anchors)
     ));
 }
+
+#[test]
+fn focal_length_is_observable_from_noisy_convergent_views() {
+    let tracks = noisy();
+    let mut guess = lens();
+    guess.fov_y = 63f32.to_radians();
+    let result = guess.calibrate(&tracks, LensFit::Focal).unwrap();
+    eprintln!(
+        "focal {:?} RMS {} accepted {}",
+        result.lens, result.rms, result.accepted
+    );
+    assert!((result.lens.fov_y() - lens().fov_y).abs() < 0.012);
+    assert!(
+        result
+            .lens
+            .focal_sigma_px
+            .is_some_and(|v| v > 0. && v < 20.)
+    );
+    assert!(result.lens.k1_sigma.is_none());
+    assert!(result.rms < 0.4);
+}
+
+#[test]
+fn self_calibration_rejects_parallel_motion() {
+    let mut poses = cameras();
+    for (i, c) in poses.iter_mut().enumerate() {
+        c.eye = vec3(i as f32 * 0.12, 0., 3.);
+        c.target = c.eye - Vec3::Z;
+        c.up = Vec3::Y;
+    }
+    let tracks = measure(&poses, &points());
+    assert!(matches!(
+        lens().calibrate(&tracks, LensFit::Focal),
+        Err(ReconstructionError::Calibration)
+    ));
+}
+
+#[test]
+fn radial_fit_uses_raw_pixels_and_recovers_a_surveyed_trajectory() {
+    let real = points();
+    let ground = Calibration {
+        size: lens().size,
+        focal_px: 480. / (0.5 * lens().fov_y as f64).tan(),
+        k1: -0.17,
+        focal_sigma_px: None,
+        k1_sigma: None,
+    };
+    let mut tracks = noisy();
+    for (k, t) in tracks.iter_mut().enumerate() {
+        if [0, 2, 4, 6].contains(&k) {
+            t.anchor = Some(real[k]);
+        }
+        for p in t.pixels.iter_mut().flatten() {
+            *p = ground.distort(*p).unwrap();
+        }
+    }
+    let mut guess = lens();
+    guess.fov_y = 55f32.to_radians();
+    let model = guess.calibrate(&tracks, LensFit::FocalAndRadial).unwrap();
+    let lens = model.lens;
+    eprintln!(
+        "radial {lens:?} RMS {} accepted {}",
+        model.rms, model.accepted
+    );
+    assert!((lens.focal_px - ground.focal_px).abs() < 12.);
+    assert!((lens.k1 - ground.k1).abs() < 0.02);
+    assert!(lens.k1_sigma.is_some_and(|s| s > 0. && s < 0.02));
+    assert!(model.rms < 0.42 && model.accepted > 395);
+    for (a, b) in model.cameras.iter().zip(cameras()) {
+        assert!(a.eye.distance(b.eye) < 0.035);
+    }
+    for pixel in [Vec2::ZERO, vec2(640., 480.), vec2(935., 381.)] {
+        let warped = lens.distort(pixel).unwrap();
+        assert!(lens.undistort(warped).unwrap().distance(pixel) < 1e-3);
+    }
+}
+
+#[test]
+fn unanchored_radial_fit_supports_positive_and_negative_coefficients() {
+    let focal = 480. / (0.5 * lens().fov_y as f64).tan();
+    for k1 in [-0.29, 0.27] {
+        let ground = Calibration::new([1280, 960], focal, k1);
+        let mut tracks = measure(&cameras(), &points());
+        for t in &mut tracks {
+            for p in t.pixels.iter_mut().flatten() {
+                *p = ground.distort(*p).unwrap();
+            }
+        }
+        let mut guess = lens();
+        guess.fov_y = 61f32.to_radians();
+        let solved = guess.calibrate(&tracks, LensFit::FocalAndRadial).unwrap();
+        eprintln!(
+            "k1 {k1} -> {:?} {} {}",
+            solved.lens, solved.rms, solved.accepted
+        );
+        assert!((solved.lens.focal_px - focal).abs() < 0.1);
+        assert!((solved.lens.k1 - k1).abs() < 0.0001);
+        assert!(solved.rms < 0.0005 && solved.accepted == 490);
+    }
+}
+
+#[test]
+fn calibration_rejects_undersampled_views_and_radial_folds() {
+    let lens = lens();
+    let tracks = measure(&cameras()[..2], &points());
+    assert!(matches!(
+        lens.calibrate(&tracks, LensFit::Focal),
+        Err(ReconstructionError::Input)
+    ));
+    let lens = Calibration::new([200, 200], 80., -0.5);
+    assert!(lens.distort(Vec2::ZERO).is_none());
+    assert!(lens.undistort(Vec2::ZERO).is_none());
+    assert!(lens.undistort(Vec2::NAN).is_none());
+    let lens = Calibration::new([200, 200], f64::NAN, 0.);
+    assert!(lens.distortion_map().is_err());
+}
+
+#[test]
+fn self_calibration_handles_wide_and_long_lenses() {
+    let mut guess = lens();
+    guess.fov_y = 60f32.to_radians();
+    for degrees in [29f32, 78., 92.] {
+        let fov_y = degrees.to_radians();
+        let mut poses = cameras();
+        for camera in &mut poses {
+            camera.projection = Projection::Perspective { fov_y };
+        }
+        let mut tracks = measure(&poses, &points());
+        for (k, track) in tracks.iter_mut().enumerate() {
+            for (i, pixel) in track.pixels.iter_mut().enumerate() {
+                let phase = (k * 13 + i * 37) as f32 * 3.147;
+                let p = pixel.unwrap();
+                *pixel = (p.min_element() >= 0. && p.cmplt(vec2(1280., 960.)).all())
+                    .then(|| p + vec2(phase.sin(), phase.cos()) * 0.2);
+            }
+        }
+        let model = guess.calibrate(&tracks, LensFit::Focal).unwrap();
+        eprintln!(
+            "{degrees} degrees -> {:?} RMS {} accepted {}",
+            model.lens, model.rms, model.accepted
+        );
+        assert!((model.lens.fov_y().to_degrees() - degrees).abs() < 1.);
+    }
+}
+
+#[test]
+fn noisy_parallel_motion_does_not_establish_focal_length() {
+    let mut poses = cameras();
+    for (i, c) in poses.iter_mut().enumerate() {
+        c.eye = vec3(i as f32 * 0.12, 0., 3.);
+        c.target = c.eye - Vec3::Z;
+        c.up = Vec3::Y;
+    }
+    let mut tracks = measure(&poses, &points());
+    for (k, t) in tracks.iter_mut().enumerate() {
+        for (j, p) in t.pixels.iter_mut().enumerate() {
+            let phase = (k * 751 + j * 53) as f32 * 0.35021;
+            *p.as_mut().unwrap() += vec2(phase.sin(), phase.cos()) * 0.5;
+        }
+    }
+    let result = lens().calibrate(&tracks, LensFit::Focal);
+    eprintln!("parallel noisy {:?}", result.as_ref().map(|r| r.lens));
+    assert!(result.is_err());
+}

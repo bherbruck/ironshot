@@ -1,8 +1,8 @@
 use super::{ExportError, binary::Buffers};
 use crate::{
-    Instance,
+    Material,
     shading::AlphaMode,
-    texture::{Filter, TextureMap, Wrap},
+    texture::{Filter, TextureMap, TextureSet, Wrap},
 };
 use glam::{Affine2, Vec2, Vec3};
 use image::{ImageEncoder, codecs::png::PngEncoder};
@@ -25,7 +25,7 @@ pub(super) struct Materials {
 impl Materials {
     fn texture(&mut self, map: &TextureMap, data: &mut Buffers) -> Result<Value, ExportError> {
         let image = &map.texture;
-        // The scene holds each shared texture alive for the entire export.
+        // The scene and its variants hold each shared texture alive for the entire export.
         let key = image.rgba().as_ptr();
         let source = if let Some(&id) = self.image_ids.get(&key) {
             id
@@ -75,8 +75,12 @@ impl Materials {
         Ok(info)
     }
 
-    pub fn insert(&mut self, part: &Instance, data: &mut Buffers) -> Result<usize, ExportError> {
-        let m = &part.material;
+    pub fn insert(
+        &mut self,
+        m: &Material,
+        textures: Option<&TextureSet>,
+        data: &mut Buffers,
+    ) -> Result<usize, ExportError> {
         let strength = m.emission.max_element().max(1.0);
         let mut value = json!({
             "pbrMetallicRoughness":{
@@ -112,7 +116,7 @@ impl Materials {
             );
         }
         let mut transmission = json!({"transmissionFactor":m.transmission});
-        if let Some(maps) = part.textures.as_deref() {
+        if let Some(maps) = textures {
             if let Some(map) = &maps.base_color {
                 value["pbrMetallicRoughness"]["baseColorTexture"] = self.texture(map, data)?;
             }

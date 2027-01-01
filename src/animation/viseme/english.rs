@@ -48,6 +48,7 @@ pub fn word_visemes(word: &str) -> Vec<Viseme> {
             Some(b"ng" | b"ck") => Some(Dd),
             Some(b"ee" | b"ea") => Some(Ee),
             Some(b"oo") => Some(if short_oo { Ah } else { Ooh }),
+            Some(b"ue") if i + 2 == n => Some(Ooh),
             Some(b"ou") if would || (i > 0 && letters[i - 1] == b'y') => Some(Ooh),
             Some(b"oa" | b"ow" | b"ou") => Some(Oh),
             Some(b"ai" | b"ay") => Some(Eh),
@@ -70,7 +71,10 @@ pub fn word_visemes(word: &str) -> Vec<Viseme> {
             }
             b'y' if i + 1 == n && !letters[..i].iter().any(vowel) => Ah,
             b'i' | b'y' => Ee,
-            b'o' if matches!(letters.as_slice(), b"to" | b"do" | b"who")
+            b'o' if matches!(
+                letters.as_slice(),
+                b"to" | b"do" | b"who" | b"two" | b"mov" | b"prov"
+            ) || letters.starts_with(b"moving")
                 || (i == 1 && letters.starts_with(b"toda")) =>
             {
                 Ooh

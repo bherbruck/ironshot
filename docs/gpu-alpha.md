@@ -50,11 +50,13 @@ A camera miss returns transparent black. In the path tracer, the backdrop remain
 
 ## Preview and path tracing
 
-The preview draws opaque and masked geometry first. It sorts blended triangles by camera-space centroid, composites in a half-float linear attachment, then grades the result once. The order is approximate when triangles cross or their depth order changes across the screen. Use the path tracer for these cases. An entirely opaque scene takes the original single render pass.
+On both native GPUs and WebGPU, opaque and masked geometry share one preview pass. For blended geometry the GPU builds a list of visible fragments at each pixel. An opaque surface blocks fragments at or behind its depth. The preview composites the list front to back in scene-linear light, then grades the result once. Crossing triangles can change order within the same draw. At equal depth the earlier instance wins, then the earlier triangle. The first fragment with positive coverage supplies the picking keys and depth.
+
+The preview uses conservative projected triangle bounds to split the image into tiles that fit the available storage. Each tile reuses up to 64 MiB for fragments (32 bytes each) and about 8 MiB for pixel links. A sparse area can therefore have many layers at a single pixel. The renderer returns `GpuError::Limit` if even one pixel's bounds exceed that budget, if a frame needs more than 4,096 tiles, or if the device provides fewer than five fragment storage bindings. Opaque and masked scenes skip the extra buffers and passes. Very deep stacks cost more because each successive layer requires another scan of that pixel's list.
 
 The GPU path tracer tests coverage during intersection. Rejected hits consume no bounce. Fractional coverage uses a repeatable draw keyed by path, ray, instance and triangle. This applies to camera, bounce and shadow rays. Direct samples of emissive surfaces include their sampled coverage once. Thin geometry may show sampling noise at low sample counts. Portable compute and [native ray queries](ray-query.md) use the same coverage function. The hardware path inspects individual candidate hits in scenes with alpha.
 
-The [GPU integration tests](../tests/gpu_alpha.rs) exercise layered and mirrored sheets, material edits, progressive transparency, blockers and emissive cutouts. Run them on a native adapter.
+The [GPU integration tests](../tests/gpu_alpha.rs) exercise crossing and mirrored sheets, coplanar ties, a 66-layer stack, tile boundaries, material edits, progressive transparency, blockers and emissive cutouts. Run them on a native adapter.
 
 ```sh
 cargo test --release --locked --no-default-features --features gpu --test gpu_alpha -- --ignored --nocapture --test-threads 1

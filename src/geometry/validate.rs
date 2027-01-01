@@ -67,22 +67,79 @@ fn partition(tris: &mut [Triangle], start: usize, nodes: &mut Vec<Node>) {
     nodes[here].skip = nodes.len();
 }
 
-pub(super) fn check_intersections(mesh: &Mesh) -> Result<(), GeometryError> {
-    let points = |index: usize| mesh.indices()[index].map(|i| mesh.positions()[i as usize]);
-    let mut tris: Vec<_> = (0..mesh.indices().len())
-        .map(|index| {
-            let [a, b, c] = points(index);
-            Triangle {
+/// Shared spatial index for surface checks and reference projections.
+pub(super) struct TriangleTree {
+    tris: Vec<Triangle>,
+    nodes: Vec<Node>,
+}
+
+impl TriangleTree {
+    pub fn new(items: impl Iterator<Item = (usize, [Vec3; 3])>) -> Self {
+        let mut tris: Vec<_> = items
+            .map(|(index, [a, b, c])| Triangle {
                 index,
                 bounds: Bounds {
                     min: a.min(b).min(c),
                     max: a.max(b).max(c),
                 },
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        if !tris.is_empty() {
+            partition(&mut tris, 0, &mut nodes);
+        }
+        Self { tris, nodes }
+    }
+
+    pub fn nearest<T>(&self, p: DVec3, mut sample: impl FnMut(usize) -> (f64, T)) -> Option<T> {
+        let mut best = (f64::INFINITY, None);
+        if !self.nodes.is_empty() {
+            self.visit(0, p, &mut sample, &mut best);
+        }
+        best.1
+    }
+
+    // Visit the closer child first. Median splitting limits recursion to
+    // logarithmic depth, even on highly anisotropic CAD triangulations.
+    fn visit<T>(
+        &self,
+        i: usize,
+        p: DVec3,
+        sample: &mut impl FnMut(usize) -> (f64, T),
+        best: &mut (f64, Option<T>),
+    ) {
+        let node = &self.nodes[i];
+        if node.count <= LEAF {
+            for tri in &self.tris[node.start..node.start + node.count] {
+                let (d, value) = sample(tri.index);
+                if d < best.0 {
+                    *best = (d, Some(value));
+                }
             }
-        })
-        .collect();
-    let mut nodes = Vec::new();
-    partition(&mut tris, 0, &mut nodes);
+            return;
+        }
+        let mut children = [i + 1, self.nodes[i + 1].skip].map(|j| {
+            let b = self.nodes[j].bounds;
+            (
+                j,
+                p.distance_squared(p.clamp(b.min.as_dvec3(), b.max.as_dvec3())),
+            )
+        });
+        if children[0].1 > children[1].1 {
+            children.swap(0, 1);
+        }
+        for (child, d) in children {
+            if d < best.0 {
+                self.visit(child, p, sample, best);
+            }
+        }
+    }
+}
+
+pub(super) fn check_intersections(mesh: &Mesh) -> Result<(), GeometryError> {
+    let points = |index: usize| mesh.indices()[index].map(|i| mesh.positions()[i as usize]);
+    let TriangleTree { tris, nodes } =
+        TriangleTree::new((0..mesh.indices().len()).map(|i| (i, points(i))));
     for (i, tri) in tris.iter().enumerate() {
         let a = points(tri.index).map(|p| p.as_dvec3());
         let mut j = 0;

@@ -279,7 +279,7 @@ impl<'s> PreparedScene<'s> {
         range: Range<u32>,
         adaptive: Option<AdaptiveSampling>,
         previous: Option<&mut [Vec4]>,
-        lighting: Option<&mut [passes::LightSample]>,
+        lighting: Option<&mut passes::LightPasses>,
     ) -> u64 {
         let width = frame.width;
         let height = frame.height;
@@ -307,7 +307,7 @@ impl<'s> PreparedScene<'s> {
             frame.faces.par_iter_mut(),
             optional_plane(linear, size),
             optional_plane(previous, size),
-            optional_plane(lighting, size),
+            passes::LightPasses::outputs(lighting, size),
         )
             .into_par_iter()
             .enumerate()
@@ -340,7 +340,7 @@ impl<'s> PreparedScene<'s> {
                         let sample = Sample::new(pixel, self.settings.seed, 0);
                         let (primary, alpha) =
                             self.bvh.primary(self.scene, &center, hit, far, sample);
-                        sum = self.path(center, primary, alpha, sample, lighting.as_deref_mut());
+                        sum = self.path(center, primary, alpha, sample, lighting.as_mut());
                         opacity = alpha;
                         count = 1;
                     } else {
@@ -373,8 +373,7 @@ impl<'s> PreparedScene<'s> {
                             let first = self.bvh.intersect(&ray, near, far, false);
                             let (primary, alpha) =
                                 self.bvh.primary(self.scene, &ray, first, far, sample);
-                            let value =
-                                self.path(ray, primary, alpha, sample, lighting.as_deref_mut());
+                            let value = self.path(ray, primary, alpha, sample, lighting.as_mut());
                             sum += value;
                             if self.transparent {
                                 opacity += alpha;
@@ -402,7 +401,7 @@ impl<'s> PreparedScene<'s> {
                         count as f32
                     };
                     let color = sum / divisor;
-                    if let Some(layers) = lighting {
+                    if let Some(mut layers) = lighting {
                         layers.scale(1.0 / divisor);
                     }
                     if let Some(out) = linear {

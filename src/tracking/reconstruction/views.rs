@@ -301,11 +301,11 @@ impl Model {
                     let x = transform.inverse(y);
                     let mut hits = 0;
                     let mut seen = 0;
-                    for (pose, pixel) in self.poses.iter().zip(&data.obs[k]) {
+                    for (i, pixel) in data.obs[k].iter().enumerate() {
                         let Some(pixel) = *pixel else { continue };
                         seen += 1;
-                        if pose
-                            .and_then(|p| p.project(x))
+                        if self
+                            .project(i, x)
                             .is_some_and(|q| q.distance(pixel) <= data.tolerance * 4.)
                         {
                             hits += 1;

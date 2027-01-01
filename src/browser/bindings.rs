@@ -244,6 +244,64 @@ impl Player {
 #[wasm_bindgen]
 pub struct WebGpu(SurfaceRenderer);
 
+/// Reusable storage for one output frame and an optional overlapping pair.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct FrameMixer {
+    mixer: super::montage::Mixer,
+    width: u32,
+    height: u32,
+}
+
+#[wasm_bindgen]
+impl FrameMixer {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin(&mut self, width: u32, height: u32) -> Result<(), JsValue> {
+        self.mixer.begin(width, height)?;
+        self.width = width;
+        self.height = height;
+        Ok(())
+    }
+    pub fn render(
+        &mut self,
+        player: &mut Player,
+        transparent: bool,
+        operation: &str,
+        amount: f32,
+        opacity: f32,
+    ) -> Result<(), JsValue> {
+        self.mixer.render(
+            &mut player.cpu,
+            &player.shot.scene,
+            &player.camera,
+            transparent,
+        )?;
+        self.mixer.submit(operation, amount, opacity)?;
+        Ok(())
+    }
+    pub fn capture(
+        &mut self,
+        rgba: &[u8],
+        operation: &str,
+        amount: f32,
+        opacity: f32,
+    ) -> Result<(), JsValue> {
+        self.mixer.capture(rgba, operation, amount, opacity)?;
+        Ok(())
+    }
+    pub fn finish(&mut self, flatten: bool) -> Result<ImageData, JsValue> {
+        ImageData::new_with_u8_clamped_array_and_sh(
+            Clamped(self.mixer.finish(flatten)?),
+            self.width,
+            self.height,
+        )
+    }
+}
+
 #[wasm_bindgen]
 impl WebGpu {
     pub async fn attach(canvas: HtmlCanvasElement) -> Result<WebGpu, JsValue> {
@@ -261,6 +319,9 @@ impl WebGpu {
     }
     pub fn trace_error(&self) -> Option<String> {
         self.0.trace_error()
+    }
+    pub fn transparent(&mut self, enabled: bool) {
+        self.0.transparent(enabled);
     }
     /// Render one raster frame for immediate canvas readback. Unlike an
     /// interactive draw, this reports a timeout instead of skipping a frame.

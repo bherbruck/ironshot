@@ -5,7 +5,7 @@
 use super::{
     PreparedScene, Ray, Sample,
     bvh::Hit,
-    passes::{LightPass, LightSample, Recorder},
+    passes::{LightPass, LightSource, PixelLayers, Recorder},
 };
 use crate::Material;
 use glam::Vec3;
@@ -60,7 +60,7 @@ impl PreparedScene<'_> {
         next: Option<Hit>,
         coverage: f32,
         sample: Sample,
-        lighting: Option<&mut LightSample>,
+        lighting: Option<&mut PixelLayers<'_>>,
     ) -> Vec3 {
         if next.is_none() && self.transparent {
             return Vec3::ZERO;
@@ -69,11 +69,11 @@ impl PreparedScene<'_> {
         // glass. Replay only affected paths, keeping random choices common
         // across channels so noise does not create artificial color fringes.
         let mut red = Band::new(0);
-        let mut passes = lighting.as_ref().map(|_| Recorder::default());
+        let mut passes = lighting.as_deref().map(Recorder::new);
         let mut rgb = self.trace_band(ray, next, sample, &mut red, None, passes.as_mut());
         if red.wavelength.is_some() {
             for channel in 1..3 {
-                let mut other = lighting.as_ref().map(|_| Recorder::default());
+                let mut other = lighting.as_deref().map(Recorder::new);
                 let color = self.trace_band(
                     ray,
                     next,
@@ -84,7 +84,7 @@ impl PreparedScene<'_> {
                 );
                 rgb[channel] = color[channel];
                 if let (Some(dst), Some(src)) = (&mut passes, other) {
-                    dst.sample.take_channel(&src.sample, channel);
+                    dst.take_channel(&src, channel);
                 }
             }
         }
@@ -96,12 +96,13 @@ impl PreparedScene<'_> {
             };
             rgb = rgb * coverage + backdrop;
             if let Some(src) = &mut passes {
-                src.sample.scale(coverage);
+                src.scale(coverage);
                 src.primary(LightPass::Environment, backdrop);
+                src.source(LightSource::Background, backdrop);
             }
         }
         if let (Some(dst), Some(src)) = (lighting, passes) {
-            dst.add(&src.sample, 1.0);
+            src.commit(dst);
         }
         rgb
     }

@@ -193,26 +193,13 @@ impl Surface {
             let [a, b, c] = face;
             // Rotating a triangle cyclically preserves its winding. Group
             // split edges first so each split count needs only one template.
-            let mut edges = [midpoint(a, b), midpoint(b, c), midpoint(c, a)];
+            let edges = [midpoint(a, b), midpoint(b, c), midpoint(c, a)];
             let count = edges.iter().flatten().count();
             if triangles.len() + count + 1 > limit {
                 return Err(Invalid("refinement triangle budget exceeded"));
             }
             labels.extend(std::iter::repeat_n(label, count + 1));
-            let mut corners = face;
-            while edges[..count].iter().any(Option::is_none) {
-                edges.rotate_left(1);
-                corners.rotate_left(1);
-            }
-            let [a, b, c] = corners;
-            match edges {
-                [Some(x), Some(y), Some(z)] => {
-                    triangles.extend([[a, x, z], [x, b, y], [z, y, c], [x, y, z]])
-                }
-                [Some(x), Some(y), None] => triangles.extend([[a, x, c], [x, b, y], [x, y, c]]),
-                [Some(x), None, None] => triangles.extend([[a, x, c], [x, b, c]]),
-                _ => triangles.push(face),
-            }
+            split_triangle(face, edges, |t| triangles.push(t));
         }
         check_grid(self.points.len(), 1)?;
         if let Some(s) = stencil {
@@ -221,6 +208,28 @@ impl Surface {
         self.triangles = triangles;
         self.labels = labels;
         Ok(!midpoints.is_empty())
+    }
+}
+
+/// Apply the conforming template for the subset of marked edges.
+pub(super) fn split_triangle<T: Copy>(
+    mut corners: [T; 3],
+    mut edges: [Option<T>; 3],
+    mut emit: impl FnMut([T; 3]),
+) {
+    let count = edges.iter().flatten().count();
+    while edges[..count].iter().any(Option::is_none) {
+        edges.rotate_left(1);
+        corners.rotate_left(1);
+    }
+    let [a, b, c] = corners;
+    match edges {
+        [Some(x), Some(y), Some(z)] => [[a, x, z], [x, b, y], [z, y, c], [x, y, z]]
+            .into_iter()
+            .for_each(emit),
+        [Some(x), Some(y), None] => [[a, x, c], [x, b, y], [x, y, c]].into_iter().for_each(emit),
+        [Some(x), None, None] => [[a, x, c], [x, b, c]].into_iter().for_each(emit),
+        _ => emit(corners),
     }
 }
 

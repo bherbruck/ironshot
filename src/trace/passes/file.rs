@@ -58,6 +58,16 @@ impl<'a> Multilayer<'a> {
                 self.check(pass.name())?;
             }
         }
+        for group in lighting.group_names() {
+            let prefix = format!("ViewLayer.Combined_{group}.");
+            ensure!(
+                !self
+                    .extra
+                    .iter()
+                    .any(|c| c.name.to_string().starts_with(&prefix)),
+                "light group {group} collides with an existing AOV"
+            );
+        }
         self.lighting = Some(lighting);
         Ok(self)
     }
@@ -99,6 +109,10 @@ impl<'a> Multilayer<'a> {
                 && !name.starts_with("Crypto")
                 && !(self.lighting.is_some()
                     && LightPass::ALL.iter().any(|pass| pass.name() == name))
+                && !self.lighting.is_some_and(|lights| lights
+                    .group_names()
+                    .iter()
+                    .any(|group| name.strip_prefix("Combined_") == Some(group.as_str())))
                 && !matches!(
                     name,
                     "Combined"
@@ -173,6 +187,12 @@ impl<'a> Multilayer<'a> {
                 surface.iter().map(|p| p.albedo[i]),
             ));
             if let Some(lights) = self.lighting {
+                for (index, group) in lights.group_names().iter().enumerate() {
+                    channels.push(float(
+                        &format!("Combined_{group}.{c}"),
+                        (0..linear.len()).map(|p| lights.group_pixel(p)[index][i] * alpha(p)),
+                    ));
+                }
                 for pass in LightPass::ALL {
                     channels.push(float(
                         &format!("{}.{c}", pass.name()),

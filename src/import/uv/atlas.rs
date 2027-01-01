@@ -8,7 +8,7 @@ use crate::texture::{Filter, Texture, Wrap};
 use glam::{Vec2, Vec3, Vec4};
 use std::sync::Arc;
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(in crate::import) struct Layout {
     cols: usize,
     tile: usize,

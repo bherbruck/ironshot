@@ -9,7 +9,7 @@ use super::{
     dielectric::{self, Media},
     dispersion::Band,
     guiding::{self, Observation, Proposal},
-    passes::{LightPass, Recorder},
+    passes::{LightPass, LightSource, Recorder},
     sampling::{self, Sample},
     subsurface,
 };
@@ -40,6 +40,12 @@ struct Surface<'a> {
 enum Vertex<'a> {
     Surface(&'a Surface<'a>),
     Volume { position: Vec3, forward: Vec3 },
+}
+
+struct DirectOutput<'a, 'b> {
+    glossy: Option<&'a mut Vec3>,
+    passes: Option<&'a mut Recorder<'b>>,
+    weight: Vec3,
 }
 
 impl Vertex<'_> {
@@ -174,22 +180,25 @@ impl PreparedScene<'_> {
         dimension: usize,
         terminal: bool,
         media: &Media,
-        mut glossy: Option<&mut Vec3>,
+        mut output: DirectOutput<'_, '_>,
     ) -> Vec3 {
         let lights = &self.scene.lighting;
         let origin = match &vertex {
             Vertex::Surface(s) => s.origin,
             Vertex::Volume { position, .. } => *position,
         };
-        let mut record = |dir: Vec3, value: Vec3| {
-            if let Some(target) = glossy.as_deref_mut()
+        let mut record = |source, dir: Vec3, value: Vec3| {
+            if let Some(out) = output.passes.as_deref_mut() {
+                out.source(source, output.weight * value);
+            }
+            if let Some(target) = output.glossy.as_deref_mut()
                 && let Vertex::Surface(surface) = &vertex
             {
                 *target += value * surface.glossy_share(dir);
             }
             value
         };
-        let mut incident = |dir: Vec3, max: f32, radiance: Vec3, proposal: Option<f32>| {
+        let mut incident = |source, dir: Vec3, max: f32, radiance: Vec3, proposal: Option<f32>| {
             if !vertex.accepts(dir) {
                 return Vec3::ZERO;
             }
@@ -208,6 +217,7 @@ impl PreparedScene<'_> {
             {
                 let n = surface.normal;
                 return record(
+                    source,
                     dir,
                     surface.material.brdf(n, surface.view, dir) * radiance * n.dot(dir),
                 );
@@ -224,19 +234,26 @@ impl PreparedScene<'_> {
                 }
                 Some(_) => return Vec3::ZERO,
             };
-            record(dir, transfer * radiance * factor)
+            record(source, dir, transfer * radiance * factor)
         };
         let mut sum = Vec3::ZERO;
         // An infinite source is never visible directly from a scattering
         // medium. Its boundary must be sampled via continuation.
         if matches!(vertex, Vertex::Surface(_)) {
-            for light in &lights.lights {
-                sum += incident(light.direction, f32::INFINITY, light.radiance, None);
+            for (index, light) in lights.lights.iter().enumerate() {
+                sum += incident(
+                    LightSource::Directional(index),
+                    light.direction,
+                    f32::INFINITY,
+                    light.radiance,
+                    None,
+                );
             }
         }
-        for light in &lights.punctual {
+        for (index, light) in lights.punctual.iter().enumerate() {
             if let Some((beam, distance)) = light.sample(origin) {
                 sum += incident(
+                    LightSource::Punctual(index),
                     beam.direction,
                     distance,
                     beam.radiance * media.unscattered(distance),
@@ -246,11 +263,12 @@ impl PreparedScene<'_> {
         }
         let cards = lights.areas.len();
         if cards != 0 {
-            let index = (sample.draw(dimension + 3) * cards as f32) as usize;
+            let index = ((sample.draw(dimension + 3) * cards as f32) as usize).min(cards - 1);
             if let Some((dir, distance, radiance, pdf)) =
-                lights.areas[index.min(cards - 1)].sample(origin, sample.pair(dimension + 1))
+                lights.areas[index].sample(origin, sample.pair(dimension + 1))
             {
                 sum += incident(
+                    LightSource::Area(index),
                     dir,
                     distance,
                     radiance * media.unscattered(distance),
@@ -262,7 +280,13 @@ impl PreparedScene<'_> {
             && let Some(hdri) = &lights.hdri
         {
             let (dir, radiance, pdf) = hdri.sample(sample.pair(dimension + 8));
-            sum += incident(dir, f32::INFINITY, radiance, Some(pdf));
+            sum += incident(
+                LightSource::Environment,
+                dir,
+                f32::INFINITY,
+                radiance,
+                Some(pdf),
+            );
         }
         if !self.emitters.is_empty()
             && let Some(light) = self.emitters.sample(
@@ -283,6 +307,7 @@ impl PreparedScene<'_> {
                 let (transfer, pdf) = vertex.response(light.direction, media);
                 let w = if terminal { 1.0 } else { mis(light.pdf, pdf) };
                 sum += record(
+                    LightSource::Mesh(self.scene.instances[light.key.0].id),
                     light.direction,
                     transfer
                         * light.radiance
@@ -302,7 +327,7 @@ impl PreparedScene<'_> {
         sample: Sample,
         band: &mut Band,
         mut training: Option<&mut Vec<Observation>>,
-        mut passes: Option<&mut Recorder>,
+        mut passes: Option<&mut Recorder<'_>>,
     ) -> Vec3 {
         let lights = &self.scene.lighting;
         let mut weight = Vec3::ONE;
@@ -334,7 +359,7 @@ impl PreparedScene<'_> {
             let photon_path = chain.is_some_and(|n| n >= 2) && !media.inside();
             if depth != 0 && !photon_path {
                 let limit = boundary.min(flight);
-                for light in &lights.areas {
+                for (index, light) in lights.areas.iter().enumerate() {
                     if let Some((distance, pdf)) = light.intersect(ray.origin, ray.direction)
                         && distance < limit
                     {
@@ -343,6 +368,7 @@ impl PreparedScene<'_> {
                         let value = weight * media.attenuation(distance) * light.radiance * w;
                         sum += value;
                         if let Some(out) = passes.as_deref_mut() {
+                            out.source(LightSource::Area(index), value);
                             out.deposit(value, depth == 1);
                         }
                     }
@@ -357,7 +383,12 @@ impl PreparedScene<'_> {
                 let finite_lights = !lights.areas.is_empty() || !self.emitters.is_empty();
                 if finite_lights || !lights.punctual.is_empty() {
                     let vertex = Vertex::Volume { position, forward };
-                    let value = weight * self.direct(vertex, sample, dim, terminal, &media, None);
+                    let output = DirectOutput {
+                        glossy: None,
+                        passes: passes.as_deref_mut(),
+                        weight,
+                    };
+                    let value = weight * self.direct(vertex, sample, dim, terminal, &media, output);
                     sum += value;
                     if let Some(out) = passes.as_deref_mut() {
                         out.deposit(value, depth == 0);
@@ -376,6 +407,7 @@ impl PreparedScene<'_> {
                 if depth == 0 {
                     if let Some(out) = passes.as_deref_mut() {
                         out.primary(LightPass::Environment, lights.background);
+                        out.source(LightSource::Background, lights.background);
                     }
                     return lights.background;
                 }
@@ -387,6 +419,7 @@ impl PreparedScene<'_> {
                 }
                 let value = weight * sky;
                 if let Some(out) = passes.as_deref_mut() {
+                    out.source(LightSource::Environment, value);
                     out.deposit(value, depth == 1);
                 }
                 return sum + value;
@@ -424,6 +457,7 @@ impl PreparedScene<'_> {
                 let value = weight * material.emission * w;
                 sum += value;
                 if let Some(out) = passes.as_deref_mut() {
+                    out.source(LightSource::Mesh(instance.id), value);
                     if depth == 0 {
                         out.primary(LightPass::Emission, value);
                     } else {
@@ -477,17 +511,19 @@ impl PreparedScene<'_> {
                     } else {
                         p
                     };
-                    let gather = |mat: &Material| {
-                        map.radiance(
-                            hit.instance,
-                            point,
-                            surface.geometric,
-                            surface.normal,
-                            surface.view,
-                            mat,
-                        )
+                    let receiver = super::caustics::Receiver {
+                        instance: hit.instance,
+                        position: point,
+                        geometric: surface.geometric,
+                        normal: surface.normal,
+                        view: surface.view,
                     };
-                    let value = weight * gather(&surface.material);
+                    let value = weight
+                        * map.radiance(&receiver, &surface.material, |source, value| {
+                            if let Some(out) = passes.as_deref_mut() {
+                                out.source(source, weight * value);
+                            }
+                        });
                     sum += value;
                     if let Some(out) = passes.as_deref_mut() {
                         // Focused photons have already crossed at least
@@ -497,10 +533,14 @@ impl PreparedScene<'_> {
                                 Vec3::ZERO
                             } else {
                                 weight
-                                    * gather(&Material {
-                                        transmission: 1.0,
-                                        ..surface.material
-                                    })
+                                    * map.radiance(
+                                        &receiver,
+                                        &Material {
+                                            transmission: 1.0,
+                                            ..surface.material
+                                        },
+                                        |_, _| {},
+                                    )
                             };
                             out.split(value, gloss, false);
                         } else {
@@ -522,7 +562,11 @@ impl PreparedScene<'_> {
                         dim,
                         terminal,
                         &media,
-                        split,
+                        DirectOutput {
+                            glossy: split,
+                            passes: passes.as_deref_mut(),
+                            weight,
+                        },
                     );
                 sum += value;
                 if let Some(out) = passes.as_deref_mut() {
@@ -543,6 +587,7 @@ impl PreparedScene<'_> {
                     let value = weight * lights.terminal(&local, surface.normal, surface.view);
                     sum += value;
                     if let Some(out) = passes.as_deref_mut() {
+                        out.source(LightSource::Environment, value);
                         if depth == 0 {
                             // Preserve F0 and eliminate diffuse studio response.
                             // Ambient is an albedo approximation for both lobes.

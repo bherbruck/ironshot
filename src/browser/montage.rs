@@ -1,6 +1,9 @@
-//! Composite the viewer's opaque sRGB renders in display-linear light.
+//! Stream a stack of shots through a premultiplied linear-light compositor.
+//! CPU raster frames retain scene radiance until the final grade. GPU canvas
+//! captures are already graded and need only the inverse display transfer.
 use crate::shading::{Lighting, ToneMap, srgb};
-use glam::Vec3;
+use crate::{Camera, Frame, Rasterizer, Scene};
+use glam::{Vec3, Vec4};
 use std::sync::OnceLock;
 
 struct Transfer {
@@ -23,8 +26,203 @@ fn transfer() -> &'static Transfer {
     })
 }
 
-/// Blend two equal, opaque RGBA renders in place. Use the same compositor
-/// for interactive playback, stills and encoded frames on either backend.
+/// The pair being dissolved is separate from completed lower tracks. We
+/// never retain the pixels of every track, even for a long stack of models.
+#[derive(Default)]
+struct Stack {
+    width: usize,
+    output: Vec<Vec4>,
+    held: Vec<Vec4>,
+    pending: bool,
+}
+
+enum Operation {
+    Over,
+    Hold,
+    Dissolve(f32),
+    Wipe(usize),
+    Black(f32),
+}
+
+impl Stack {
+    fn begin(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let count = width.saturating_mul(height);
+        if count == 0 || count > 8_388_608 {
+            return Err("Choose a positive frame up to eight megapixels.".into());
+        }
+        self.width = width as usize;
+        self.output.clear();
+        self.output.resize(count as usize, Vec4::ZERO);
+        self.pending = false;
+        Ok(())
+    }
+
+    fn push(
+        &mut self,
+        operation: &str,
+        amount: f32,
+        opacity: f32,
+        pixel: impl Fn(usize) -> Vec4,
+    ) -> Result<(), String> {
+        if self.output.is_empty()
+            || !(0.0..=1.0).contains(&opacity)
+            || !(0.0..=1.0).contains(&amount)
+        {
+            return Err("Invalid layer dimensions or opacity.".into());
+        }
+        let mode = match (operation, self.pending) {
+            ("over", false) => Operation::Over,
+            ("hold", false) => Operation::Hold,
+            ("dissolve", true) => Operation::Dissolve(amount),
+            ("wipe", true) => Operation::Wipe((amount * self.width as f32).round() as usize),
+            ("black", true) => Operation::Black(amount),
+            _ => return Err("Missing layer or unexpected transition.".into()),
+        };
+        if matches!(mode, Operation::Hold) {
+            self.held.resize(self.output.len(), Vec4::ZERO);
+        }
+        self.pending = matches!(mode, Operation::Hold);
+        for (i, back) in self.output.iter_mut().enumerate() {
+            let sample = pixel(i);
+            let coverage = sample.w * opacity;
+            let front = sample.truncate().extend(1.) * coverage;
+            let mixed = match mode {
+                Operation::Over => front,
+                Operation::Hold => {
+                    self.held[i] = front;
+                    continue;
+                }
+                Operation::Dissolve(t) => self.held[i].lerp(front, t),
+                Operation::Wipe(edge) => {
+                    if i % self.width < edge {
+                        front
+                    } else {
+                        self.held[i]
+                    }
+                }
+                Operation::Black(t) if t < 0.5 => self.held[i].lerp(Vec4::W, 2. * t),
+                Operation::Black(t) => Vec4::W.lerp(front, 2. * t - 1.),
+            };
+            *back = mixed + *back * (1. - mixed.w);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Mixer {
+    stack: Stack,
+    scratch: Option<Frame>,
+    grade: Option<Lighting>,
+    exposure: f32,
+    output: Vec<u8>,
+}
+
+impl Mixer {
+    pub fn begin(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.grade = None;
+        self.stack.begin(width, height)
+    }
+    pub fn render(
+        &mut self,
+        raster: &mut Rasterizer,
+        scene: &Scene,
+        camera: &Camera,
+        transparent: bool,
+    ) -> Result<(), String> {
+        if self.stack.output.is_empty() {
+            return Err("Call begin before rendering.".into());
+        }
+        let width = self.stack.width as u32;
+        let height = (self.stack.output.len() / self.stack.width) as u32;
+        if self
+            .scratch
+            .as_ref()
+            .is_none_or(|f| f.width() != width || f.height() != height)
+        {
+            let mut scratch = Frame::new(width, height).map_err(|error| error.to_string())?;
+            scratch.enable_linear();
+            self.scratch = Some(scratch);
+        }
+        let frame = self.scratch.as_mut().expect("prepared frame");
+        if transparent {
+            raster.render_transparent(scene, camera, frame);
+        } else {
+            raster.render(scene, camera, frame);
+        }
+        self.exposure = scene.lighting.exposure.exp2();
+        self.grade.get_or_insert_with(|| Lighting {
+            tone_map: scene.lighting.tone_map,
+            exposure: 0.,
+            ..Default::default()
+        });
+        Ok(())
+    }
+    pub fn submit(&mut self, operation: &str, amount: f32, opacity: f32) -> Result<(), String> {
+        let frame = self.scratch.as_ref().ok_or("Missing CPU render.")?;
+        self.stack.push(operation, amount, opacity, |i| {
+            (frame.linear[i] * self.exposure).extend(f32::from(frame.rgba[4 * i + 3]) / 255.)
+        })
+    }
+    pub fn capture(
+        &mut self,
+        rgba: &[u8],
+        operation: &str,
+        amount: f32,
+        opacity: f32,
+    ) -> Result<(), String> {
+        if rgba.len() != self.stack.output.len() * 4 {
+            return Err("Canvas and sequence sizes disagree.".into());
+        }
+        let channels = &transfer().linear;
+        let (pixels, _) = rgba.as_chunks::<4>();
+        self.stack.push(operation, amount, opacity, |i| {
+            let [r, g, b, a] = pixels[i];
+            let decode = |v: u8| f32::from(channels[usize::from(v)]) / 4095.;
+            Vec4::new(decode(r), decode(g), decode(b), f32::from(a) / 255.)
+        })
+    }
+    pub fn finish(&mut self, flatten: bool) -> Result<&[u8], String> {
+        if self.stack.output.is_empty() || self.stack.pending {
+            return Err("Incomplete layer stack.".into());
+        }
+        let encoded = &transfer().encoded;
+        self.output.resize(self.stack.output.len() * 4, 0);
+        for (&pixel, out) in self
+            .stack
+            .output
+            .iter()
+            .zip(self.output.as_chunks_mut::<4>().0)
+        {
+            let alpha = pixel.w.clamp(0., 1.);
+            let rgb = if alpha > 0. {
+                pixel.truncate() / alpha
+            } else {
+                Vec3::ZERO
+            };
+            let mut color = if let Some(grade) = &self.grade {
+                grade.rgba(rgb)
+            } else {
+                let [r, g, b] = rgb
+                    .to_array()
+                    .map(|v| encoded[((v * 4095.).round() as usize).min(4095)]);
+                [r, g, b, 255]
+            };
+            // Match the canvas's black CSS backing in opaque movie codecs.
+            if flatten {
+                for channel in &mut color[..3] {
+                    *channel = (f32::from(*channel) * alpha).round() as u8;
+                }
+            } else {
+                color[3] = (alpha * 255.).round() as u8;
+            }
+            *out = color;
+        }
+        Ok(&self.output)
+    }
+}
+
+/// Blend two equal, opaque RGBA renders in place for external callers.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn blend_frames(
     outgoing: &mut [u8],
@@ -79,6 +277,67 @@ pub fn blend_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_opacity_respects_coverage_and_an_empty_gap_stays_clear() {
+        let mut mixer = Mixer::default();
+        assert!(mixer.begin(0, 1).is_err());
+        assert!(mixer.begin(4096, 4096).is_err());
+        mixer.begin(1, 1).unwrap();
+        assert_eq!(mixer.finish(false).unwrap(), [0; 4]);
+        assert_eq!(mixer.finish(true).unwrap(), [0, 0, 0, 255]);
+        mixer.capture(&[255, 0, 0, 128], "over", 0., 0.5).unwrap();
+        assert_eq!(mixer.finish(false).unwrap(), [255, 0, 0, 64]);
+        assert_eq!(mixer.finish(true).unwrap(), [64, 0, 0, 255]);
+        mixer.capture(&[0, 0, 255, 255], "over", 0., 0.5).unwrap();
+        let pixel = mixer.finish(false).unwrap();
+        assert_eq!(pixel[3], 160);
+        assert!(pixel[2] > 225 && pixel[0] > 120);
+    }
+
+    #[test]
+    fn transition_mixes_a_pair_before_compositing_it_over_lower_layers() {
+        let mut mixer = Mixer::default();
+        mixer.begin(1, 1).unwrap();
+        mixer.capture(&[0, 255, 0, 255], "over", 0., 1.).unwrap();
+        mixer.capture(&[255, 0, 0, 255], "hold", 0., 1.).unwrap();
+        assert!(mixer.finish(false).is_err());
+        mixer.capture(&[0, 0, 255, 0], "dissolve", 0.5, 1.).unwrap();
+        assert_eq!(mixer.finish(false).unwrap(), [188, 188, 0, 255]);
+        mixer.capture(&[0, 0, 0, 0], "hold", 0., 0.).unwrap();
+        mixer.capture(&[0, 0, 0, 0], "black", 0.5, 0.).unwrap();
+        assert_eq!(mixer.finish(false).unwrap(), [0, 0, 0, 255]);
+        assert!(mixer.capture(&[0; 4], "wipe", 0.5, 1.).is_err());
+        assert!(mixer.capture(&[0; 4], "over", 0., f32::NAN).is_err());
+    }
+
+    #[test]
+    fn cpu_scene_luminance_survives_until_after_layer_blending() {
+        let mut mixer = Mixer::default();
+        let mut raster = Rasterizer::default();
+        let mut scene = Scene::default();
+        scene.lighting.tone_map = ToneMap::Clip;
+        scene.lighting.exposure = 0.;
+        scene.lighting.background = Vec3::X * 4.;
+        mixer.begin(2, 2).unwrap();
+        mixer
+            .render(&mut raster, &scene, &Camera::default(), false)
+            .unwrap();
+        mixer.submit("over", 0., 1.).unwrap();
+        scene.lighting.background = Vec3::Y * 0.125;
+        scene.lighting.exposure = 2.;
+        mixer
+            .render(&mut raster, &scene, &Camera::default(), false)
+            .unwrap();
+        mixer.submit("over", 0., 0.75).unwrap();
+        assert_eq!(&mixer.finish(false).unwrap()[..4], &[255, 165, 0, 255]);
+        mixer.begin(2, 2).unwrap();
+        mixer
+            .render(&mut raster, &scene, &Camera::default(), true)
+            .unwrap();
+        mixer.submit("over", 0., 1.).unwrap();
+        assert_eq!(mixer.finish(false).unwrap(), [0; 16]);
+    }
 
     #[test]
     fn dissolve_is_linear_light_and_dip_reaches_opaque_black() {

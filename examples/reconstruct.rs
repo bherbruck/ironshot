@@ -1,11 +1,12 @@
 //! Recover a moving camera from tracked pixels on a rigid fixture.
 //! Run without arguments for a synthetic shot. Pass --fixture to emit those
 //! inputs, or tracks.csv width height vertical_fov_degrees for your own clip.
+//! Pass --auto for a shot with unknown focal length and barrel distortion.
 
 use ironshot::{
     Camera, Projection,
     glam::{Vec2, Vec3, vec2, vec3},
-    tracking::{FeatureTrack, Reconstructor},
+    tracking::{FeatureTrack, LensFit, Reconstructor},
 };
 use std::{collections::BTreeMap, error::Error, time::Instant};
 
@@ -57,8 +58,26 @@ fn write_tracks(tracks: &[FeatureTrack]) {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut fit = LensFit::Fixed;
     let (lens, tracks, reference) = match &args[..] {
         [] => fixture(),
+        [option] if option == "--auto" || option == "--radial-fixture" => {
+            let (mut lens, mut tracks, reference) = fixture();
+            for pixel in tracks
+                .iter_mut()
+                .flat_map(|t| t.pixels.iter_mut().flatten())
+            {
+                *pixel = barrel(*pixel);
+            }
+            if option == "--radial-fixture" {
+                write_tracks(&tracks);
+                return Ok(());
+            }
+            fit = LensFit::FocalAndRadial;
+            lens.fov_y = 60f32.to_radians();
+            eprintln!("Reference shot uses 44 degrees vertical FOV and k1 = -0.18");
+            (lens, tracks, reference)
+        }
         [option] if option == "--fixture" => {
             let (_, tracks, _) = fixture();
             write_tracks(&tracks);
@@ -73,20 +92,33 @@ fn main() -> Result<()> {
         [option, ..] if option == "--detect" => {
             return Err("rebuild with --features import for image detection".into());
         }
-        [path, w, h, fov] => (
-            Reconstructor::new([w.parse()?, h.parse()?], fov.parse::<f32>()?.to_radians()),
-            parse(&std::fs::read_to_string(path)?)?,
-            vec![],
-        ),
+        [path, w, h, fov] => {
+            let degrees = match fov.as_str() {
+                "auto" => {
+                    fit = LensFit::Focal;
+                    60.
+                }
+                "radial" => {
+                    fit = LensFit::FocalAndRadial;
+                    60.
+                }
+                _ => fov.parse::<f32>()?,
+            };
+            (
+                Reconstructor::new([w.parse()?, h.parse()?], degrees.to_radians()),
+                parse(&std::fs::read_to_string(path)?)?,
+                vec![],
+            )
+        }
         _ => {
             return Err(
-                "usage: reconstruct [--fixture | tracks.csv width height fov_y_degrees]".into(),
+                "usage: reconstruct [--fixture | --auto | --radial-fixture | tracks.csv width height (fov_y_degrees|auto|radial)]".into(),
             );
         }
     };
 
     let start = Instant::now();
-    let result = lens.solve(&tracks)?;
+    let result = lens.calibrate(&tracks, fit)?;
     eprintln!(
         "{} views, {} landmarks, {}/{} measurements, RMS {:.3} -> {:.3} px, {} updates in {:.1} ms",
         result.cameras.len(),
@@ -98,6 +130,17 @@ fn main() -> Result<()> {
         result.updates,
         start.elapsed().as_secs_f64() * 1e3,
     );
+    if let Some(sigma) = result.lens.focal_sigma_px {
+        let lens = result.lens;
+        eprintln!(
+            "Focal {:.3} px (sigma {sigma:.3}), vertical FOV {:.4} degrees",
+            lens.focal_px,
+            lens.fov_y().to_degrees()
+        );
+        if let Some(sigma) = lens.k1_sigma {
+            eprintln!("Radial k1 {:.6} (sigma {sigma:.6})", lens.k1);
+        }
+    }
     if !reference.is_empty() {
         // The hole center is deliberately absent from the measured features.
         let hole = vec3(30., 15., -24.);
@@ -109,22 +152,44 @@ fn main() -> Result<()> {
                 .rays(4. / 3.)
                 .project(hole)
                 .ok_or("hole behind camera")?;
-            let overlay = marker.uv * vec2(1280., 960.);
-            hole_error = hole_error.max(overlay.distance(pixel(actual, hole)));
+            let overlay = result
+                .lens
+                .distort(marker.uv * vec2(1280., 960.))
+                .ok_or("outside calibrated lens")?;
+            let mut expected = pixel(actual, hole);
+            if fit == LensFit::FocalAndRadial {
+                expected = barrel(expected);
+            }
+            hole_error = hole_error.max(overlay.distance(expected));
         }
         eprintln!("Peak camera error {eye_error:.3} mm, held-out hole error {hole_error:.3} px");
     }
-    println!("frame,eye_x,eye_y,eye_z,target_x,target_y,target_z,up_x,up_y,up_z,near,far");
+    let (header, lens_columns) = if fit == LensFit::Fixed {
+        ("", String::new())
+    } else {
+        (
+            ",focal_px,k1",
+            format!(",{},{}", result.lens.focal_px, result.lens.k1),
+        )
+    };
+    println!("frame,eye_x,eye_y,eye_z,target_x,target_y,target_z,up_x,up_y,up_z,near,far{header}");
     for (i, c) in result.cameras.iter().enumerate() {
         let [x, y, z] = c.eye.to_array();
         let [tx, ty, tz] = c.target.to_array();
         let [ux, uy, uz] = c.up.to_array();
         println!(
-            "{i},{x},{y},{z},{tx},{ty},{tz},{ux},{uy},{uz},{},{}",
+            "{i},{x},{y},{z},{tx},{ty},{tz},{ux},{uy},{uz},{},{}{lens_columns}",
             c.near, c.far
         );
     }
     Ok(())
+}
+
+// Generate the test plate independently of the solver's lens mapping.
+fn barrel(p: Vec2) -> Vec2 {
+    let focal = 480. / 22f32.to_radians().tan();
+    let delta = p - vec2(640., 480.);
+    p - 0.18 * (delta / focal).length_squared() * delta
 }
 
 fn parse(text: &str) -> Result<Vec<FeatureTrack>> {

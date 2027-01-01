@@ -22,7 +22,16 @@ const file = (name, data, path = "") => ({
   arrayBuffer: async () => new TextEncoder().encode(data).buffer,
 });
 const read = (doc, assets = []) =>
-  FilmProject.read([file("film.json", JSON.stringify(doc)), ...assets], {});
+  FilmProject.read([file("film.json", JSON.stringify(doc)), ...assets], {
+    backend: "cpu",
+    quality: "0",
+    format: "png",
+    resolution: "0",
+    frameStep: "1",
+    animationSamples: "0",
+    gifSize: "320",
+    movieSize: "640",
+  });
 const parse = (output) => JSON.parse(new TextDecoder().decode(output.bytes));
 
 test("the CLI showreel preserves world-space angle curves and the legacy dissolve", async () => {
@@ -124,9 +133,10 @@ test("unsupported native features fail with actionable errors", async () => {
   const spec = { start: 0, end: 12 };
   for (const [partial, pattern] of [
     [{ plate: "movie.mp4" }, /plates/],
-    [{ opacity: 0.7 }, /opacity/],
+    [{ opacity: 1.7 }, /opacity/],
+    [{ transparent: "yes" }, /background/],
+    [{ fade_in: -1 }, /fades/],
     [{ pins: [{}] }, /pins/],
-    [{ start: 4 }, /Gap/],
     [
       {
         keys: [
@@ -145,8 +155,63 @@ test("unsupported native features fail with actionable errors", async () => {
     [{ clip: 0 }, /glTF/],
   ])
     await assert.rejects(read({ tracks: [[{ ...spec, ...partial }]] }), pattern);
-  await assert.rejects(read({ tracks: [[spec], [spec]] }), /picture track/);
+  await assert.rejects(read({ tracks: Array(9).fill([spec]) }), /picture track/);
+  await assert.rejects(read({ tracks: [[spec, { start: 8, end: 18, transition: "cut" }]] }), /cut/);
   await assert.rejects(read({ tracks: [[spec]], sound: [[{ input: "tone.wav" }]] }), /Audio/);
+});
+
+test("independent track overlaps, gaps, alpha and fades survive film and project round trips", async () => {
+  const doc = {
+    fps: 30,
+    tracks: [
+      [
+        { start: 2, end: 12 },
+        { start: 9, end: 15, transition: "wipe" },
+        { start: 18, end: 22 },
+      ],
+      [
+        { start: 5, end: 11, transparent: true, opacity: 0.6, fade_in: 3, fade_out: 2 },
+        { start: 9, end: 13, transition: "dissolve", opacity: 0.2 },
+      ],
+      [
+        { start: 13, end: 15 },
+        { start: 15, end: 17, transition: "cut" },
+      ],
+    ],
+  };
+  const project = await read(doc);
+  const { sequence } = project;
+  assert.equal(sequence.length, 22);
+  assert.equal(sequence.sample(1).layers.length, 0);
+  assert.equal(sequence.sample(17).layers.length, 0);
+  assert.equal(sequence.sample(5).layers[1].opacity, 0);
+  assert.ok(Math.abs(sequence.sample(6).layers[1].opacity - 0.2) < 1e-6);
+  const layers = sequence.sample(10).layers;
+  assert.deepEqual(
+    Array.from(layers, (l) => l.operation),
+    ["hold", "wipe", "hold", "dissolve"],
+  );
+  assert.equal(layers[2].opacity, 0.3);
+  assert.equal(layers[2].shot.transparent, true);
+  assert.equal(sequence.sample(15).layers.length, 1);
+  assert.equal(sequence.sample(15).layers[0].index, 6);
+  const reopened = await read(parse(FilmProject.write(sequence)));
+  const restored = await ViewerProject.unpack(
+    ViewerProject.packSequence(project, sequence, project.edit),
+  );
+  const plan = (seq) =>
+    Array.from({ length: seq.length }, (_, frame) =>
+      Array.from(seq.sample(frame).layers, ({ index, operation, amount, opacity, frame, shot }) => [
+        index,
+        operation,
+        amount,
+        opacity,
+        frame,
+        shot.transparent,
+      ]),
+    );
+  assert.deepEqual(plan(reopened.sequence), plan(sequence));
+  assert.deepEqual(plan(restored.sequence), plan(sequence));
 });
 
 test("materials variants transfer only on glTF assets", async () => {

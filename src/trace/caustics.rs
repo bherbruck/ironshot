@@ -2,6 +2,7 @@
 //! stores first diffuse hits. Querying it does not depend on camera order.
 
 mod source;
+use super::passes::LightSource;
 use super::{PreparedScene, Ray, Sample, dielectric::Media, dispersion::PhotonSpectrum};
 use crate::Material;
 use glam::Vec3;
@@ -35,12 +36,21 @@ impl Default for Caustics {
 }
 
 struct Photon {
+    source: LightSource,
     position: Vec3,
     normal: Vec3,
     incoming: Vec3,
     flux: Vec3,
     instance: usize,
     axis: usize,
+}
+
+pub(super) struct Receiver {
+    pub instance: usize,
+    pub position: Vec3,
+    pub geometric: Vec3,
+    pub normal: Vec3,
+    pub view: Vec3,
 }
 
 pub(super) struct PhotonMap {
@@ -80,6 +90,7 @@ impl PreparedScene<'_> {
             index % 1024,
         );
         let Launch {
+            source,
             target,
             mut ray,
             mut flux,
@@ -115,6 +126,7 @@ impl PreparedScene<'_> {
                     && flux.is_finite()
                     && flux.max_element() > 0.0)
                     .then_some(Photon {
+                        source,
                         position,
                         normal: hit.normal,
                         incoming,
@@ -206,17 +218,22 @@ impl PhotonMap {
     /// for the receiver cosine. Multiplying by it again would darken slopes.
     pub fn radiance(
         &self,
-        instance: usize,
-        p: Vec3,
-        geometric: Vec3,
-        normal: Vec3,
-        view: Vec3,
+        receiver: &Receiver,
         mat: &Material,
+        mut record: impl FnMut(LightSource, Vec3),
     ) -> Vec3 {
+        let Receiver {
+            instance,
+            position: p,
+            geometric,
+            normal,
+            view,
+        } = *receiver;
         if p.cmplt(self.lo).any() || p.cmpgt(self.hi).any() {
             return Vec3::ZERO;
         }
         let r2 = self.radius * self.radius;
+        let normalization = 2.0 / (PI * r2);
         let mut sum = Vec3::ZERO;
         visit(&self.points, p, self.radius, &mut |point| {
             if point.instance != instance {
@@ -231,9 +248,11 @@ impl PhotonMap {
                 return;
             }
             let response = mat.brdf(normal, view, point.incoming);
-            sum += point.flux * response * (1.0 - d2 / r2);
+            let value = point.flux * response * (1.0 - d2 / r2);
+            sum += value;
+            record(point.source, value * normalization);
         });
-        sum * (2.0 / (PI * r2))
+        sum * normalization
     }
 }
 

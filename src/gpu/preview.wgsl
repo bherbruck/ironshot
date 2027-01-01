@@ -28,6 +28,7 @@ struct Vertex {
     @location(3) @interpolate(flat) face: u32,
     @location(4) uv: vec2f,
     @location(5) tangent: vec4f,
+    @location(6) @interpolate(flat) triangle: u32,
 }
 @vertex
 fn vertex(@location(0) pos: vec3f, @location(1) normal: vec3f,
@@ -49,7 +50,7 @@ fn vertex(@location(0) pos: vec3f, @location(1) normal: vec3f,
             tangent = vec4f(basis * t.xyz, t.w * sign(determinant(basis)));
         }
     }
-    return Vertex(globals.vp * p, p.xyz, n.xyz, i, face, uv, tangent);
+    return Vertex(globals.vp * p, p.xyz, n.xyz, i, face, uv, tangent,vertex_id/3u);
 }
 
 fn surface_normal(n: vec3f, v: Vertex, dx: vec3f, dy: vec3f, du: vec2f, dv: vec2f,
@@ -80,8 +81,7 @@ struct Fragment {
     @location(2) keys: vec2u,
 }
 override ALPHA:bool=false;
-@fragment
-fn fragment(v: Vertex) -> Fragment {
+fn surface(v: Vertex, test_alpha:bool) -> vec4f {
     let obj = objects[v.index];
     let view = normalize(globals.eye.xyz - v.world * globals.eye.w);
     let dx = dpdx(v.world);
@@ -111,27 +111,13 @@ fn fragment(v: Vertex) -> Fragment {
             n = surface_normal(n, v, dx, dy, du, dv, normal_map, bitcast<f32>(atlas[maps+5u]));
         }
     }
-    if ALPHA {
-        let opacity=coverage(obj.normal[3].xy,texture_alpha);
-        if opacity<=0. {discard;}
-        let rgb=shade(m,n,view,transmission,v.world);
-        return Fragment(vec4f(0.),vec4f(rgb,opacity),vec2u(obj.keys.x,v.face));
-    }
-    let rgb = shade(m,n,view,transmission,v.world);
-    return Fragment(vec4f(grade(rgb),1.), vec4f(rgb,1.), vec2u(obj.keys.x, v.face));
+    var opacity=1.;
+    if test_alpha { opacity=coverage(obj.normal[3].xy,texture_alpha); }
+    return vec4f(shade(m,n,view,transmission,v.world),opacity);
 }
 
-// Fixed-function blending produces premultiplied scene-linear color.
-// Convert to straight RGB and apply exposure and tone mapping just once.
-@group(0) @binding(4) var layers:texture_2d<f32>;
-@vertex fn fullscreen(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
-    let uv=vec2f(f32((i<<1u)&2u),f32(i&2u));
-    return vec4f(uv*2.-vec2f(1.),0.,1.);
-}
-struct Display { @location(0) color:vec4f, @location(1) linear:vec4f }
-@fragment fn composite(@builtin(position) p:vec4f)->Display {
-    let value=textureLoad(layers,vec2i(p.xy),0);
-    if value.a==0. {return Display(vec4f(0.),vec4f(0.));}
-    let rgb=value.rgb/value.a;
-    return Display(vec4f(grade(rgb),value.a),vec4f(rgb,value.a));
+@fragment fn fragment(v:Vertex)->Fragment {
+    let value=surface(v,ALPHA);
+    if ALPHA && value.a<=0. {discard;}
+    return Fragment(vec4f(grade(value.rgb),1.),value,vec2u(objects[v.index].keys.x,v.face));
 }

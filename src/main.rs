@@ -2,6 +2,7 @@
 mod audio;
 mod batch;
 mod blend;
+mod capture;
 mod catalog;
 mod composite;
 mod inspect;
@@ -10,6 +11,7 @@ mod plate;
 mod project;
 mod sound;
 use anyhow::{Context, Result, ensure};
+use capture::Capture;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use ironshot::{
     Camera, Exposure, Frame, Material, PathTracer, Rasterizer, Renderer, Scene,
@@ -92,6 +94,9 @@ struct Args {
     /// Include additive direct and indirect lighting in a raw CPU multilayer EXR.
     #[arg(long, requires = "multilayer", conflicts_with_all=["denoise","temporal","gpu","cycles"])]
     lighting_passes: bool,
+    /// Group a light by name for EXR relighting. Repeat for each source, e.g. Key=area:0.
+    #[arg(long, requires = "lighting_passes", value_name = "NAME=SOURCE")]
+    light_group: Vec<String>,
     /// Camera samples per shutter tap for native object mattes (default 8).
     #[arg(long, requires="multilayer",value_parser=clap::value_parser!(u32).range(1..=64))]
     matte_samples: Option<u32>,
@@ -155,6 +160,9 @@ struct Args {
     /// Select a zero-based KHR_materials_variants finish.
     #[arg(long, requires = "input")]
     gltf_variant: Option<usize>,
+    /// Keep all glTF material variants, cameras and punctual lights in GLB output.
+    #[arg(long, requires="input", conflicts_with_all=["gltf_variant","material","z_up","abbe","studio","hdri"])]
+    keep_variants: bool,
     /// Use the indexed camera in the selected glTF scene, following its animation.
     #[arg(long, requires="input", conflicts_with_all=["z_up","ortho","zoom","pitch","bake_motion"])]
     gltf_camera: Option<usize>,
@@ -382,7 +390,7 @@ impl Backend {
         cam: &Camera,
         target: &mut Frame,
         seed: u32,
-        split: bool,
+        capture: &Capture,
         transparent: bool,
     ) -> Result<Option<LightPasses>> {
         match self {
@@ -439,15 +447,20 @@ impl Backend {
                         },
                     );
                 }
-                if split {
-                    return Ok(Some(prepared.render_lighting(
-                        cam,
-                        target,
-                        adaptive.then(AdaptiveSampling::default),
-                    )?));
+                let settings = adaptive.then(AdaptiveSampling::default);
+                match capture {
+                    Capture::Lighting => {
+                        return Ok(Some(prepared.render_lighting(cam, target, settings)?));
+                    }
+                    Capture::Grouped(groups) => {
+                        return Ok(Some(
+                            prepared.render_grouped(cam, target, settings, groups)?,
+                        ));
+                    }
+                    Capture::Beauty => {}
                 }
-                if *adaptive {
-                    prepared.render_adaptive(cam, target, AdaptiveSampling::default());
+                if let Some(settings) = settings {
+                    prepared.render_adaptive(cam, target, settings);
                 } else {
                     prepared.render(cam, target);
                 }
@@ -458,10 +471,27 @@ impl Backend {
 }
 
 struct Shot {
+    rig: Option<VariantRig>,
     scene: Scene,
     base: Camera,
     receiver: Option<u32>,
     motion: Option<import::Motion>,
+}
+
+struct VariantRig {
+    variants: Vec<ironshot::export::MaterialVariant>,
+    cameras: Vec<import::GltfCamera>,
+}
+
+impl VariantRig {
+    fn sample(&mut self, motion: Option<&import::Motion>, phase: f32) -> Result<()> {
+        if let Some(motion) = motion {
+            for (i, lens) in self.cameras.iter_mut().enumerate() {
+                lens.camera = motion.camera_at(i, phase * motion.duration())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
@@ -480,10 +510,12 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
         "area lights and HDRI require --trace N on GPU"
     );
     let mut authored = None;
+    let mut rig = None;
     let mut has_lighting = false;
     let (mut scene, mut motion) = match (&args.input, args.clip) {
         (Some(path), clip)
             if args.gltf_scene.is_some()
+                || args.keep_variants
                 || args.gltf_variant.is_some()
                 || args.gltf_camera.is_some()
                 || path.extension().is_some_and(|e| {
@@ -496,6 +528,14 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
             };
             let loaded = match args.gltf_variant {
                 Some(index) => options.load_variant(path, index)?,
+                None if args.keep_variants => {
+                    let (loaded, variants) = options.load_variants(path)?;
+                    rig = Some(VariantRig {
+                        variants,
+                        cameras: loaded.cameras.clone(),
+                    });
+                    loaded
+                }
                 None => options.load(path)?,
             };
             has_lighting = loaded.has_lighting;
@@ -656,6 +696,7 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
     };
     scene.validate()?;
     Ok(Shot {
+        rig,
         scene,
         base: camera,
         receiver,
@@ -733,6 +774,10 @@ fn main() -> Result<()> {
     );
     let save_blend = ext.eq_ignore_ascii_case("blend");
     let save_glb = ext.eq_ignore_ascii_case("glb");
+    ensure!(
+        !args.keep_variants || save_glb,
+        "--keep-variants requires GLB output"
+    );
     ensure!(
         !args.bake_motion || save_glb || save_blend,
         "--bake-motion requires GLB or BLEND output"
@@ -838,11 +883,13 @@ fn main() -> Result<()> {
     let period = f64::from(args.frames) / f64::from(args.fps);
     let shutter = Shutter::new(args.shutter, 180, ShutterKernel::Box)?;
     let Shot {
+        mut rig,
         mut scene,
         base,
         receiver,
         motion,
     } = setup(&args, frame.aspect(), false)?;
+    let capture = Capture::new(&args, &scene)?;
     let pose = |scene: &mut Scene, time: Duration| -> Result<Camera> {
         let phase = (time.as_secs_f64() / period).fract() as f32;
         if let Some(clip) = &motion {
@@ -880,7 +927,12 @@ fn main() -> Result<()> {
                 "use at least two frames and at most eight million part poses"
             );
             let camera = pose(&mut scene, Duration::ZERO)?;
-            let mut clip = ironshot::export::TransformClip::new(&scene, args.fps)?;
+            let mut clip = if let Some(rig) = &mut rig {
+                rig.sample(motion.as_ref(), 0.)?;
+                ironshot::export::TransformClip::new_with_cameras(&scene, &rig.cameras, args.fps)?
+            } else {
+                ironshot::export::TransformClip::new(&scene, args.fps)?
+            };
             for i in 1..=args.frames {
                 let t = i as f32 / args.frames as f32;
                 if let Some(motion) = &motion {
@@ -890,7 +942,12 @@ fn main() -> Result<()> {
                     // the equivalent permutation of parts at the loop seam.
                     demo::animate(&mut scene, t.min(1f32.next_down()));
                 }
-                clip.push(&scene)?;
+                if let Some(rig) = &mut rig {
+                    rig.sample(motion.as_ref(), t)?;
+                    clip.push_with_cameras(&scene, &rig.cameras)?;
+                } else {
+                    clip.push(&scene)?;
+                }
             }
             if save_blend {
                 cycles_renderer(&args).save_animation(
@@ -900,11 +957,13 @@ fn main() -> Result<()> {
                     &args.output,
                 )?;
             } else {
-                std::fs::write(&args.output, clip.glb()?)?;
+                let variants = rig.as_ref().map_or(&[][..], |r| r.variants.as_slice());
+                std::fs::write(&args.output, clip.glb_with_variants(variants)?)?;
             }
             return Ok(());
         }
-        let camera = pose(&mut scene, rate.time(u64::from(args.at)))?;
+        let time = rate.time(u64::from(args.at));
+        let camera = pose(&mut scene, time)?;
         if save_blend {
             cycles_renderer(&args).save_blend(
                 &scene,
@@ -913,7 +972,16 @@ fn main() -> Result<()> {
                 &args.output,
             )?;
         } else {
-            std::fs::write(&args.output, ironshot::export::glb(&scene)?)?;
+            let bytes = if let Some(mut rig) = rig {
+                rig.sample(
+                    motion.as_ref(),
+                    (time.as_secs_f64() / period).fract() as f32,
+                )?;
+                ironshot::export::glb_with_variants(&scene, Some(&rig.cameras), &rig.variants)?
+            } else {
+                ironshot::export::glb(&scene)?
+            };
+            std::fs::write(&args.output, bytes)?;
         }
         return Ok(());
     }
@@ -996,8 +1064,8 @@ fn main() -> Result<()> {
         }
         let start = Instant::now();
         let seed = if args.temporal { index as u32 } else { 0 };
-        let mut lights = if args.lighting_passes && exposure.is_some() {
-            Some(LightPasses::new([args.width, args.height])?)
+        let mut lights = if exposure.is_some() {
+            capture.accumulator([args.width, args.height])?
         } else {
             None
         };
@@ -1009,16 +1077,9 @@ fn main() -> Result<()> {
             if motion.is_some() {
                 scene.validate()?;
             }
-            let split = renderer.render(
-                &scene,
-                &cam,
-                target,
-                seed,
-                args.lighting_passes,
-                args.transparent,
-            )?;
+            let split = renderer.render(&scene, &cam, target, seed, &capture, args.transparent)?;
             if let Some((stage, plate, id)) = &mut clean {
-                renderer.render(stage, &cam, plate, seed, false, false)?;
+                renderer.render(stage, &cam, plate, seed, &Capture::Beauty, false)?;
                 target.shadow_matte(*id, plate)?;
             }
             if let Some(sample) = split {

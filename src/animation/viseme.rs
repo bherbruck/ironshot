@@ -1,5 +1,6 @@
 //! Time-based lip sync for stop-motion faces, morphs and joint rigs.
 //!
+//! Estimate timing from a recording with [crate::animation::speech::align].
 //! Use [VisemeTrack::from_words] for timed English dialogue or
 //! [VisemeTrack::new] for phoneme alignments mapped to [Viseme]. For a
 //! replacement mouth, sample [FaceCue::dominant]. For continuous deformation,

@@ -11,7 +11,7 @@ fn linear(frame: &Frame, i: usize) -> Vec3 {
 
 // Filter in premultiplied space to prevent transparent texels from tinting
 // the outline. Outside the last pixel center, hold the edge color.
-fn sample(frame: &Frame, p: Vec2) -> Vec4 {
+pub(super) fn sample(frame: &Frame, p: Vec2) -> Vec4 {
     let p = (p - Vec2::splat(0.5)).clamp(
         Vec2::ZERO,
         vec2((frame.width - 1) as f32, (frame.height - 1) as f32),

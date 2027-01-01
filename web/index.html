@@ -202,12 +202,26 @@
     <button id="addShot" title="Append a snapshot of this scene and camera animation"><svg><use href="#plus"/></svg>Add shot</button>
     <button id="updateShot" title="Replace the selected shot with the current source">Replace</button>
     <button id="loadShot" title="Load selected shot into Source to edit its clip, camera or studio">Edit source</button>
+    <button id="layersToggle" aria-controls="layerControls" aria-expanded="false" title="Edit tracks, gaps, opacity and fades" hidden>Layers</button>
     <button id="undoShot" title="Undo the last sequence change" aria-label="Undo sequence change">
       <svg viewBox="0 0 24 24"><path d="m9 4-6 6 6 6M4 10h10a6 6 0 0 1 0 12h-3"/></svg>
     </button>
     <output id="sequenceTime"></output>
   </div>
   <div id="strip" aria-label="Choose a shot"></div>
+  <div id="layerControls" class="shot-options" hidden>
+    <button id="overlayShot"><svg><use href="#plus"/></svg>Overlay</button>
+    <div class="track-order">
+      <output id="trackNumber"></output>
+      <button id="trackUp" aria-label="Raise track" title="Move this track in front"><svg><use href="#next"/></svg></button>
+      <button id="trackDown" aria-label="Lower track" title="Move this track behind"><svg><use href="#next"/></svg></button>
+    </div>
+    <label title="Remove the world background and keep the model"> <input type="checkbox" id="transparent"> Transparent</label>
+    <label title="Shot opacity in percent">Opacity <input id="opacity" type="number" min="0" max="100" step="any">%</label>
+    <label title="Number of empty frames before this shot">Gap <input id="gap" type="number" min="0" max="71999" step="1"></label>
+    <label title="Fade in from transparent, in frames">Fade in <input id="fadeIn" type="number" min="0" max="72000" step="1"></label>
+    <label title="Fade out to transparent, in frames">Out <input aria-label="Fade out" id="fadeOut" type="number" min="0" max="72000" step="1"></label>
+  </div>
   <div class="shot-options" hidden>
     <input id="shotName" aria-label="Shot name" maxlength="80" type="text">
     <label>In <input id="shotIn" type="number" min="0" step="1"></label>

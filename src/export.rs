@@ -11,6 +11,8 @@ pub enum ExportError {
     Animation,
     #[error("the scene has no visible instances")]
     Empty,
+    #[error("material variant refers to missing part {0}")]
+    VariantPart(u32),
     #[error("invalid camera or missing aspect ratio for an orthographic camera")]
     Camera,
     #[error("the scene exceeds the 32-bit GLB size limit")]
@@ -32,6 +34,8 @@ mod clip;
 pub use clip::TransformClip;
 mod materials;
 mod rig;
+mod variants;
+pub use variants::MaterialVariant;
 
 use binary::Buffers;
 use glam::Mat4;
@@ -48,7 +52,7 @@ use std::{collections::HashMap, sync::Arc};
 /// parameters only. Lighting, cameras and motion tracks remain in the host.
 /// World-space anisotropy and nonstandard scattering parameters use extras.
 pub fn glb(scene: &Scene) -> Result<Vec<u8>, ExportError> {
-    encode_scene(scene, None, None)
+    encode_scene(scene, None, None, &[])
 }
 
 /// Export a still including placed cameras and all directional, point and
@@ -59,15 +63,28 @@ pub fn glb_with_cameras(
     scene: &Scene,
     cameras: &[crate::import::GltfCamera],
 ) -> Result<Vec<u8>, ExportError> {
-    encode_scene(scene, Some(cameras), None)
+    encode_scene(scene, Some(cameras), None, &[])
+}
+
+/// Export the default finish plus named KHR_materials_variants alternatives.
+/// Pass Some(cameras) to include cameras and lighting, as in [glb_with_cameras].
+/// The order of the slice defines the zero-based variant indices.
+pub fn glb_with_variants(
+    scene: &Scene,
+    cameras: Option<&[crate::import::GltfCamera]>,
+    variants: &[MaterialVariant],
+) -> Result<Vec<u8>, ExportError> {
+    encode_scene(scene, cameras, None, variants)
 }
 
 fn encode_scene(
     scene: &Scene,
     cameras: Option<&[crate::import::GltfCamera]>,
     clip: Option<&TransformClip>,
+    variants: &[MaterialVariant],
 ) -> Result<Vec<u8>, ExportError> {
     scene.validate()?;
+    let finishes = variants::bindings(scene, variants)?;
     let mut buffers = Buffers::default();
     let mut materials = Materials::default();
     let mut nodes = Vec::new();
@@ -78,7 +95,8 @@ fn encode_scene(
     for part in scene.instances.iter().filter(|p| p.visible) {
         // A glTF mesh includes the material binding. Different finishes can
         // still share the same POSITION, NORMAL and index accessors.
-        let material = materials.insert(part, &mut buffers)?;
+        let material = materials.insert(&part.material, part.textures.as_deref(), &mut buffers)?;
+        let groups = finishes.groups(part.id, &mut materials, &mut buffers)?;
         let bake = requires_baking(part.transform).then_some(part.transform);
         let key = (
             Arc::as_ptr(&part.mesh),
@@ -95,12 +113,15 @@ fn encode_scene(
             geometry.insert(key, id);
             id
         };
-        let mesh = *bindings.entry((geometry_id, material)).or_insert_with(|| {
-            let mut primitive = primitives[geometry_id].clone();
-            primitive["material"] = json!(material);
-            meshes.push(json!({"primitives":[primitive]}));
-            meshes.len() - 1
-        });
+        let mesh = *bindings
+            .entry((geometry_id, material, groups))
+            .or_insert_with_key(|(_, _, groups)| {
+                let mut primitive = primitives[geometry_id].clone();
+                primitive["material"] = json!(material);
+                variants::primitive(&mut primitive, groups);
+                meshes.push(json!({"primitives":[primitive]}));
+                meshes.len() - 1
+            });
         let mut node = json!({"name":format!("Ironshot {}",part.id),"mesh":mesh,"extras":{"ironshot_id":part.id}});
         if bake.is_none() && part.transform != Mat4::IDENTITY {
             node["matrix"] = json!(part.transform.to_cols_array());
@@ -116,6 +137,7 @@ fn encode_scene(
         doc["meshes"] = Value::Array(meshes);
         materials.finish(&mut doc);
     }
+    variants::write(&mut doc, variants);
     if let Some(cameras) = cameras {
         rig::write(&scene.lighting, cameras, &mut doc)?;
     }

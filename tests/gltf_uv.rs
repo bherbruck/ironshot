@@ -316,3 +316,63 @@ fn vertex_tint_and_base_alpha_multiply_before_atlas_quantization() {
         assert!((part.coverage(0, weights) - coverage).abs() < 0.003);
     }
 }
+
+fn alternate_finish() -> Value {
+    let mut doc = model(INDEPENDENT);
+    doc["extensionsUsed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("KHR_materials_variants"));
+    doc["extensions"] = json!({"KHR_materials_variants":{"variants":[{"name":"Twill"}]}});
+    doc["meshes"][0]["primitives"][0]["extensions"] =
+        json!({"KHR_materials_variants":{"mappings":[{"material":1,"variants":[0]}]}});
+    let mut alternate = doc["materials"][0].clone();
+    alternate["pbrMetallicRoughness"]["baseColorTexture"]["index"] = json!(1);
+    doc["materials"].as_array_mut().unwrap().push(alternate);
+    doc
+}
+
+#[test]
+fn material_variants_keep_distinct_bakes_on_a_common_atlas() {
+    let bytes = serde_json::to_vec(&alternate_finish()).unwrap();
+    let options = import::GltfOptions::default();
+    let (model, finishes) = options.from_slice_variants(&bytes).unwrap();
+    let copy = export::glb_with_variants(&model.scene, None, &finishes).unwrap();
+    let original = options.from_slice_variant(&bytes, 0).unwrap();
+    let restored = options.from_slice_variant(&copy, 0).unwrap();
+    let pixels = |scene: &Scene| {
+        scene.instances[0]
+            .textures
+            .as_ref()
+            .unwrap()
+            .base_color
+            .as_ref()
+            .unwrap()
+            .texture
+            .rgba()
+            .to_vec()
+    };
+    assert_ne!(pixels(&model.scene), pixels(&original.scene));
+    assert_eq!(pixels(&original.scene), pixels(&restored.scene));
+    assert_eq!(
+        original.scene.instances[0].mesh.uvs(),
+        restored.scene.instances[0].mesh.uvs()
+    );
+}
+
+#[test]
+fn independent_variant_uvs_still_work_when_selected_individually() {
+    let mut doc = alternate_finish();
+    doc["materials"][1] = json!({
+        "pbrMetallicRoughness":{"baseColorTexture":{"index":1,"texCoord":1}}
+    });
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let options = import::GltfOptions::default();
+    assert!(options.from_slice(&bytes).is_ok());
+    let alternate = options.from_slice_variant(&bytes, 0).unwrap();
+    assert_eq!(
+        alternate.scene.instances[0].mesh.uvs().unwrap(),
+        INDEPENDENT.map(Vec2::from_array)
+    );
+    assert!(options.from_slice_variants(&bytes).is_err());
+}

@@ -20,7 +20,12 @@ render model.obj --frames 4 -o turntable.gif
 file "$tmp/turntable.gif" | grep -F 'GIF image data' | grep -F '128 x 72'
 render --trace 4 --studio strip --denoise --transparent -o plate.exr
 test -s "$tmp/plate.exr"
-render --at 19 --multilayer --trace 3 --lighting-passes -o layers.exr
+render --at 19 --studio strip --multilayer --trace 3 --lighting-passes --light-group Key=area:0 -o layers.exr
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" relight layers.exr -o light.html
+grep -q 'DecompressionStream' "$tmp/light.html"
+printf '%s\n' '{"tracks":[[{"plate":"layers.exr","relight":{"Key":[1.5,1,0.5]},"start":0,"end":1}]]}' > "$tmp/lights.json"
+render --project lights.json -o relit.png
+test -s "$tmp/relit.png"
 printf '%s\n' '{"tracks":[[{"plate":"layers.exr","exr_pass":"ViewLayer.DiffCol","start":0,"end":1}]]}' > "$tmp/grade.json"
 render --project grade.json -o composite.png
 test -s "$tmp/composite.png"

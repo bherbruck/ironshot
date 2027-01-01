@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Relight · Ironshot</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{--edge:#323944;--burn:#ffb47d;--muted:#a0acbc;--base:#0f1218}
+body{margin:0;background:var(--base);color:#f3f4f8;font:14px/1.4 system-ui,sans-serif}
+header,.row,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{padding:18px 2.6vw;border-bottom:1px solid var(--edge)}
+h1{font-size:19px;margin:0 auto 0 0;letter-spacing:-.55px}
+h1:before{display:inline-block;content:"";height:13px;width:13px;border-radius:50%;border:4px solid var(--burn);margin-right:10px;vertical-align:-3px}
+h1 span{font-weight:450;margin-left:12px;color:#acb9c9}
+button,select{border:1px solid #404855;border-radius:7px;background:#1b2029;color:inherit;font:inherit;padding:8px 13px;cursor:pointer}
+button:hover,select:hover{border-color:#a0acbc}
+button[aria-pressed=true]{background:#4e3628;border-color:#b16e43;color:var(--burn)}
+strong{font-weight:600}
+button.primary{background:var(--burn);color:#20170d;font-weight:650;border-color:var(--burn)}
+main{display:grid;grid-template-columns:minmax(0,1fr) clamp(285px,25vw,360px);margin:auto;max-width:2100px}
+article{min-width:0;display:flex;flex-direction:column;gap:18px;padding:24px 2.6vw}
+#stage{display:grid;place-items:center;flex:1;min-height:230px}
+canvas{display:block;width:100%;max-height:calc(100svh - 235px);object-fit:contain}
+aside{background:#151920;border-left:1px solid var(--edge);min-height:calc(100vh - 74px);padding:24px}
+aside .row,.top{justify-content:space-between}
+h2{font-size:17px;letter-spacing:-.3px;margin:0}
+small,footer,output{font-size:13px;color:var(--muted)}
+footer{justify-content:space-between}
+section{padding:18px 0;border-top:1px solid var(--edge)}
+section .row{flex-wrap:nowrap;gap:6px}
+section .row+.row{margin-top:13px}
+section strong{margin-right:auto;overflow:hidden;text-overflow:ellipsis}
+.output,output{font-variant-numeric:tabular-nums;white-space:nowrap}
+output{min-width:64px;text-align:right;color:#c9d3e1}
+input{accent-color:var(--burn);cursor:pointer}
+input[type=range]{width:100%;margin:0;height:20px;min-width:45px}
+input[type=color]{background:none;border:0;width:25px;height:25px;padding:0;flex-shrink:0}
+input::-webkit-color-swatch-wrapper{padding:2px}
+input::-webkit-color-swatch{border-radius:50%;border:1px solid #eef1f580}
+section button,#reset{font-size:12px;padding:4px 8px}
+section[data-off=true] strong{color:var(--muted)}
+#groups{margin-top:20px}
+#status{overflow-wrap:anywhere}
+#info,#data,[hidden]{display:none}
+@media(max-width:850px){main{display:block}aside{min-height:0;border-top:1px solid var(--edge);border-left:none}article{padding:18px}h1{width:100%}header{padding:16px 18px}#stage{min-height:0}canvas{max-height:none}}
+</style>
+<header>
+<h1>Ironshot <span>Relight</span></h1>
+<button id="recipe" disabled>Save film JSON</button>
+<button id="save" class="primary" disabled>Export PNG ↓</button>
+</header>
+<main>
+<article>
+<div class="row top">
+<select aria-label="View transform" id="grade"><option value="agx">AgX</option><option value="clip">Clip</option></select>
+<button id="compare" aria-pressed="false" disabled>Show original</button>
+</div>
+<div id="stage"><canvas aria-label="Relit render"></canvas></div>
+<footer><span id="status" role="status">Reading light groups…</span><span class="output" id="size"></span></footer>
+</article>
+<aside>
+<div class="row"><h2>Light groups</h2><button id="reset" disabled>Reset all</button></div>
+<div id="groups"></div>
+<small>Choose a swatch to tint a light. One stop doubles its intensity. Save the film JSON beside your original EXR to render the mix at full precision.</small>
+</aside>
+</main>
+<script type="application/octet-stream" id="info">__INFO__</script>
+<script type="application/octet-stream" id="data">__PLANES__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const canvas=document.querySelector("canvas");
+const ctx=canvas.getContext("2d");
+const bytes=id=>Uint8Array.from(atob($(id).textContent),ch=>ch.charCodeAt(0));
+const {width,height,groups,source}=JSON.parse(new TextDecoder().decode(bytes("info")));
+const n=width*height, stem=source.slice(0,-4);
+const view=ctx.createImageData(width,height);
+const lights=[], table=new Float32Array(65536);
+const sum=new Float32Array(n*3);
+let solo=null, original=false, pending=0;
+const half=v=>{
+ const e=(v>>10)&31, m=v&1023;
+ return (v&32768?-1:1)*(e===0?m*2**-24:(1+m/1024)*2**(e-15));
+};
+const decode=x=>x<=.04045?x/12.92:((x+.055)/1.055)**2.4;
+const encode=x=>255*(x<=.0031308?12.92*x:1.055*x**(1/2.4)-.055);
+const clamp=x=>Math.max(0,Math.min(1,x));
+const curve=x=>(((((15.5*x-40.14)*x+31.96)*x-6.868)*x+.4298)*x+.1191)*x-.00232;
+const film=new Float32Array(65537),gamma=new Uint8ClampedArray(65537),clip=new Uint8ClampedArray(65537);
+const word=new Float32Array(1), bits=new Uint32Array(word.buffer);
+function roll(x){
+ word[0]=Math.max(x,1e-7);
+ return film[Math.min(65536,Math.max(0,(bits[0]>>>12)-229376))];
+}
+function transform(i,r,g,b,agx){
+ const pixels=view.data;
+ if(agx){
+  const x=roll(.84247906*r+.0784336*g+.07922375*b);
+  const y=roll(.04232824*r+.87846864*g+.07916613*b);
+  const z=roll(.04237565*r+.0784336*g+.879143*b);
+  pixels[i]=gamma[Math.round(65536*clamp(1.196879*x-.09802088*y-.09902974*z))];
+  pixels[i+1]=gamma[Math.round(65536*clamp(-.05289685*x+1.151903*y-.09896118*z))];
+  pixels[i+2]=gamma[Math.round(65536*clamp(-.05297164*x-.09804345*y+1.151074*z))];
+ }else{
+  pixels[i]=clip[Math.round(65536*clamp(r))];
+  pixels[i+1]=clip[Math.round(65536*clamp(g))];
+  pixels[i+2]=clip[Math.round(65536*clamp(b))];
+ }
+}
+function gain(l){
+ if(original)return [1,1,1];
+ if(l.muted||solo&&solo!==l)return [0,0,0];
+ const x=2**Number(l.slider.value);
+ return [1,3,5].map(i=>x*decode(parseInt(l.tint.value.slice(i,i+2),16)/255));
+}
+function render(){
+ if(pending)cancelAnimationFrame(pending);
+ pending=0;
+ sum.fill(0);
+ for(const l of lights){
+  const gains=gain(l);
+  for(let c=0;c<3;c++){
+   if(!gains[c])continue;
+   const plane=l.data[c],k=gains[c],base=c*n;
+   for(let i=0;i<n;i++)sum[base+i]+=k*plane[i];
+  }
+ }
+ const agx=$("grade").value==="agx";
+ for(let i=0;i<n;i++)transform(i*4,Math.max(0,sum[i]),Math.max(0,sum[n+i]),Math.max(0,sum[2*n+i]),agx);
+ ctx.putImageData(view,0,0);
+ $("status").textContent=source+"  ·  "+(original?"Original":solo?"Solo / "+solo.name:"Live mix");
+}
+function schedule(){
+ if(!pending)pending=requestAnimationFrame(render);
+}
+function update(){
+ $("compare").setAttribute("aria-pressed",String(original));
+ $("compare").textContent=original?"Show mix":"Show original";
+ for(const l of lights){
+  l.section.dataset.off=String(l.muted||!!solo&&solo!==l);
+  l.solo.setAttribute("aria-pressed",String(solo===l));
+  l.mute.setAttribute("aria-pressed",String(l.muted));
+  const v=Number(l.slider.value);
+  l.output.textContent=(v>0?"+":"")+v.toFixed(1)+" EV";
+ }
+ schedule();
+}
+function mix(){original=false;update()}
+function control(name,data){
+ const section=document.createElement("section");
+ section.innerHTML='<div class="row"><input type="color" value="#ffffff"><strong></strong><button aria-pressed="false">Mute</button><button aria-pressed="false">Solo</button></div><div class="row"><input type="range" min="-6" max="6" step="0.1" value="0"><output></output></div>';
+ const [tint,slider]=section.querySelectorAll("input");
+ const [mute,only]=section.querySelectorAll("button");
+ section.querySelector("strong").textContent=name;
+ const output=section.querySelector("output");
+ const l={section,tint,slider,output,solo:only,mute,muted:false,name,data};
+ for(const [el,action] of [[slider,"Intensity"],[tint,"Tint"],[mute,"Mute"],[only,"Solo"]])el.setAttribute("aria-label",action+" "+name);
+ mute.onclick=()=>{l.muted=!l.muted;if(l.muted&&solo===l)solo=null;mix()};
+ only.onclick=()=>{solo=solo===l?null:l;l.muted=false;mix()};
+ tint.oninput=slider.oninput=mix;
+ $("groups").appendChild(section);
+ lights.push(l);
+}
+function download(blob,name){
+ const a=document.createElement("a");
+ a.download=name;
+ a.href=URL.createObjectURL(blob);
+ a.click();
+ setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+}
+async function start(){
+ const stream=new Blob([bytes("data")]).stream().pipeThrough(new DecompressionStream("deflate"));
+ const raw=new Uint8Array(await new Response(stream).arrayBuffer());
+ $("data").remove();
+ if(raw.length!==n*(1+6*groups.length))throw Error("Invalid light data");
+ canvas.width=width;canvas.height=height;
+ $("size").textContent=width+" × "+height;
+ for(let i=0;i<65536;i++)table[i]=half(i);
+ for(let i=0;i<=65536;i++){
+  bits[0]=(i+229376)*4096;
+  film[i]=curve(clamp((Math.log2(word[0])+12.47393)/16.5));
+  gamma[i]=encode((i/65536)**2.2);
+  clip[i]=encode(i/65536);
+ }
+ for(let i=0;i<n;i++)view.data[i*4+3]=raw[i];
+ let index=n;
+ for(const name of groups){
+  const rgb=[];
+  for(let c=0;c<3;c++){
+   const plane=new Float32Array(n);
+   for(let i=0;i<n;i++)plane[i]=table[raw[index+i]|(raw[index+n+i]<<8)];
+   index+=n*2;
+   rgb.push(plane);
+  }
+  control(name,rgb);
+ }
+ $("grade").onchange=schedule;
+ $("compare").onclick=()=>{original=!original;update()};
+ $("reset").onclick=()=>{
+  for(const l of lights){l.tint.value="#ffffff";l.slider.value=0;l.muted=false}
+  solo=null;mix();
+ };
+ $("recipe").onclick=()=>{
+  const relight=Object.fromEntries(lights.map(l=>[l.name,gain(l)]));
+  const film={tone_map:$("grade").value,tracks:[[{plate:source,start:0,end:1,relight}]]};
+  download(new Blob([JSON.stringify(film,null,2)],{type:"application/json"}),stem+"-mix.json");
+ };
+ $("save").onclick=()=>{render();canvas.toBlob(b=>download(b,stem+"-mix.png"))};
+ for(const el of document.querySelectorAll("button"))el.disabled=false;
+ update();
+}
+start().catch(err=>{$("status").textContent="Cannot read light groups. "+err.message});
+</script>
+</html>

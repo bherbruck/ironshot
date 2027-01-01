@@ -63,7 +63,7 @@ cargo run --release --no-default-features --features import --example gltf_scene
 | --- | --- |
 | Metallic-roughness PBR | Base color, roughness, metallic and emission factors. PNG and JPEG color textures are decoded from sRGB before filtering. Scalar and normal data stay linear. |
 | Alpha and vertex color | `OPAQUE`, `MASK` and `BLEND` with linear coverage, textured cutouts and `COLOR_0` modulation. |
-| Material variants | Select a product finish by its zero-based index in `KHR_materials_variants`. |
+| Material variants | Select a `KHR_materials_variants` finish, or keep the full set for still and animated GLB export. |
 | [Texture transform](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_texture_transform) | Scale, rotation, offset and UV set override on base color, metallic-roughness, emission, transmission and normal maps. Each map selects its own `TEXCOORD_n`. |
 | [Clearcoat](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_clearcoat) | The coat factor and roughness drive the second reflection lobe. The coat index defaults to 1.5. |
 | [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy) | Strength controls the GGX stretch. Rotation acts in the first usable triangle’s tangent frame. The loader accounts for tangent handedness, mirrored nodes and animation. Each primitive has one world-space axis, so curved UV islands are approximate. |
@@ -88,7 +88,7 @@ Use `Instance::coverage(face, weights)` for the final scalar coverage at a trian
 
 `COLOR_0` accepts linear RGB or RGBA as floats, normalized unsigned bytes or normalized unsigned shorts. Uniform colors multiply the material factors directly. Flat face colors without textures take one texel per triangle. Other varying colors are interpolated in linear light and combined with the base color texture in a padded RGBA8 atlas, even when the source has no UVs. This conversion can shift mask edges slightly. GLB export preserves the resulting appearance through material factors and textures. It does not retain the source color accessor.
 
-The [cutouts example](../examples/cutouts.rs) generates an animated fan with a masked grille and two overlapping tinted sheets. It reloads the GLB, seeks the rotor and renders a CPU preview. Use camera 0 and clip 0 with a 3:2 frame to reproduce the view.
+The [cutouts example](../examples/cutouts.rs) generates an animated fan with a masked grille and two overlapping tinted sheets. It reloads the GLB, seeks the rotor and renders the orange and graphite default to `cutouts.png`. The `cutouts-variants.png` strip shows the Arctic, Ember and Orchid alternatives in index order. Each changes the housing, rotor, printed filters and cutout grille. Use camera 0 and clip 0 with a 3:2 frame to reproduce the view.
 
 ```sh
 cargo run --release --no-default-features --features import --example cutouts -- cutouts.glb
@@ -96,7 +96,7 @@ cargo run --release --no-default-features --features import --example cutouts --
 
 ## Product finishes
 
-`GltfScene::variants` lists the names from `KHR_materials_variants` in source order. Load the default finish with `GltfOptions::load`. To switch finishes, use `load_variant(path, index)` or `from_slice_variant(bytes, index)` on the same options. Only mapped primitives change. The selected finish also applies throughout the chosen animation. GLB export writes the active materials and omits the alternative choices.
+`GltfScene::variants` lists the names from `KHR_materials_variants` in source order. Load the default finish with `GltfOptions::load`. To switch finishes, use `load_variant(path, index)` or `from_slice_variant(bytes, index)` on the same options. Only mapped primitives change. The selected finish also applies throughout the chosen animation. The basic `glb`, `glb_with_cameras` and `TransformClip::glb` exporters write the active finish only.
 
 ```rust
 use ironshot::import::GltfOptions;
@@ -111,6 +111,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+Use `load_variants` or `from_slice_variants` to decode all finishes in one pass. This returns the model in its default finish and a list of `MaterialVariant` values. Apply each to a fresh clone of the default scene to avoid carrying over changes on unmapped parts.
+
+```rust
+use ironshot::{
+    Material,
+    export::{self, MaterialVariant},
+    import::GltfOptions,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (model, mut finishes) = GltfOptions::default().load_variants("switch.glb")?;
+    let mut teal = MaterialVariant::new("Teal");
+    for part in &model.scene.instances {
+        if part.material.metallic > 0.5 {
+            let material = Material {
+                albedo: Material::srgb([12, 153, 162]).albedo,
+                ..part.material
+            };
+            teal.insert(part.id, material, part.textures.clone());
+        }
+    }
+    finishes.push(teal);
+    let bytes = export::glb_with_variants(&model.scene, Some(&model.cameras), &finishes)?;
+    std::fs::write("switch-finishes.glb", bytes)?;
+    Ok(())
+}
+```
+
+Each mapping replaces the complete material and map set for a part ID. Pass `None` to remove its maps or use `capture(&part)` to copy a complete finish. Unknown IDs and invalid surfaces fail validation. Only visible parts are written. The order of the slice defines the indices. Readers without the extension see the original default materials.
+
+For motion, pass the same slice to `TransformClip::glb_with_variants` after recording the poses. A single set of tracks drives all choices. A still export of an imported model writes the current pose. To export a moving rigid assembly, seek and record its poses as described above. Meshes share vertex data even when they have different finish choices.
+
+Collecting every finish also loads its images and requires all mapped textures on a primitive to use a common primary UV accessor and compatible baked layouts. If a model needs distinct UV layouts, use `load_variant` or `from_slice_variant` to load one finish at a time. This also saves image memory for larger libraries.
 
 ## Multiple UV sets
 

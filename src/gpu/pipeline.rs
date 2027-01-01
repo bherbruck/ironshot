@@ -10,6 +10,8 @@ pub(super) fn shader(device: &Device) -> wgpu::ShaderModule {
             concat!(
                 include_str!("preview.wgsl"),
                 "\n",
+                include_str!("blend.wgsl"),
+                "\n",
                 include_str!("sampler.wgsl"),
                 "\n",
                 include_str!("lighting.wgsl")
@@ -43,12 +45,8 @@ pub(super) fn create(device: &Device, module: &wgpu::ShaderModule, alpha: bool) 
             targets: &[COLOR, LINEAR, IDS].map(|format| {
                 Some(wgpu::ColorTargetState {
                     format,
-                    blend: (alpha && format == LINEAR).then_some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: if alpha && format == COLOR {
-                        wgpu::ColorWrites::empty()
-                    } else {
-                        wgpu::ColorWrites::ALL
-                    },
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
                 })
             }),
         }),
@@ -97,7 +95,7 @@ pub(super) fn snapshot(
     scene: &Scene,
     camera: &Camera,
     aspect: f32,
-) -> Result<(wgpu::BindGroup, wgpu::Buffer), GpuError> {
+) -> Result<(wgpu::BindGroup, [wgpu::Buffer; 4]), GpuError> {
     let light = &scene.lighting;
     let limit = device.limits().max_storage_buffer_binding_size as usize;
     if scene.instances.len().max(1) > limit / size_of::<Object>()
@@ -188,5 +186,5 @@ pub(super) fn snapshot(
             resource: buffers[binding as usize].as_entire_binding(),
         }),
     });
-    Ok((group, buffers[0].clone()))
+    Ok((group, buffers))
 }

@@ -1,4 +1,4 @@
-//! Calibrated structure from motion for rigid objects and camera moves.
+//! Structure from motion for rigid objects and camera moves.
 //!
 //! Supply matched landmarks in top-left pixel coordinates. The solver
 //! recovers a two-view baseline, adds views by resection and jointly
@@ -6,12 +6,15 @@
 
 mod algebra;
 mod bundle;
+mod calibration;
 mod seed;
 #[cfg(test)]
 mod tests;
 mod views;
 
 use crate::{Camera, Projection};
+use calibration::Intrinsics;
+pub use calibration::{Calibration, LensFit};
 use glam::{DQuat, DVec2, DVec3, Vec2, Vec3};
 use thiserror::Error;
 
@@ -24,7 +27,8 @@ pub struct FeatureTrack {
 }
 
 /// A centered pinhole lens with square pixels, constant across the shot.
-/// Correct lens distortion before passing measurements to this solver.
+/// For a fixed lens, correct distortion before calling [Self::solve].
+/// Use [Self::calibrate] to estimate the focal length and optional distortion.
 #[derive(Clone, Copy, Debug)]
 pub struct Reconstructor {
     pub size: [u32; 2],
@@ -42,7 +46,9 @@ pub struct Reconstructor {
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ReconstructionError {
-    #[error("expected valid calibration and uniformly sized tracks for 2..=96 views")]
+    #[error(
+        "expected valid lens settings and uniform tracks for 2..=96 views (at least 3 for self-calibration)"
+    )]
     Input,
     #[error("need ten shared, nonplanar landmarks with measurable parallax")]
     Baseline,
@@ -52,12 +58,16 @@ pub enum ReconstructionError {
     Anchors,
     #[error("the reconstruction became numerically singular")]
     Singular,
+    #[error("the views do not constrain a common lens reliably")]
+    Calibration,
 }
 
 /// Cameras and landmarks are in input order. Without anchors, the first
 /// seed camera is at the origin facing -Z, Y up, with a unit seed baseline.
 #[derive(Clone, Debug)]
 pub struct Reconstruction {
+    /// Shared image geometry. Cameras use its undistorted projection.
+    pub lens: Calibration,
     pub cameras: Vec<Camera>,
     /// None for tracks without a reliable triangulation.
     pub points: Vec<Option<Vec3>>,
@@ -117,12 +127,14 @@ impl Pose {
 
 #[derive(Clone)]
 struct Model {
+    intrinsics: Intrinsics,
     poses: Vec<Option<Pose>>,
     points: Vec<Option<DVec3>>,
     seed: [usize; 2],
 }
 
 struct Input {
+    fit: LensFit,
     lens: Reconstructor,
     views: usize,
     focal: f64,
@@ -150,29 +162,44 @@ impl Reconstructor {
     /// or three or more non-collinear surveyed tracks for CAD coordinates.
     pub fn solve(self, tracks: &[FeatureTrack]) -> Result<Reconstruction, ReconstructionError> {
         let data = Input::new(self, tracks)?;
-        let (seed, pose) = seed::find(&data).ok_or(ReconstructionError::Baseline)?;
+        Model::bootstrap(&data)?.refine(&data)
+    }
+}
+
+impl Model {
+    fn bootstrap(data: &Input) -> Result<Model, ReconstructionError> {
+        let (seed, pose) = seed::find(data).ok_or(ReconstructionError::Baseline)?;
         let mut model = Model {
+            intrinsics: Intrinsics::PINHOLE,
             poses: vec![None; data.views],
-            points: vec![None; tracks.len()],
+            points: vec![None; data.obs.len()],
             seed,
         };
         model.poses[seed[0]] = Some(Pose::IDENTITY);
         model.poses[seed[1]] = Some(pose);
-        model.triangulate(&data);
+        model.triangulate(data);
         if model.points.iter().flatten().count() < 10 {
             return Err(ReconstructionError::Baseline);
         }
-        model.register(&data)?;
-        let initial = model.clone();
-        let mut updates = bundle::optimize(&data, &mut model, false)?;
+        model.register(data)?;
+        Ok(model)
+    }
+
+    fn refine(mut self, data: &Input) -> Result<Reconstruction, ReconstructionError> {
+        let initial = self.clone();
+        let mut updates = bundle::optimize(data, &mut self, false)?;
         let anchored = data.anchors.iter().any(Option::is_some);
         if anchored {
-            model.align(&data)?;
-            updates += bundle::optimize(&data, &mut model, true)?;
+            self.align(data)?;
+            updates += bundle::optimize(data, &mut self, true)?;
         } else {
-            model.y_up();
+            self.y_up();
         }
-        model.finish(&data, &initial, updates)
+        self.finish(data, &initial, updates)
+    }
+
+    fn project(&self, i: usize, x: DVec3) -> Option<DVec2> {
+        self.intrinsics.distort(self.poses[i]?.project(x)?)
     }
 }
 
@@ -211,6 +238,7 @@ impl Input {
             .map(|t| t.anchor.map(|p| p.as_dvec3()))
             .collect();
         Ok(Self {
+            fit: LensFit::Fixed,
             lens,
             views,
             focal,
@@ -243,21 +271,23 @@ impl Model {
             let mut matched = Vec::new();
             for (i, obs) in data.obs[k].iter().enumerate() {
                 let Some(pixel) = *obs else { continue };
-                let Some(uv) = self.poses[i].and_then(|p| p.project(point)) else {
+                let Some(uv) = self.project(i, point) else {
                     continue;
                 };
                 let e = uv.distance_squared(pixel);
-                if e <= data.tolerance.powi(2) {
-                    matched.push((i, pixel, e));
+                if e <= data.tolerance.powi(2)
+                    && let Some(ray) = self.intrinsics.undistort(pixel)
+                {
+                    matched.push((i, pixel, ray, e));
                 }
             }
             if matched.len() < 2 {
                 continue;
             }
             let mut angle = 0f64;
-            for &(i, p, _) in &matched {
+            for &(i, _, p, _) in &matched {
                 let u = self.poses[i].unwrap().ray(p);
-                for &(j, q, _) in &matched {
+                for &(j, _, q, _) in &matched {
                     angle = angle.max(u.cross(self.poses[j].unwrap().ray(q)).length());
                 }
             }
@@ -272,12 +302,12 @@ impl Model {
                 return Err(ReconstructionError::Singular);
             }
             points[k] = Some(result);
-            for (i, pixel, e) in matched {
+            for (i, pixel, _, e) in matched {
                 inliers[k][i] = true;
                 support[i] += 1;
                 accepted += 1;
                 error += e;
-                if let Some(q) = initial.points[k].and_then(|x| initial.poses[i]?.project(x)) {
+                if let Some(q) = initial.points[k].and_then(|x| initial.project(i, x)) {
                     before += q.distance_squared(pixel);
                     before_count += 1;
                 }
@@ -292,13 +322,12 @@ impl Model {
         if before_count == 0 {
             return Err(ReconstructionError::Singular);
         }
+        let lens = self.calibration(data, &inliers, error)?;
         let cameras = self
             .poses
             .iter()
             .map(|p| {
-                let mut camera = p
-                    .ok_or(ReconstructionError::Singular)?
-                    .camera(data.lens.fov_y);
+                let mut camera = p.ok_or(ReconstructionError::Singular)?.camera(lens.fov_y());
                 let mut min = f32::INFINITY;
                 let mut max = 0f32;
                 for &point in points.iter().flatten() {
@@ -317,6 +346,7 @@ impl Model {
             })
             .collect::<Result<_, _>>()?;
         Ok(Reconstruction {
+            lens,
             cameras,
             points,
             inliers,

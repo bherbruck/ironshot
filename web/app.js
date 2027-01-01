@@ -77,13 +77,14 @@
   function speedText(t) {
     return String(t.speed).replace(/^0\./, ".");
   }
-  function sequenceJob(frame, width, height, limit = 0) {
+  function sequenceJob(frame, width, height, limit = 0, flatten = false) {
     return compositor.job(
       editor.sequence.sample(frame),
       width,
       height,
       active === "gpu" ? device : null,
       limit,
+      flatten,
     );
   }
   function notify(message) {
@@ -410,6 +411,7 @@
     }
   }
   function pose(aspect, index) {
+    device?.transparent(false);
     // An export samples absolute indices without moving the editing controls.
     const sampled =
       cameraDraft && index === undefined ? null : track.sample(index ?? timeline.frame);
@@ -1073,7 +1075,7 @@
           return;
         }
         if (!posed) {
-          if (sourceTimeline) composite = sequenceJob(index * step, width, height, limit);
+          if (sourceTimeline) composite = sequenceJob(index * step, width, height, limit, true);
           else pose(width / height, index * step);
           showFrame(index * step);
           posed = true;

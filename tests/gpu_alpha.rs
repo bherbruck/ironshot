@@ -130,6 +130,99 @@ fn preview_composites_before_grading_and_picks_the_nearest_visible_sheet() {
     assert!(compare(&scene, true).ids().iter().all(|&id| id == red));
 }
 
+#[test]
+#[ignore = "requires a GPU"]
+fn preview_sorts_crossings_per_pixel_and_preserves_picks_across_tiles() {
+    let (mut scene, camera, mesh) = stage(0.8);
+    let red = scene
+        .push(sheet(&mesh, 0., Vec3::X, Blend, 0.5).with_transform(Mat4::from_rotation_y(0.5)));
+    let green = scene
+        .push(sheet(&mesh, 0., Vec3::Y, Blend, 0.5).with_transform(Mat4::from_rotation_y(-0.5)));
+    let blue = scene.push(sheet(&mesh, -1., Vec3::Z, Opaque, 1.));
+    let mut preview = GpuRenderer::headless().unwrap();
+    let mut cpu = Rasterizer::default();
+    let mut actual = frame();
+    let mut reference = frame();
+    for transparent in [false, true] {
+        preview.transparent = transparent;
+        if transparent {
+            scene.instances[2].visible = false;
+            cpu.render_transparent(&scene, &camera, &mut reference);
+        } else {
+            cpu.render(&scene, &camera, &mut reference);
+        }
+        preview.render_frame(&scene, &camera, &mut actual).unwrap();
+        assert_eq!(actual.ids(), reference.ids());
+        assert_eq!((actual.ids()[0], actual.ids()[31]), (red, green));
+        for (i, &color) in actual.linear().unwrap().iter().enumerate() {
+            assert!(color.abs_diff_eq(reference.linear().unwrap()[i], 0.001));
+            assert!((actual.depth()[i] - reference.depth()[i]).abs() < 1e-5);
+            assert_eq!(
+                actual.rgba()[4 * i + 3],
+                if transparent { 191 } else { 255 }
+            );
+        }
+        scene.instances.swap(0, 1);
+        let original = actual.clone();
+        preview.render_frame(&scene, &camera, &mut actual).unwrap();
+        assert_eq!(actual.ids(), original.ids());
+        assert_eq!(actual.rgba(), original.rgba());
+    }
+    // The opaque plane slices both sheets in half. The transparent
+    // fragments behind it must not contribute. Four full-screen triangle
+    // bounds exceed one 64 MiB tile. Check both sides of the scissor edge.
+    scene.instances[2].visible = true;
+    scene.instances[2].transform = Mat4::IDENTITY;
+    let mut large = Frame::new(1024, 601).unwrap();
+    large.enable_linear();
+    preview.render_frame(&scene, &camera, &mut large).unwrap();
+    for (i, &color) in large.linear().unwrap().iter().enumerate() {
+        let (front, id) = if i % 1024 < 512 {
+            (Vec3::X, red)
+        } else {
+            (Vec3::Y, green)
+        };
+        assert_eq!(large.ids()[i], id, "pixel {i}");
+        assert!(
+            color.abs_diff_eq((front + Vec3::Z) * 0.5, 0.001),
+            "pixel {i} = {color}"
+        );
+    }
+    scene.instances[2].transform = Mat4::from_translation(Vec3::Z);
+    preview.render_frame(&scene, &camera, &mut actual).unwrap();
+    assert!(actual.ids().iter().all(|&id| id == blue));
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn preview_keeps_deep_stacks_and_breaks_coplanar_ties_in_submission_order() {
+    let (mut scene, camera, mesh) = stage(0.8);
+    let front = scene.push(sheet(&mesh, 0., Vec3::X, Blend, 0.25));
+    for _ in 0..64 {
+        scene.push(sheet(&mesh, 0., Vec3::Y, Blend, 1. / 64.));
+    }
+    let rear = scene.push(sheet(&mesh, 0., Vec3::Z, Blend, 1.));
+    let mut preview = GpuRenderer::headless().unwrap();
+    preview.transparent = true;
+    let mut actual = frame();
+    let through = 0.75 * (63. / 64_f32).powi(64);
+    for (color, id) in [
+        (vec3(0.25, 0.75 - through, through), front),
+        (Vec3::Z, rear),
+    ] {
+        preview.render_frame(&scene, &camera, &mut actual).unwrap();
+        assert!(actual.ids().iter().all(|&v| v == id));
+        assert!(
+            actual
+                .linear()
+                .unwrap()
+                .iter()
+                .all(|v| v.abs_diff_eq(color, 0.001))
+        );
+        scene.instances.reverse();
+    }
+}
+
 fn trace_layers(tracer: &mut GpuPathTracer) {
     let (mut scene, camera, mesh) = stage(0.8);
     let front = scene.push(

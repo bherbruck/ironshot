@@ -131,26 +131,28 @@ class FilmProject {
       throw Error(
         "Audio tracks require the native renderer. Remove sound to open the picture edit.",
       );
-    if (!Array.isArray(film.tracks) || film.tracks.length !== 1 || !Array.isArray(film.tracks[0]))
-      throw Error(
-        "The viewer supports one picture track. Composite additional tracks with the native renderer.",
-      );
-    const [shots] = film.tracks;
-    if (!shots.length || shots.length > 32) throw Error("Choose a film with 1 to 32 shots.");
+    if (!Array.isArray(film.tracks) || film.tracks.length > 8 || !film.tracks.every(Array.isArray))
+      throw Error("Choose a film with up to eight picture tracks.");
+    const count = film.tracks.reduce((total, row) => total + row.length, 0);
+    if (!count || count > 32) throw Error("Choose a film with 1 to 32 shots.");
     const fps = film.fps ?? 24;
     const items = [];
-    let previousEnd = 0;
-    for (const [index, spec] of shots.entries()) {
-      try {
-        const item = await this.#shot(spec, pool, previousEnd, fps, film.tone_map ?? "", output);
-        items.push(item);
-        previousEnd = spec.end;
-        if (new ShotSequence(items, fps).length !== previousEnd)
+    for (const [track, shots] of film.tracks.filter((row) => row.length).entries()) {
+      let previousEnd = 0;
+      for (const [index, spec] of shots.entries()) {
+        try {
+          const item = await this.#shot(spec, pool, previousEnd, fps, film.tone_map ?? "", output);
+          items.push({ ...item, track });
+          previousEnd = spec.end;
+          if (new ShotSequence(items, fps).entries.at(-1).end !== previousEnd)
+            throw Error(
+              "Shots cannot nest or overlap twice. Leave one clean frame between transitions.",
+            );
+        } catch (error) {
           throw Error(
-            "Shots cannot nest or overlap twice. Leave one clean frame between transitions.",
+            "Track " + (track + 1) + ", shot " + (index + 1) + ". " + (error.message ?? error),
           );
-      } catch (error) {
-        throw Error("Shot " + (index + 1) + ". " + (error.message ?? error));
+        }
       }
     }
     const sequence = new ShotSequence(items, fps);
@@ -214,21 +216,10 @@ class FilmProject {
       end > 72000
     )
       throw Error("Use a nonempty frame range between 0 and 72,000.");
-    if (start > previousEnd)
-      throw Error(
-        "Gap before frame " + start + ". Start this shot at frame " + previousEnd + " or earlier.",
-      );
     if (end <= previousEnd) throw Error("Shot ends must increase.");
-    if (
-      (spec.transparent ?? false) !== false ||
-      (spec.opacity ?? 1) !== 1 ||
-      (spec.fade_in ?? 0) !== 0 ||
-      (spec.fade_out ?? 0) !== 0
-    )
-      throw Error("Layer opacity, transparency and explicit fades require the native renderer.");
-    const overlap = previousEnd - start;
+    const overlap = Math.max(0, previousEnd - start);
     const transition = spec.transition ?? (overlap ? "dissolve" : "cut");
-    if ((transition === "cut") !== !overlap)
+    if ((transition === "cut") !== (overlap === 0))
       throw Error("Use a cut for adjacent shots and overlap frames for a transition.");
     if (overlap > 240) throw Error("Transitions can overlap up to 240 frames.");
     const scene = input != null ? "local" : (spec.demo ?? "bearing");
@@ -325,6 +316,11 @@ class FilmProject {
       rate: 1,
       transition,
       overlap: overlap || 12,
+      gap: Math.max(0, start - previousEnd),
+      opacity: spec.opacity ?? 1,
+      transparent: spec.transparent ?? false,
+      fadeIn: spec.fade_in ?? 0,
+      fadeOut: spec.fade_out ?? 0,
       nativeDissolve: overlap > 0 && spec.transition == null,
     };
   }
@@ -446,6 +442,10 @@ class FilmProject {
         const { state, model } = shot.project;
         const { studio, film } = state;
         const spec = { start, end: start + length };
+        if (shot.opacity !== 1) spec.opacity = shot.opacity;
+        if (shot.transparent) spec.transparent = true;
+        if (shot.fadeIn) spec.fade_in = shot.fadeIn;
+        if (shot.fadeOut) spec.fade_out = shot.fadeOut;
         if (state.scene === "local") {
           spec.input = input(state.model, model);
           if (state.clip !== null) spec.clip = state.clip;
@@ -488,7 +488,10 @@ class FilmProject {
     if (grades.size > 1) throw Error("Use one tone map for the film.");
     if (Array.from(assets.values()).reduce((sum, bytes) => sum + bytes.length, 0) > 64 << 20)
       throw Error("Film models exceed 64 MiB in total.");
-    const document = { fps, tracks: [shots] };
+    const document = {
+      fps,
+      tracks: sequence.tracks.map((row) => row.map((entry) => shots[entry.index])),
+    };
     if (grades.size) document.tone_map = [...grades][0];
     const bytes = new TextEncoder().encode(JSON.stringify(document, null, 2) + "\n");
     if (bytes.length > 4 << 20) throw Error("Film JSON exceeds 4 MiB. Trim long animated shots.");

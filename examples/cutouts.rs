@@ -3,7 +3,7 @@
 //! cargo run --release --example cutouts -- cutouts.glb
 use ironshot::{
     Camera, DirectionalLight, Frame, Instance, Material, Mesh, Projection, Rasterizer, Scene,
-    export::TransformClip,
+    export::{MaterialVariant, TransformClip},
     geometry::{self as geo, ExtrudeOptions},
     glam::{Mat4, Vec2, Vec3, vec2, vec3},
     import::{GltfCamera, GltfOptions},
@@ -223,6 +223,64 @@ fn rotor(scene: &mut Scene) -> Result<usize> {
     Ok(first)
 }
 
+// Each alternative changes the chassis, rotor and printed sheets together.
+// Keep the stamped alpha patterns, sampler state and geometry identical.
+fn finishes(scene: &Scene, rotor_start: usize) -> Result<Vec<MaterialVariant>> {
+    let mut variants = Vec::new();
+    for (name, housing, blades, front, rear) in [
+        (
+            "Arctic",
+            [210, 224, 236],
+            [12, 197, 254],
+            [87, 246, 235],
+            [23, 78, 255],
+        ),
+        (
+            "Ember",
+            [90, 35, 40],
+            [254, 178, 61],
+            [255, 65, 27],
+            [255, 198, 55],
+        ),
+        (
+            "Orchid",
+            [72, 51, 117],
+            [255, 95, 184],
+            [186, 125, 255],
+            [255, 94, 171],
+        ),
+    ] {
+        let mut variant = MaterialVariant::new(name);
+        for (i, part) in scene.instances.iter().enumerate() {
+            if let Some(maps) = part.textures.as_deref() {
+                let mut maps = maps.clone();
+                let map = maps.base_color.as_mut().unwrap();
+                let mut pixels = map.texture.rgba().to_vec();
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    let rgb = match pixel[..3] {
+                        [4, 186, 237] => front,
+                        [255, 135, 26] => rear,
+                        [34, 52, 73] | [40, 59, 78] => housing,
+                        [242, 130, 32] => blades,
+                        _ => continue,
+                    };
+                    pixel[..3].copy_from_slice(&rgb);
+                }
+                map.texture =
+                    Texture::from_rgba8(map.texture.width(), map.texture.height(), pixels)?;
+                variant.insert(part.id, part.material, Some(Arc::new(maps)));
+            } else if i >= rotor_start || part.material.albedo == scene.instances[5].material.albedo
+            {
+                variant.insert(part.id, alloy(blades), None);
+            } else if part.material.albedo == scene.instances[0].material.albedo {
+                variant.insert(part.id, alloy(housing), None);
+            }
+        }
+        variants.push(variant);
+    }
+    Ok(variants)
+}
+
 fn main() -> Result<()> {
     let path = std::env::args_os()
         .nth(1)
@@ -252,13 +310,14 @@ fn main() -> Result<()> {
         pose(&mut scene, i as f32 / 48.);
         clip.push_with_cameras(&scene, &cameras)?;
     }
-    std::fs::write(&path, clip.glb()?)?;
+    let variants = finishes(&scene, start)?;
+    std::fs::write(&path, clip.glb_with_variants(&variants)?)?;
 
-    let mut model = GltfOptions {
+    let options = GltfOptions {
         scene: Some(0),
         clip: Some(0),
-    }
-    .load(&path)?;
+    };
+    let mut model = options.load(&path)?;
     model.try_pose(0.42)?;
     let mut frame = Frame::new(2880, 1920)?;
     Rasterizer::default().render(&model.scene, &model.cameras[0].camera, &mut frame);
@@ -266,6 +325,27 @@ fn main() -> Result<()> {
     let png = path.with_extension("png");
     image::imageops::resize(&preview, 1440, 960, image::imageops::FilterType::Lanczos3)
         .save(&png)?;
-    println!("Wrote {} and {}", path.display(), png.display());
+    let strip = path.with_file_name(format!(
+        "{}-variants.png",
+        path.file_stem().unwrap().to_string_lossy()
+    ));
+    let mut proofs = image::RgbaImage::new(600 * variants.len() as u32, 400);
+    let mut frame = Frame::new(1200, 800)?;
+    for i in 0..variants.len() {
+        let mut model = options.load_variant(&path, i)?;
+        model.try_pose(0.42)?;
+        Rasterizer::default().render(&model.scene, &model.cameras[0].camera, &mut frame);
+        let proof = image::RgbaImage::from_raw(1200, 800, frame.rgba().to_vec()).unwrap();
+        let proof =
+            image::imageops::resize(&proof, 600, 400, image::imageops::FilterType::Lanczos3);
+        image::imageops::replace(&mut proofs, &proof, 600 * i as i64, 0);
+    }
+    proofs.save(&strip)?;
+    println!(
+        "Wrote {}, {} and {}",
+        path.display(),
+        png.display(),
+        strip.display()
+    );
     Ok(())
 }

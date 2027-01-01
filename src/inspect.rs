@@ -16,6 +16,12 @@ use std::{
 pub(super) enum Command {
     /// Search the Rust API, controls, example call sites and guides without a checkout.
     Catalog(crate::catalog::Search),
+    /// Package EXR light groups as an offline browser mixer with PNG and film JSON export.
+    Relight {
+        file: PathBuf,
+        #[arg(short, long, default_value = "relight.html")]
+        output: PathBuf,
+    },
     /// Measure a world-space gap between two picking IDs in an assembly.
     Clearance {
         file: PathBuf,
@@ -97,6 +103,7 @@ impl Command {
     pub fn run(self) -> Result<()> {
         match self {
             Self::Catalog(search) => return search.run(),
+            Self::Relight { file, output } => return crate::plate::studio::write(&file, &output),
             Self::Clearance {
                 file,
                 a,

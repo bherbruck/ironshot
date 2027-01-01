@@ -79,6 +79,11 @@ impl Mesh {
         Ok(self)
     }
 
+    /// Authored CAD face IDs in triangle order. Implicit triangle IDs have no labels.
+    pub fn face_labels(&self) -> Option<&[u32]> {
+        self.faces.as_deref()
+    }
+
     pub(crate) fn face(&self, triangle: usize) -> u32 {
         self.faces
             .as_ref()

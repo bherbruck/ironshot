@@ -21,6 +21,7 @@ mod bevel;
 mod extrusion;
 mod polygon;
 mod refine;
+mod remesh;
 pub mod sdf;
 mod sections;
 mod strands;
@@ -33,6 +34,7 @@ pub use extrusion::{
 };
 pub use polygon::{Contour, Profile};
 pub use refine::{Displacement, displace, displace_height, subdivide_loop};
+pub use remesh::{RemeshOptions, RemeshStats, Remeshed, remesh, remesh_adaptive};
 pub use sections::{LoftOptions, Section, loft, loft_with, sweep, sweep_contours, sweep_oval};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 pub use strands::{StrandOptions, StrandPoint, StrandProfile, strands};
