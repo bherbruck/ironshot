@@ -6,7 +6,7 @@ Ironshot is a standalone rendering and animation engine built in Rust. It runs i
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/events-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/events-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/events-preview/ironshot.html) · [Watch the event study](https://github.com/bherbruck/ironshot/releases/download/events-preview/events.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/events-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/events-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/pins-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/pins-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/pins-preview/ironshot.html) · [Watch Weave](https://github.com/bherbruck/ironshot/releases/download/pins-preview/weave.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/pins-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/pins-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
@@ -50,9 +50,13 @@ Across those same eight frames, Chrome exports from the original MP4 edit differ
 
 Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Static maps are shared across frames. Animated inputs update at the clip time. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
 
+**[Move a coupling drawing in perspective](https://bherbruck.github.io/ironshot/#pin)** · [Bend artwork on a mesh](https://bherbruck.github.io/ironshot/#weave) · [Tracking guide](docs/project-pins.md) · [Measurements across 240 frames](docs/compare/tracking.md)
+
+[Drawing board project](https://github.com/bherbruck/ironshot/releases/download/pins-preview/pin.ironshot) · [Weave project](https://github.com/bherbruck/ironshot/releases/download/pins-preview/weave.ironshot) · [Tracking data, print examples and reference frames](https://github.com/bherbruck/ironshot/releases/download/pins-preview/tracking-source.zip)
+
 **[Review source events on a coupling](https://bherbruck.github.io/ironshot/#events)** · [Inspect event timing](docs/project-events.md) · [Compare frame 48](https://bherbruck.github.io/ironshot/compare/#events/frame48) · [Measurements across 144 frames](docs/compare/events.md)
 
-[Viewer project](https://github.com/bherbruck/ironshot/releases/download/events-preview/events.ironshot) · [Native film](https://github.com/bherbruck/ironshot/releases/download/events-preview/events-film.zip) · [Source and matched fonts](https://github.com/bherbruck/ironshot/releases/download/events-preview/events-source.zip) · [Sample reference](https://github.com/bherbruck/ironshot/releases/download/events-preview/sample-reference.json)
+[Viewer project](https://github.com/bherbruck/ironshot/releases/download/events-preview/events.ironshot) · [Native film](https://github.com/bherbruck/ironshot/releases/download/events-preview/events-film.zip) · [Source and matched fonts](https://github.com/bherbruck/ironshot/releases/download/events-preview/events-source.zip) · [Sample reference](https://github.com/bherbruck/ironshot/releases/download/pins-preview/sample-reference.json)
 
 The cue list follows the source picture through a speed ramp. Select **Cues** to find a bolt alignment, move between repeated hits or see which picture was skipped.
 
