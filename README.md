@@ -44,7 +44,7 @@ Download [the single-file viewer](dist/ironshot.html) and open it locally. Play 
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/relight-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/precision-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 
@@ -54,6 +54,8 @@ ironshot --project examples/showreel.json --gpu --trace 96 --bounces 6 --denoise
 ```
 
 ## Finish a shot in Cycles
+
+[Compare the glass dial](https://bherbruck.github.io/ironshot/compare/#glass/query) with the Cycles reference. Choose **Difference ×8** to see the remaining errors in the rim and highlights. [Measurements and exact commands](docs/compare/glass.md) include both Vulkan ray queries and GPU compute.
 
 Preview and render directly in Rust, or send the same shot through a locally installed Blender 4.2+ using `--cycles`. Use `--cycles --gpu` for supported compute devices. Export an editable, packed snapshot with `-o assembly.blend` or geometry and PBR textures with `-o assembly.glb`. Add `--bake-motion` to include editable rigid part animation. Blender is optional and runs separately from Ironshot. [Setup, matched renders and limitations](docs/cycles.md)
 
