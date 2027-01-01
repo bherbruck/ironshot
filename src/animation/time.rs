@@ -64,6 +64,17 @@ impl FrameRate {
         Duration::new((ns / NS) as u64, (ns % NS) as u32)
     }
 
+    /// Absolute frame position of a [`Shutter::samples`] timestamp for `frame`.
+    ///
+    /// Only the signed offset from the center uses the rounded frame period.
+    /// Converting the full timestamp back to frames could sample a hold curve
+    /// just before its key, even at the center of the exposure.
+    pub fn sample_frame(self, frame: u64, time: Duration) -> f64 {
+        let center = self.time(frame);
+        let offset = time.abs_diff(center).div_duration_f64(self.time(1));
+        frame as f64 + if time < center { -offset } else { offset }
+    }
+
     /// Index of the frame containing `time`, saturating at the last u64 index.
     pub fn frame_at(self, time: Duration) -> u64 {
         // Invert floor(k * period) <= t by solving k * period < t + 1.
@@ -241,6 +252,43 @@ mod tests {
         assert!((w - 0.0732233).abs() < 0.0001);
         assert!(Shutter::new(0, 180, ShutterKernel::Box).is_err());
         assert!(Shutter::new(16, 361, ShutterKernel::Box).is_err());
+    }
+
+    #[test]
+    fn shutter_positions_keep_exact_center_keys_at_fractional_rates() {
+        let rate = FrameRate::new(30_000, 1_001).unwrap();
+        for frame in [0, 1, 37, 2_160_001, u64::from(u32::MAX)] {
+            for (count, degrees) in [(1, 360), (5, 180), (16, 0)] {
+                let shutter = Shutter::new(count, degrees, ShutterKernel::Box).unwrap();
+                let positions: Vec<_> = shutter
+                    .samples(rate, frame)
+                    .map(|(time, _)| rate.sample_frame(frame, time))
+                    .collect();
+                assert_eq!(positions.len(), usize::from(count));
+                assert_eq!(positions[positions.len() / 2], frame as f64);
+                if degrees == 0 {
+                    assert!(positions.iter().all(|&p| p == frame as f64));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shutter_positions_use_integer_nanosecond_offsets_and_clamp_preroll() {
+        let rate = FrameRate::new(30_000, 1_001).unwrap();
+        let shutter = Shutter::new(4, 360, ShutterKernel::Box).unwrap();
+        // The period is 33,366,666 ns. The two midpoint distances round
+        // in opposite directions, unlike ideal eighths of a frame.
+        let near = 4_170_833. / 33_366_666.;
+        let far = 12_512_500. / 33_366_666.;
+        for (frame, expected) in [
+            (0, [0., 0., near, far]),
+            (1, [1. - far, 1. - near, 1. + near, 1. + far]),
+        ] {
+            for ((time, _), position) in shutter.samples(rate, frame).zip(expected) {
+                assert!((rate.sample_frame(frame, time) - position).abs() < 1e-15);
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,59 @@
+{
+  "size": [48, 24],
+  "fps": 25,
+  "tone_map": "clip",
+  "frame_locked": false,
+  "shutter_samples": 4,
+  "shutter_deg": 360,
+  "tracks": [
+    [
+      {
+        "start": 0,
+        "end": 6,
+        "solid": [1, 0, 0, 1],
+        "fit": "stretch",
+        "plate_rect": [0, 0, 1, 0.5]
+      },
+      {
+        "start": 2,
+        "end": 7,
+        "solid": [0, 0, 1, 1],
+        "fit": "stretch",
+        "plate_rect": [0, 0, 1, 0.5],
+        "transition": "dissolve"
+      },
+      {
+        "start": 7,
+        "end": 8,
+        "solid": [0, 1, 0, 1],
+        "fit": "stretch",
+        "plate_rect": [0, 0, 1, 0.5],
+        "transition": "cut"
+      }
+    ],
+    [
+      {
+        "start": 0,
+        "end": 6,
+        "solid": [1, 0, 0, 1],
+        "fit": "stretch",
+        "plate_rect": [0, 0.5, 1, 0.5]
+      },
+      {
+        "start": 2,
+        "end": 7,
+        "solid": [0, 0, 1, 1],
+        "fit": "stretch",
+        "plate_rect": [0, 0.5, 1, 0.5]
+      },
+      {
+        "start": 7,
+        "end": 8,
+        "solid": [0, 1, 0, 1],
+        "fit": "stretch",
+        "plate_rect": [0, 0.5, 1, 0.5],
+        "transition": "cut"
+      }
+    ]
+  ]
+}

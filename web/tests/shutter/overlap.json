@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "size": [64, 32],
+  "rate": "30000/1001",
+  "shutter_samples": 4,
+  "shutter_deg": 360,
+  "media": {
+    "red": {
+      "type": "solid",
+      "color": "#FF000080"
+    },
+    "blue": {
+      "type": "solid",
+      "color": "#0000FF80"
+    },
+    "white": {
+      "type": "solid",
+      "color": "#FFFFFF"
+    }
+  },
+  "groups": {
+    "glide": {
+      "isolate": true,
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 5,
+            "value": 40
+          }
+        ],
+        "opacity": 0.8
+      }
+    },
+    "locked": {
+      "shutter": false,
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 5,
+            "value": 40
+          }
+        ]
+      }
+    }
+  },
+  "clips": [
+    {
+      "id": "rear",
+      "src": "red",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 6,
+      "rect": [2, 2, 12, 12],
+      "parent": "glide"
+    },
+    {
+      "id": "front",
+      "src": "blue",
+      "track": 1,
+      "at": 0,
+      "in": 0,
+      "duration": 6,
+      "rect": [10, 2, 12, 12],
+      "parent": "glide"
+    },
+    {
+      "id": "pointer",
+      "src": "white",
+      "track": 2,
+      "at": 0,
+      "in": 0,
+      "duration": 6,
+      "rect": [2, 20, 6, 8],
+      "parent": "locked"
+    }
+  ]
+}

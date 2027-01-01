@@ -322,15 +322,13 @@ impl Edit {
         let mut failure = None;
         let previous = std::mem::take(&mut self.active_plates);
         let (width, height) = (target.width(), target.height());
-        // Frame timestamps are rounded down to whole nanoseconds. Converting
-        // one back to frames can leave a hold curve just before its key.
-        // Keep the frame index exact and convert only the signed shutter
-        // offset, using the same interval as Shutter::samples.
-        let center = self.rate.time(index);
-        let phase = time.abs_diff(center).div_duration_f64(self.rate.time(1));
-        let frame = index as f64 + if time < center { -phase } else { phase };
+        let frame = self.rate.sample_frame(index, time);
         let mut coverage = std::collections::BTreeMap::new();
-        let now = if self.frame_locked { center } else { time };
+        let now = if self.frame_locked {
+            self.rate.time(index)
+        } else {
+            time
+        };
         let status = self.timeline.composite_grouped(
             now,
             target,

@@ -252,16 +252,54 @@ test("materials variants transfer only on glTF assets", async () => {
     await assert.rejects(read({ tracks: [[{ ...shot, ...invalid }]] }), /variant/);
 });
 
+test("native film shutters preserve crisp settings and reject invalid pairs", async () => {
+  const tracks = [[{ start: 0, end: 2, demo: "planetary" }]];
+  for (const pair of [
+    {},
+    { shutter_samples: 1, shutter_deg: 360 },
+    { shutter_samples: 16, shutter_deg: 0 },
+  ]) {
+    const { sequence } = await read({ tracks, ...pair });
+    const film = parse(FilmProject.write(sequence));
+    for (const key of ["shutter_samples", "shutter_deg"]) {
+      assert.equal(Object.hasOwn(film, key), Object.hasOwn(pair, key));
+      assert.equal(film[key], pair[key]);
+    }
+  }
+  for (const [shutter_samples, shutter_deg] of [
+    [undefined, 180],
+    [4, undefined],
+    [null, null],
+    [0, 180],
+    [17, 180],
+    [2.5, 180],
+    ["8", 180],
+    [8, -1],
+    [8, 361],
+    [8, 90.5],
+    [8, "90"],
+  ])
+    await assert.rejects(read({ tracks, shutter_samples, shutter_deg }), /shutter/i);
+  const { sequence } = await read({ tracks });
+  await assert.rejects(
+    read({ shutter_samples: 8, tracks: [[{ start: 0, end: 1, input: "missing.obj" }]] }),
+    /shutter/i,
+  );
+  sequence.meta.shutter_deg = 90;
+  assert.throws(() => FilmProject.write(sequence), /shutter/i);
+});
+
 test("native compositions share an independent clock, transparent frames and group animation", async () => {
   const child = {
     size: [64, 36],
     rate: [24000, 1001],
-    shutter_samples: 1,
+    shutter_samples: 7,
     shutter_deg: 180,
     markers: { reveal: 2 },
     groups: {
       title: {
         isolate: true,
+        shutter: false,
         transform: {
           opacity: [
             { at: 0, value: 0 },
@@ -281,6 +319,8 @@ test("native compositions share an independent clock, transparent frames and gro
   const reverse = { first: 3, speed: [-1, 1], rate: child.rate };
   const { sequence } = await read({
     rate: [48000, 1001],
+    shutter_samples: 16,
+    shutter_deg: 360,
     compositions: { title: child },
     tracks: [
       [
@@ -293,6 +333,10 @@ test("native compositions share an independent clock, transparent frames and gro
     const [a, b] = seq.items.map((item) => item.plate);
     assert.equal(a.asset.sequence, seq.meta.compositions.title);
     assert.equal(b.asset.sequence, a.asset.sequence);
+    assert.equal(seq.meta.shutter_samples, 16);
+    assert.equal(seq.meta.shutter_deg, 360);
+    assert.equal(a.asset.sequence.meta.shutter_samples, child.shutter_samples);
+    assert.equal(a.asset.sequence.meta.shutter_deg, child.shutter_deg);
     assert.equal(seq.plateGrade, "clip");
     assert.deepEqual(
       Array.from({ length: 8 }, (_, i) => a.compositionFrame(i)),
@@ -304,9 +348,16 @@ test("native compositions share an independent clock, transparent frames and gro
     );
   };
   check(sequence);
-  const out = FilmProject.write(sequence);
+  const out = FilmProject.write(sequence, 1, undefined, true);
   assert.equal(out.assets.size, 0);
   const doc = parse(out);
+  // Read film.json directly from the first uncompressed ZIP record.
+  const archive = new DataView(await filmArchive(out).arrayBuffer());
+  const offset = 30 + archive.getUint16(26, true) + archive.getUint16(28, true);
+  const packed = new Uint8Array(archive.buffer, offset, archive.getUint32(18, true));
+  assert.deepEqual(parse({ bytes: packed }), doc);
+  assert.equal(doc.shutter_samples, 16);
+  assert.equal(doc.shutter_deg, 360);
   const nested = doc.compositions.title;
   assert.equal(nested.compositions, undefined);
   assert.deepEqual(nested.tracks[0][1].solid, [0, 0, 0, 0]);
@@ -395,7 +446,8 @@ test("composition validation rejects unknown references, nested children and out
     [{ tracks: [[{ start: 0, end: 1, demo: "bearing" }]] }, /3D/],
     [{ sound: [[{ input: "sample.wav" }]] }, /parent soundtrack/],
     [{ shutter_samples: 1 }, /shutter/],
-    [{ shutter_samples: 2, shutter_deg: 180 }, /shutter/],
+    [{ shutter_samples: 17, shutter_deg: 180 }, /shutter/],
+    [{ shutter_samples: 2, shutter_deg: 361 }, /shutter/],
   ]) {
     await assert.rejects(
       read({ ...root, compositions: { badge: { ...badge, ...change } } }),

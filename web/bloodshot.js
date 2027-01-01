@@ -377,15 +377,7 @@ class Bloodshot {
     if (!Array.isArray(events) || events.length)
       throw Error("Bloodshot events cannot be imported in the browser.");
     const owners = this.#groups(groups, size);
-    if (input.shutter_deg != null || input.shutter_samples != null) {
-      if (
-        input.shutter_samples !== 1 ||
-        !Number.isInteger(input.shutter_deg) ||
-        input.shutter_deg < 0 ||
-        input.shutter_deg > 360
-      )
-        throw Error("Multiple shutter samples require native rendering.");
-    }
+    const shutter = ShotSequence.shutter(input);
     if (!media || typeof media !== "object" || Array.isArray(media))
       throw Error("Expected a named media table.");
     if (Object.keys(media).length > 256)
@@ -604,6 +596,7 @@ class Bloodshot {
     const film = {
       size,
       rate,
+      ...shutter,
       frame_locked: true,
       tone_map: "clip",
       tracks: [...tracks.values()],
@@ -614,10 +607,6 @@ class Bloodshot {
       // the child's picture range through its last audio-only frame.
       if (sound.size || muted)
         warnings.add("Linked compositions use picture only. Add sound to the parent film.");
-      if (input.shutter_samples != null) {
-        film.shutter_samples = input.shutter_samples;
-        film.shutter_deg = input.shutter_deg;
-      }
     } else {
       film.sound = [...sound.values()];
       if (muted) warnings.add("Movie audio stays muted. Add separate WAV clips for sound.");

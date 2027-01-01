@@ -84,6 +84,54 @@ test("sampling honors cadence, fractional offsets, freezes, reverse and exclusiv
   assert.throws(() => new PlateAsset("large.webm", { length: (64 << 20) + 1 }), /64 MiB/);
 });
 
+test("shutter taps sample fractional movie time, holding locked and explicitly clocked pictures", () => {
+  const movie = (settings, frame_locked = false) =>
+    new ShotSequence(
+      [{ ...shot, plate: new PlateClip(video, { ...base, plate_fps: 120, ...settings }) }],
+      24,
+      { frame_locked },
+    );
+  const taps = (sequence) =>
+    [-1 / 3, 0, 1 / 3].map((dt) => {
+      const layer = sequence.sample(4, 4 + dt).layers[0];
+      return layer.shot.plate.frameTime(layer.frame);
+    });
+  assert.deepEqual(taps(movie({ offset: 0.25 })), [48 / 120, 50 / 120, 51 / 120]);
+  assert.deepEqual(taps(movie({ offset: 0.25 }, true)), Array(3).fill(50 / 120));
+  const plate_clock = { first: 48, speed: [-1, 1], rate: [24, 1] };
+  assert.deepEqual(taps(movie({ plate_clock })), Array(3).fill(220 / 120));
+  const remap = movie({
+    plate_keys: [
+      [0, 2],
+      [6, 1],
+      [48, 1],
+    ],
+  });
+  assert.deepEqual(taps(remap), [166 / 120, 160 / 120, 153 / 120]);
+});
+
+test("late shutter taps respect the exclusive clip end and the final available movie picture", () => {
+  const settings = { fps: 24, plate_fps: 120, length: 4 };
+  const plate = new PlateClip(video, settings);
+  assert.equal(plate.frameTime(-1 / 3), 0);
+  assert.equal(plate.frameTime(3 + 1 / 3), 16 / 120);
+  assert.equal(plate.frameTime(4 - 1e-10), 19 / 120);
+  const held = new PlateClip(video, {
+    ...settings,
+    keys: [
+      [0, 1],
+      [4, 1],
+    ],
+  });
+  assert.equal(held.frameTime(3 + 1 / 3), 19 / 120);
+  const short = Object.assign(new PlateAsset("short.webm", Uint8Array.of(1)), {
+    duration: 16 / 120,
+  });
+  const partial = new PlateClip(short, settings);
+  assert.equal(partial.frameTime(3 + 1 / 3), 15 / 120);
+  assert.throws(() => partial.validate({ first: 0, last: 4 }), /ends at/);
+});
+
 test("reject malformed and oversized stills before bitmap allocation", async () => {
   const png = Buffer.from(still.bytes);
   png.writeUInt32BE(9000, 16);
@@ -258,6 +306,27 @@ test("a live composition samples its own cadence and exports a child reference w
     plate_clock: { ...plate_clock, speed: [0, 1] },
   });
   assert.equal(freeze.compositionFrame(47), 28);
+});
+
+test("fractional taps cross NTSC child picture boundaries only on an unlocked time clock", () => {
+  const rate = [24000, 1001];
+  const asset = childPlate([120000, 1001], 20);
+  const sample = (frame_locked, plate_clock) => {
+    const plate = new PlateClip(asset, { rate, length: 4, plate_clock });
+    const sequence = new ShotSequence([{ ...shot, plate, last: 3 }], rate, {
+      frame_locked,
+      compositions: { detail: asset.sequence },
+    });
+    return [-1 / 3, 0, 1 / 3].map((dt) =>
+      plate.compositionFrame(sequence.sample(2, 2 + dt).layers[0].frame),
+    );
+  };
+  assert.deepEqual(sample(false), [8, 10, 11]);
+  assert.deepEqual(sample(true), [10, 10, 10]);
+  assert.deepEqual(sample(false, { first: 3, speed: [-1, 1], rate }), [5, 5, 5]);
+  const partial = new PlateClip(childPlate([120000, 1001], 16), { rate, length: 4 });
+  assert.equal(partial.compositionFrame(3 + 1 / 3), 15);
+  assert.throws(() => partial.validate({ first: 0, last: 4 }), /exceeds composition/);
 });
 
 test("composition offsets, exclusive-end holds and retimed remap keys select child frames", () => {
@@ -550,6 +619,33 @@ test("portable v4 keeps WAV and plate pools separate", async () => {
   assert.ok(zip.includes(film.bytes) && zip.includes(wave) && zip.includes(still.bytes));
 });
 
+test("shutter memory counts each held picture once and checks every tap before decoding", async () => {
+  const pool = new PlatePool();
+  let decoded = 0;
+  const asset = {
+    width: 3840,
+    height: 2160,
+    video: true,
+    decoder() {
+      decoded++;
+      throw Error("decoder reached");
+    },
+  };
+  const plate = { asset, settings: {}, frameTime: (frame) => frame };
+  const prepare = (times) =>
+    pool.prepare(
+      {
+        taps: times,
+        layers: times.map((frame) => ({ shot: { plate }, frame })),
+      },
+      () => true,
+    );
+  await assert.rejects(prepare([0, 1, 2, 3, 4]), /128 MiB/);
+  assert.equal(decoded, 0);
+  await assert.rejects(prepare(Array(16).fill(0)), /decoder reached/);
+  assert.equal(decoded, 1);
+});
+
 test("superseded decodes are released before they can paint stale pixels", async () => {
   const pool = new PlatePool();
   const mock = Object.assign(new PlateAsset("pending.png", Uint8Array.of(1)), {
@@ -589,7 +685,9 @@ test("v6 shares child media and resources and preserves edits at independent rat
         shutter_samples: 1,
         shutter_deg: 180,
         luts: { soft: "look.cube" },
-        tracks: [[{ start: 0, end: 48, plate: "test.png", effects: [{ type: "grade", stops: 1 }] }]],
+        tracks: [
+          [{ start: 0, end: 48, plate: "test.png", effects: [{ type: "grade", stops: 1 }] }],
+        ],
       },
     },
     luts: { grade: "look.cube" },
@@ -692,7 +790,10 @@ test("child limits cover total canvases, shared files, IDs and simultaneous floa
   assert.throws(
     () =>
       new ShotSequence(
-        [{ ...item, plate: big }, { ...item, plate: big, track: 1 }],
+        [
+          { ...item, plate: big },
+          { ...item, plate: big, track: 1 },
+        ],
         24,
         { compositions: { full } },
       ),

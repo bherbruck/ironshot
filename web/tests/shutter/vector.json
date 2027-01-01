@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "size": [64, 32],
+  "rate": "24",
+  "shutter_samples": 4,
+  "shutter_deg": 180,
+  "media": {
+    "line": {
+      "type": "path",
+      "viewbox": [64, 32],
+      "stroke": "#F8A040C0",
+      "stroke_width": 4,
+      "commands": [
+        {
+          "at": 0,
+          "value": [
+            ["M", 4, 6],
+            ["L", 60, 6]
+          ]
+        },
+        {
+          "at": 10,
+          "value": [
+            ["M", 4, 26],
+            ["L", 60, 26]
+          ]
+        }
+      ],
+      "trim_end": [
+        {
+          "at": 0,
+          "value": 10
+        },
+        {
+          "at": 10,
+          "value": 100
+        }
+      ]
+    }
+  },
+  "clips": [
+    {
+      "id": "draw",
+      "src": "line",
+      "track": 0,
+      "at": 0,
+      "in": 1,
+      "duration": 6,
+      "speed": "3/2",
+      "transform": {
+        "opacity": [
+          {
+            "at": 0,
+            "value": 0.5
+          },
+          {
+            "at": 5,
+            "value": 1
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -143,7 +143,9 @@ Import [generated media](bloodshot-generators.md), [text and paths](bloodshot-te
 
 Open [linked compositions](browser-compositions.md) with the parent and child files together. In a linked shot, choose **Edit composition** to work on its timeline. The portable project stores child tracks and their shared media in version 6.
 
-Embedded movie sound stays muted. Add a separate WAV track for preview and Opus export. Explicit embedded audio, picture-indexed movies, speed ramps, gain curves and multiple shutter samples require the [native importer](bloodshot.md). The browser reports unsupported fields during import.
+For [motion blur](browser-shutter.md), choose **Shutter** on the timeline. Parent and linked clips can store separate shutter settings. Playback uses one sample. Pause or export for the full exposure.
+
+Embedded movie sound stays muted. Add a separate WAV track for preview and Opus export. Explicit embedded audio, picture-indexed movies, speed ramps and gain curves require the [native importer](bloodshot.md). The browser reports unsupported fields during import.
 
 ## Exchange films with the native CLI
 

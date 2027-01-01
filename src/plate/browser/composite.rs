@@ -125,16 +125,34 @@ pub(super) struct Composite {
 }
 
 impl Composite {
-    pub(super) fn new(width: u32, height: u32, frame: f64, groups: Groups) -> Result<Self> {
+    pub(super) fn new(
+        width: u32,
+        height: u32,
+        frame: f64,
+        groups: Groups,
+        recycled: Option<Frame>,
+    ) -> Result<Self> {
         ensure!(frame.is_finite(), "invalid project time");
         ensure!(
             width.saturating_mul(height) <= 8_388_608,
             "canvas exceeds eight megapixels"
         );
+        let output = if let Some(mut canvas) =
+            recycled.filter(|f| f.width() == width && f.height() == height)
+        {
+            canvas.linear.fill(Vec3::ZERO);
+            canvas.rgba.fill(0);
+            canvas.depth.fill(f32::INFINITY);
+            canvas.ids.fill(0);
+            canvas.faces.fill(0);
+            canvas
+        } else {
+            blank(width, height)?
+        };
         Ok(Self {
             frame,
             groups,
-            output: blank(width, height)?,
+            output,
             isolated: None,
             held: None,
             sources: BTreeMap::new(),

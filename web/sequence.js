@@ -6,6 +6,21 @@ class ShotSequence {
   tracks = [];
   plateGrade;
 
+  static shutter(film) {
+    if (!Object.hasOwn(film, "shutter_samples") && !Object.hasOwn(film, "shutter_deg")) return {};
+    const { shutter_samples, shutter_deg } = film;
+    if (
+      !Number.isInteger(shutter_samples) ||
+      shutter_samples < 1 ||
+      shutter_samples > 16 ||
+      !Number.isInteger(shutter_deg) ||
+      shutter_deg < 0 ||
+      shutter_deg > 360
+    )
+      throw Error("Set both shutter_samples (1–16) and shutter_deg (0–360) as whole numbers.");
+    return { shutter_samples, shutter_deg };
+  }
+
   static checkResources(resources, pool = new Set()) {
     if (!Array.isArray(resources) || resources.length > 256)
       throw Error("Use up to 256 local film resources.");
@@ -91,7 +106,7 @@ class ShotSequence {
 
   constructor(items = [], fps = 24, film = {}) {
     const { size, markers, frame_locked, groups, group_canvas, luts, resources } = film;
-    this.meta = {};
+    this.meta = ShotSequence.shutter(film);
     for (const [key, map] of Object.entries({ groups, luts })) {
       if (map == null) continue;
       if (typeof map !== "object" || Array.isArray(map))
@@ -112,18 +127,6 @@ class ShotSequence {
       this.meta.compositions = Object.fromEntries(
         ShotSequence.compositionEntries(film.compositions),
       );
-    }
-    if (film.shutter_samples !== undefined || film.shutter_deg !== undefined) {
-      const { shutter_samples, shutter_deg } = film;
-      if (
-        shutter_samples !== 1 ||
-        !Number.isInteger(shutter_deg) ||
-        shutter_deg < 0 ||
-        shutter_deg > 360
-      )
-        throw Error("Browser films support one shutter sample and 0 to 360 degrees.");
-      this.meta.shutter_samples = shutter_samples;
-      this.meta.shutter_deg = shutter_deg;
     }
     if (size != null) {
       if (
@@ -268,20 +271,41 @@ class ShotSequence {
     });
   }
 
-  sample(frame) {
-    if (!Number.isInteger(frame) || frame < 0 || frame >= this.length)
+  sample(center, time = center) {
+    if (!Number.isInteger(center) || center < 0 || center >= this.length || !Number.isFinite(time))
       throw RangeError("Frame outside the sequence.");
+    // Only the beginning of the entire film clamps pre-roll. At a locked
+    // cut an effect on the incoming clip can still have negative local time.
+    time = Math.max(0, time);
+    const frame = this.meta.frame_locked ? center : time;
     const layers = [];
     const layer = ({ index, shot, start, end }, operation, amount = 0) => {
-      const elapsed = frame - start;
-      const offset = Math.min(shot.last - shot.first, elapsed * Math.abs(shot.rate));
-      const fadeIn = shot.fadeIn ? Math.min(1, elapsed / shot.fadeIn) : 1;
+      const { rate, first, last } = shot;
+      const elapsed = time - start;
+      const clock = shot.plate?.settings.plate_clock;
+      // The camera and generated artwork follow the shutter even when a
+      // plate or model holds its pose. Slow editor trims hold the last key.
+      const origin = rate < 0 ? last : first;
+      const motion =
+        Math.abs(rate) < 1 ? Math.min(elapsed, (last - first) / Math.abs(rate)) : elapsed;
+      const cameraFrame = origin + motion * rate;
+      const sourceFrame = clock
+        ? clock.first + (cameraFrame * clock.speed[0]) / clock.speed[1]
+        : cameraFrame;
+      // Timestamped media can sample inside the final frame. Explicit
+      // picture clocks instead receive the integer output index at every tap.
+      const held = clock || this.meta.frame_locked;
+      const position = held ? origin + (center - start) * rate : cameraFrame;
+      const mediaFrame = rate === 1 && !held ? position : Math.max(first, Math.min(last, position));
+      const fadeIn = shot.fadeIn ? Math.min(1, (frame - start) / shot.fadeIn) : 1;
       const fadeOut = shot.fadeOut ? Math.min(1, (end - frame) / shot.fadeOut) : 1;
       return {
         index,
         shot,
         elapsed,
-        frame: shot.rate < 0 ? shot.last - offset : shot.first + offset,
+        frame: mediaFrame,
+        sourceFrame,
+        cameraFrame,
         opacity: shot.opacity * fadeIn * fadeOut,
         operation,
         amount,
@@ -303,7 +327,7 @@ class ShotSequence {
         layers.push(layer(this.entries[last.index - 1], "hold"), layer(last, transition, mix));
       }
     }
-    return { frame, meta: this.meta, layers, transition, mix, grade: this.plateGrade };
+    return { frame: time, meta: this.meta, layers, transition, mix, grade: this.plateGrade };
   }
 }
 
@@ -336,12 +360,12 @@ class SequenceRenderer {
     this.output.height = 1;
   }
 
-  async resolveFrame(sequence, frame, current) {
-    const plan = sequence.sample(frame);
+  async resolveFrame(sequence, frame, current, preview = false) {
+    const plan = FilmGraphics.plan(sequence, frame, preview);
     return this.#plates.prepare(plan, current);
   }
 
-  #pose({ shot, frame }, aspect, traceDevice) {
+  #pose({ shot, frame, cameraFrame }, aspect, traceDevice) {
     const { project } = shot;
     let ready = this.#players.get(project);
     if (ready) this.#players.delete(project);
@@ -356,7 +380,7 @@ class SequenceRenderer {
     }
     this.#players.set(project, ready);
     const { player, timeline, activeTrack } = ready;
-    const view = activeTrack.sample(frame) ?? project.state.camera;
+    const view = activeTrack.sample(cameraFrame ?? frame) ?? project.state.camera;
     player.framing(
       view.panX / 100,
       view.panY / 100,
@@ -371,7 +395,11 @@ class SequenceRenderer {
     return player;
   }
 
-  job({ layers, grade, frame }, width, height, device, limit, flatten = false, sequence) {
+  job(plan, width, height, device, limit, flatten = false, sequence) {
+    const { grade } = plan;
+    const taps = plan.taps ?? [plan];
+    let tap = 0,
+      layers = taps[0].layers;
     if (this.#graphics?.sequence !== sequence) {
       this.#graphics?.free();
       this.#graphics = null;
@@ -393,9 +421,17 @@ class SequenceRenderer {
     const output = canvas.getContext("2d", { alpha: true, willReadFrequently: !device });
     // No copy or readback for ordinary GPU cuts. Composite only when needed.
     const direct =
-      !grade && layers.length === 1 && layers[0].opacity === 1 && !layers[0].shot.transparent;
+      !graphics &&
+      !grade &&
+      layers.length === 1 &&
+      layers[0].opacity === 1 &&
+      !layers[0].shot.transparent;
+    const startTap = () => {
+      const { frame, layers: sample } = taps[tap];
+      layers = graphics.begin(width, height, frame, grade, sample);
+    };
     if (!direct) {
-      if (graphics) layers = graphics.begin(width, height, frame, grade, layers);
+      if (graphics) startTap();
       else {
         this.#mixer ??= new wasm_bindgen.FrameMixer();
         this.#mixer.begin(width, height);
@@ -414,7 +450,7 @@ class SequenceRenderer {
       player,
       image,
       lastSamples = 0;
-    const step = () => {
+    const renderTap = () => {
       while (layer < layers.length) {
         const { shot, operation, amount, opacity } = layers[layer];
         if (graphics && shot.plate) {
@@ -469,6 +505,20 @@ class SequenceRenderer {
         player = null;
         layer++;
         if (limit && layer < layers.length) return Math.floor((layer * limit) / layers.length);
+      }
+      return null;
+    };
+    const step = () => {
+      // A traced layer can require several animation ticks. Resume at the
+      // same layer and shutter tap until its sample target is reached.
+      for (;;) {
+        const progress = renderTap();
+        if (progress != null) return Math.floor((tap * limit + progress) / taps.length);
+        graphics?.integrate(tap, taps.length);
+        if (++tap === taps.length) break;
+        layer = 0;
+        startTap();
+        if (limit) return Math.floor((tap * limit) / taps.length);
       }
       if (!direct) image = (graphics?.mixer ?? this.#mixer).finish(flatten);
       output.putImageData(image, 0, 0);
@@ -590,6 +640,25 @@ class SequenceEditor {
     $("filmFps").onkeydown = (event) => {
       if (event.key === "Enter") $("filmFps").blur();
     };
+    $("blurSettings").onclick = () => {
+      $("studio").open = true;
+      if ($("filmIO").hidden) $("filmToggle").click();
+      $("shutterSamples").focus();
+      $("shutterSamples").select();
+    };
+    for (const field of ["shutterSamples", "shutterAngle"]) {
+      $(field).onchange = () => {
+        const { sequence, selected, frame, preview } = this;
+        this.#commit(sequence.items, selected, sequence.clock, frame, preview, {
+          ...sequence.meta,
+          shutter_samples: $("shutterSamples").valueAsNumber,
+          shutter_deg: $("shutterAngle").valueAsNumber,
+        });
+      };
+      $(field).onkeydown = (event) => {
+        if (event.key === "Enter") $(field).blur();
+      };
+    }
     $("editSequence").onclick = () => {
       const open = $("editor").hidden;
       this.#open(open);
@@ -1021,14 +1090,21 @@ class SequenceEditor {
     this.#commit(items, this.selected, this.sequence.clock, keepTime ? this.frame : undefined);
   }
 
-  #commit(items, selected, clock = this.sequence.clock, frame, preview = this.preview) {
+  #commit(
+    items,
+    selected,
+    clock = this.sequence.clock,
+    frame,
+    preview = this.preview,
+    meta = this.sequence.meta,
+  ) {
     try {
       if (!items.length && this.sound.track.clips.length)
         throw Error("Remove the audio clips before deleting the last picture shot.");
       const next = new ShotSequence(
         items,
         typeof clock === "string" ? FrameRate.parse(clock) : clock,
-        items.length ? this.sequence.meta : undefined,
+        items.length ? meta : undefined,
       );
       // Validate the new revision before replacing the currently playable cut.
       if (this.#parent) this.#parent.sequence.withComposition(this.#parent.id, next);
@@ -1052,6 +1128,16 @@ class SequenceEditor {
     this.sound.refresh();
     const entry = this.sequence.entries[this.selected];
     $("filmRate").hidden = !entry || this.editingChild;
+    $("filmShutter").hidden = $("blurSettings").hidden = !entry;
+    const { shutter_samples: samples = 1, shutter_deg: angle = 180 } = this.sequence.meta;
+    const blurred = samples > 1 && angle > 0;
+    $("shutterSamples").value = samples;
+    $("shutterAngle").value = angle;
+    $("blurSettings").toggleAttribute("data-active", blurred);
+    $("blurSettings").dataset.label = blurred
+      ? "Shutter · " + samples + "× " + angle + "°"
+      : "Shutter";
+    $("blurSettings").textContent = $("blurSettings").dataset.label;
     $("returnToFilm").hidden = !this.editingChild;
     $("childName").hidden = !this.editingChild;
     $("childName").textContent = this.#parent?.id ?? "";
@@ -1249,6 +1335,12 @@ class SequenceEditor {
     this.sound.show(frame);
     const layers = this.sequence.sample(frame).layers;
     const $ = this.$;
+    const shutter = $("blurSettings");
+    const label =
+      playing && shutter.hasAttribute("data-active")
+        ? "Shutter · 1× preview"
+        : shutter.dataset.label;
+    if (label && shutter.textContent !== label) shutter.textContent = label;
     const place =
       !playing && layers.some(({ index, shot }) => index === this.selected && shot.plate);
     $("program").toggleAttribute("data-place", place);

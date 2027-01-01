@@ -28,7 +28,7 @@ Only select JSON files for this edit. With **Open folder**, keep the relative pa
 
 ## Scope and verification
 
-Use up to four direct children with up to 8,294,400 total canvas pixels. Each timeline supports up to 32 picture shots. Child timelines accept plates, generated graphics and effects. Add audio in the parent. Child 3D scene tracks, deeper nesting and multiple shutter samples are outside the browser path. A child edit that would leave a parent shot pointing past the end of the child is rejected.
+Use up to four direct children with up to 8,294,400 total canvas pixels. Each timeline supports up to 32 picture shots. Child timelines accept plates, generated graphics and effects. Add audio in the parent. Each child can have [its own shutter](browser-shutter.md). Child 3D scene tracks and deeper nesting are outside the browser path. A child edit that would leave a parent shot pointing past the end of the child is rejected.
 
 For a comparison with the [native and Bloodshot references](compare/motion.md), follow the [browser test setup](browser-graphics.md#check-a-viewer-build) and run the following command with H.264 support.
 

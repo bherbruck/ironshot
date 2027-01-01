@@ -333,10 +333,14 @@ class FilmProject {
         "groups",
         "group_canvas",
         "luts",
-        ...(child ? ["shutter_samples", "shutter_deg"] : ["compositions"]),
+        "shutter_samples",
+        "shutter_deg",
+        ...(child ? [] : ["compositions"]),
       ],
       "film",
     );
+    // Fail before resolving any of this film's external media.
+    ShotSequence.shutter(film);
     if (!Array.isArray(film.tracks) || film.tracks.length > 32 || !film.tracks.every(Array.isArray))
       throw Error("Choose a film with up to 32 picture tracks.");
     const count = film.tracks.reduce((total, row) => total + row.length, 0);
@@ -756,6 +760,8 @@ class FilmProject {
   static #document(sequence, clock, archive) {
     const { input, notices, bundle } = archive;
     const { resources = [], compositions, ...meta } = sequence.meta;
+    // Revalidate live editor settings before saving either JSON or a ZIP.
+    ShotSequence.shutter(meta);
     // Names are local to each sequence. Rewrite collisions on the exported
     // copy only so reopening a ZIP still selects the right font or LUT.
     const files = new Map(resources.map(({ name, bytes }) => [name, input(name, bytes)]));

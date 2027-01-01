@@ -46,6 +46,10 @@ With the same video and fonts, mean RGB error against Bloodshot 0.1.2 ranged fro
 
 Across those same eight frames, Chrome exports from the original MP4 edit differed from Bloodshot by 0.54 to 1.11 RGB levels on average out of 255, and from the Windows CLI by 0.37 to 0.62. These checks measure compositing with a shared movie. To repeat them, follow the [browser test setup](docs/browser-graphics.md#check-a-viewer-build) and run `node web/tests/graphics.mjs dist/ironshot.html --compare` with H.264 support.
 
+**[Try motion blur](https://bherbruck.github.io/ironshot/#shutter)** · [Compare sharp and blurred frames](docs/browser-shutter.md) · [Open the source project](examples/bloodshot/shutter.json)
+
+At the **swipe** marker, choose **Shutter** and switch between one and 16 samples. The viewer uses a single sample while playing and restores the saved exposure on pause and export. The [seven-frame comparison](docs/browser-shutter.md#reproduce-the-comparison) covers the original H.264 media in Chrome, native Ironshot and Bloodshot 0.1.2.
+
 **[Edit linked clips](https://bherbruck.github.io/ironshot/#motion)** · [How to edit a composition](docs/browser-compositions.md) · [Browser project](https://github.com/bherbruck/ironshot/releases/download/compositions-preview/motion.ironshot) · [Film and media ZIP](https://github.com/bherbruck/ironshot/releases/download/compositions-preview/linked-film.zip) · [Play the nested edit](https://bherbruck.github.io/ironshot/compare/#motion/play) · [Compare with Bloodshot](https://bherbruck.github.io/ironshot/compare/#motion/frame138) · [Portable motion project](https://github.com/bherbruck/ironshot/releases/download/compositions-preview/ironshot-motion.zip)
 
 The [144-frame edit](examples/bloodshot/motion.json) combines three linked 24 fps projects on a 30000/1001 fps timeline. Choose **Edit composition** on a card, make a change and return with **← Film**. Every shot using that child picks up the change.

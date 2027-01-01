@@ -1,5 +1,6 @@
 //! Stream browser video, stills and generated layers through the native compositor.
 mod composite;
+mod shutter;
 use super::*;
 use crate::{
     Lighting, ToneMap,
@@ -9,6 +10,7 @@ use anyhow::{Context, bail};
 use composite::{Composite, Info};
 use groups::{Group, Groups};
 use serde_json::Value;
+use shutter::Shutter;
 use std::{collections::BTreeMap, sync::OnceLock};
 use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::ImageData;
@@ -129,6 +131,7 @@ pub struct MotionMixer {
     pictures: Vec<Picture>,
     luts: Luts,
     stack: Option<Composite>,
+    shutter: Shutter,
     size: [u32; 2],
     display: Lighting,
     // ImageData borrows this storage until the host blits or copies the view.
@@ -136,12 +139,22 @@ pub struct MotionMixer {
 }
 
 impl MotionMixer {
-    fn finish_frame(&mut self) -> Result<Frame, JsValue> {
+    fn take_canvas(&mut self) -> Result<Frame, JsValue> {
         self.stack
             .take()
             .ok_or("Missing canvas")?
             .finish()
             .map_err(error)
+    }
+
+    fn finish_frame(&mut self) -> Result<Frame, JsValue> {
+        if self.stack.is_some() {
+            // Direct output also cancels an interrupted exposure.
+            self.shutter = Shutter::default();
+            self.take_canvas()
+        } else {
+            self.shutter.finish().map_err(error)
+        }
     }
 
     fn submit(&mut self, index: usize, json: &str, source: Option<Pixels>) -> Result<()> {
@@ -283,17 +296,44 @@ impl MotionMixer {
         grade: &str,
     ) -> Result<(), JsValue> {
         self.stack = None;
-        let project: Project = serde_json::from_str(&self.settings).map_err(error)?;
-        let groups = Groups::build(project.groups, project.group_canvas).map_err(error)?;
-        self.display.tone_map = match grade {
+        self.output.clear();
+        let tone_map = match grade {
             "clip" => ToneMap::Clip,
             "agx" => ToneMap::AgX,
-            _ => return Err("Unknown display transform.".into()),
+            _ => {
+                self.shutter = Shutter::default();
+                return Err("Unknown display transform.".into());
+            }
         };
+        let recycled = self
+            .shutter
+            .begin(self.size == [width, height] && self.display.tone_map == tone_map);
+        let project: Project = serde_json::from_str(&self.settings).map_err(error)?;
+        let groups = Groups::build(project.groups, project.group_canvas).map_err(error)?;
+        self.display.tone_map = tone_map;
         self.display.exposure = 0.;
         self.size = [width, height];
-        self.stack = Some(Composite::new(width, height, frame, groups).map_err(error)?);
+        self.stack = Some(Composite::new(width, height, frame, groups, recycled).map_err(error)?);
         Ok(())
+    }
+
+    /// Consume the canvas as one weighted shutter tap. Use first=true to
+    /// start an exposure, including after a cancelled or failed draw.
+    pub fn accumulate(&mut self, first: bool, weight: f32) -> Result<(), JsValue> {
+        if first {
+            self.shutter = Shutter::default();
+        }
+        let tap = self.take_canvas()?;
+        self.shutter.accumulate(tap, first, weight).map_err(error)
+    }
+
+    /// Resolve the normalized exposure. Call finish() or finish_linear()
+    /// next, without beginning another canvas.
+    pub fn resolve(&mut self) -> Result<(), JsValue> {
+        if self.stack.is_some() {
+            return Err("Accumulate the current canvas before resolving.".into());
+        }
+        self.shutter.resolve().map_err(error)
     }
     pub fn generate(&mut self, index: usize, json: &str) -> Result<(), JsValue> {
         self.submit(index, json, None).map_err(error)

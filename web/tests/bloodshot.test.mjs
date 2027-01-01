@@ -113,7 +113,7 @@ function compositionFrames(shot) {
   const length = shot.end - shot.start;
   const mapping = new PlateClock(shot.plate_clock, length);
   const clock = FrameRate.from(shot.plate_rate);
-  return Array.from({ length }, (_, i) => Math.round(mapping.sample(i, clock, 0) * clock.fps));
+  return Array.from({ length }, (_, i) => PlateClock.frameAt(mapping.time(i), clock));
 }
 
 test("motion.json resolves each child once, retaining local filenames, shot identities and clocks", async () => {
@@ -219,6 +219,52 @@ const link = (parent, child, assets = {}) =>
       return { manifest: async () => child, ...assets };
     },
   });
+
+test("independent v1 parent and child shutters survive portable and native export", async () => {
+  const parent = { ...parentEdit(), shutter_samples: 8, shutter_deg: 144 };
+  const child = {
+    ...childEdit(),
+    shutter_samples: 16,
+    shutter_deg: 360,
+    groups: { stabilizer: { shutter: false, transform: { tx: 2 } } },
+  };
+  child.clips[0].parent = "stabilizer";
+  const project = await read(parent, [
+    { name: "unit.json", size: 4096, text: async () => JSON.stringify(child) },
+  ]);
+  for (const { sequence } of [project, await pack(project)]) {
+    const doc = exportFilm(sequence);
+    assert.equal(doc.shutter_samples, parent.shutter_samples);
+    assert.equal(doc.shutter_deg, parent.shutter_deg);
+    assert.equal(doc.compositions.unit.shutter_samples, child.shutter_samples);
+    assert.equal(doc.compositions.unit.shutter_deg, child.shutter_deg);
+    assert.deepEqual(doc.compositions.unit.groups, child.groups);
+    assert.equal(doc.compositions.unit.tracks[0][0].parent, "stabilizer");
+  }
+});
+
+test("v1 requires complete integer shutter pairs and only allows group overrides", async () => {
+  for (const invalid of [
+    { shutter_samples: 1 },
+    { shutter_deg: 0 },
+    { shutter_samples: null, shutter_deg: null },
+    { shutter_samples: 0, shutter_deg: 180 },
+    { shutter_samples: 17, shutter_deg: 180 },
+    { shutter_samples: 2.5, shutter_deg: 180 },
+    { shutter_samples: 8, shutter_deg: -1 },
+    { shutter_samples: 8, shutter_deg: 361 },
+    { shutter_samples: 8, shutter_deg: 90.5 },
+  ]) {
+    await assert.rejects(link({ ...parentEdit(), ...invalid }, childEdit()), /shutter/i);
+    await assert.rejects(
+      link(parentEdit(), { ...childEdit(), ...invalid }),
+      /Media unit.*shutter/i,
+    );
+  }
+  const parent = parentEdit();
+  parent.clips[0].shutter = false;
+  await assert.rejects(link(parent, childEdit()), /shutter/);
+});
 
 test("composition clips sample independent rational clocks through forward, reverse and frozen cuts", async () => {
   const { film } = await link(parentEdit(), childEdit());

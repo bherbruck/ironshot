@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "size": [48, 24],
+  "rate": "24",
+  "shutter_samples": 5,
+  "shutter_deg": 360,
+  "media": {
+    "red": {
+      "type": "solid",
+      "color": "#FF0000"
+    },
+    "green": {
+      "type": "solid",
+      "color": "#00FF0080"
+    },
+    "blue": {
+      "type": "solid",
+      "color": "#0000FF"
+    }
+  },
+  "clips": [
+    {
+      "id": "first",
+      "src": "red",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 2
+    },
+    {
+      "id": "second",
+      "src": "green",
+      "track": 0,
+      "at": 2,
+      "in": 0,
+      "duration": 2,
+      "rect": [0, 0, 24, 24],
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 0,
+            "ease": "hold"
+          },
+          {
+            "at": 1,
+            "value": 24
+          }
+        ]
+      }
+    },
+    {
+      "id": "last",
+      "src": "blue",
+      "track": 0,
+      "at": 5,
+      "in": 0,
+      "duration": 1
+    }
+  ]
+}

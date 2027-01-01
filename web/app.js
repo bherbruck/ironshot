@@ -84,7 +84,7 @@
   let playbackEdge = 768;
   function sequenceJob(frame, width, height, limit = 0, flatten = false, plan) {
     return compositor.job(
-      plan ?? editor.sequence.sample(frame),
+      plan ?? FilmGraphics.plan(editor.sequence, frame, timeline.playing && !busy),
       width,
       height,
       active === "gpu" ? device : null,
@@ -123,6 +123,7 @@
               editor.sequence,
               timeline.frame,
               () => ticket === revision,
+              timeline.playing,
             )
           : undefined;
       if (ticket !== revision) return;
@@ -960,13 +961,16 @@
       throw error;
     }
   }
-  function openStudy(linked) {
+  function openStudy(study) {
     const asset = (name, data, type) =>
       new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], name, { type });
-    if (linked) {
+    if (study !== "titles") {
       const source = "__MOTION_FILES__";
-      const files = source.map((args) => asset(...args));
-      return openProject(files[0], files, { marker: "fan", shot: "card3" });
+      const blur = study === "shutter";
+      const files = source
+        .filter(([name]) => name !== (blur ? "motion.json" : "shutter.json"))
+        .map((args) => asset(...args));
+      return openProject(files[0], files, blur ? { marker: "swipe", shot: "card1" } : { marker: "fan", shot: "card3" });
     }
     const film = asset("coating.json", "__TITLE_EDIT__", "application/json");
     return openProject(film, [film, asset("coated.webm", "__TITLE_PLATE__", "video/webm")], {
@@ -1439,8 +1443,9 @@
     setup("bearing");
     backend.disabled = true;
     $("open").onclick = () => $("file").click();
-    $("sampleFilm").onclick = () => openStudy(false);
-    $("sampleMotion").onclick = () => openStudy(true);
+    $("sampleFilm").onclick = () => openStudy("titles");
+    $("sampleMotion").onclick = () => openStudy("motion");
+    $("sampleShutter").onclick = () => openStudy("shutter");
     $("file").onchange = (event) => openFiles(event.target.files);
     for (const [button, input] of [
       ["openFilm", "filmFiles"],
@@ -1770,7 +1775,7 @@
     backend.disabled = false;
     if (["#coupling", "#coated"].includes(location.hash)) openCoupling(location.hash.slice(1));
     draw();
-    if (["#titles", "#motion"].includes(location.hash)) await openStudy(location.hash === "#motion");
+    if (["#titles", "#motion", "#shutter"].includes(location.hash)) await openStudy(location.hash.slice(1));
     loading.hidden = true;
     document.body.dataset.ready = "true";
   } catch (error) {

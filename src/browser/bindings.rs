@@ -6,6 +6,27 @@ use crate::{Camera, Frame, Rasterizer};
 use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::{HtmlCanvasElement, ImageData};
 
+/// Absolute fractional positions of the box shutter taps, in frame order.
+/// Average all taps in linear light, including repeated timestamps at zero.
+#[wasm_bindgen]
+pub fn shutter_frames(
+    frame: u32,
+    n: u32,
+    d: u32,
+    samples: u8,
+    degrees: u16,
+) -> Result<Vec<f64>, JsValue> {
+    use crate::animation::{FrameRate, Shutter, ShutterKernel};
+
+    let rate = FrameRate::new(n, d).map_err(|e| e.to_string())?;
+    let shutter = Shutter::new(samples, degrees, ShutterKernel::Box).map_err(|e| e.to_string())?;
+    let frame = u64::from(frame);
+    Ok(shutter
+        .samples(rate, frame)
+        .map(|(time, _)| rate.sample_frame(frame, time))
+        .collect())
+}
+
 /// Encode straight RGBA before a canvas premultiplies it in eight bits.
 /// At low coverage that round trip can discard most of a channel's precision.
 pub(crate) fn still_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, JsValue> {

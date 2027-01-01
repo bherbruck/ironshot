@@ -419,6 +419,7 @@ class ViewerProject {
     const children = sequence.meta.compositions;
     const resources = [];
     const metadata = (meta) => {
+      ShotSequence.shutter(meta);
       const film = { ...meta };
       if (film.resources) {
         film.resources = film.resources.map(({ name, bytes }) => {

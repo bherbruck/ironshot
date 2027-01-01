@@ -332,14 +332,14 @@ class PlateClock {
   }
 
   time(frame) {
-    // Editor speeds move in quarter-frame increments. Native timestamps
-    // truncate once to nanoseconds, independent of the target sample rate.
-    const position = 4n * this.first * this.divisor + BigInt(4 * frame) * this.step;
+    // A shutter tap need not be on a quarter frame. One billion units per
+    // frame preserves integer clocks and editor rates exactly and resolves
+    // sub-nanosecond steps at every supported playback rate above 1 fps.
+    const position =
+      1000000000n * this.first * this.divisor + BigInt(Math.round(frame * 1e9)) * this.step;
     if (position < 0n)
       throw Error("The reverse plate clock reaches before the start of the video.");
-    return (
-      (position * 1000000000n * BigInt(this.clock.d)) / (4n * this.divisor * BigInt(this.clock.n))
-    );
+    return (position * BigInt(this.clock.d)) / (this.divisor * BigInt(this.clock.n));
   }
 
   static frameAt(ns, rate) {
@@ -378,6 +378,9 @@ class PlateClock {
 }
 
 class PlateClip {
+  #offsetNs;
+  #durationNs;
+
   // Keep authored layer controls independent of the asset and of the
   // editor's timing fields. The native renderer validates individual effects,
   // generator kinds, curve ranges, group references and matte routing.
@@ -527,6 +530,8 @@ class PlateClip {
         plate_clock ?? { first: 0, speed: [1, 1], rate: [this.clock.n, this.clock.d] },
         length,
       );
+    this.#offsetNs = BigInt(Math.round(offset * 1e9));
+    this.#durationNs = this.clock.ticks(length, 1e9, "floor");
     if (asset.composition && plate_clock) this.validate({ first: 0, last: length - 1 });
   }
 
@@ -538,7 +543,7 @@ class PlateClip {
       // The child ends at its first excluded timestamp. Leave one additional
       // nanosecond for the native unclocked-plate rounding allowance.
       const end = this.plateClock.ticks(this.asset.sequence.length, 1e9, "floor");
-      const last = BigInt(end - Math.round(offset * 1e9) - 2);
+      const last = BigInt(end) - this.#offsetNs - 2n;
       return Math.max(0, Math.min(71999, PlateClock.frameAt(last, this.clock)));
     }
     return Math.max(
@@ -547,32 +552,47 @@ class PlateClip {
     );
   }
 
-  compositionFrame(frame) {
-    const { offset, length, plate_clock, plate_keys } = this.settings;
-    if (plate_clock) return PlateClock.frameAt(this.sampler.time(frame), this.plateClock);
-    // Native unclocked plates allow one nanosecond for timeline truncation.
-    // A normalized remap may name the exclusive end. Keep it inside the clip.
-    let ns;
-    if (this.sampler) ns = this.sampler.time(frame) + 1n;
-    else {
-      const value = this.timeline.phase(frame);
-      const end = this.clock.ticks(length, 1e9, "floor");
-      const t = Math.round(value * (plate_keys ? 1e9 : end)) + 1;
-      ns = BigInt(plate_keys ? t : Math.min(t, end - 2));
+  #pictureIndex(frame) {
+    const { length, plate_clock, plate_keys } = this.settings;
+    // ShotSequence supplies the center position for a native plate_clock.
+    // Its exact rational source time is independent of the shutter tap.
+    if (plate_clock)
+      return PlateClock.frameAt(this.sampler.time(frame) + this.#offsetNs, this.plateClock);
+
+    frame = Math.max(0, frame);
+    // Native unclocked plates tolerate one nanosecond of truncation. A
+    // normalized key may name the exclusive end, while plate_keys name
+    // arbitrary seconds in the source, even beyond the output duration.
+    let ns = this.sampler
+      ? this.sampler.time(frame)
+      : BigInt(Math.round(this.timeline.phase(frame) * (plate_keys ? 1e9 : this.#durationNs)));
+    ns += 1n;
+    if (!plate_keys && (this.timeline.keys.length || frame < length)) {
+      const end = BigInt(this.#durationNs - 2);
+      if (ns > end) ns = end;
     }
-    return PlateClock.frameAt(ns + BigInt(Math.round(offset * 1e9)), this.plateClock);
+    const index = PlateClock.frameAt(ns + this.#offsetNs, this.plateClock);
+    if (
+      Number.isInteger(frame) ||
+      !Number.isFinite(this.asset.duration) ||
+      this.plateClock.seconds(index) < this.asset.duration
+    )
+      return index;
+    // A source may end between two timeline frames. Let the final tap
+    // advance through faster pictures but never request a missing picture.
+    // Keep integral samples strict so validation still catches bad trims.
+    const count = this.asset.sequence?.length ?? this.asset.frames?.length;
+    if (count) return count - 1;
+    const end = BigInt(Math.floor(this.asset.duration * 1e9));
+    return Math.max(0, PlateClock.frameAt(end - 1n, this.plateClock));
+  }
+
+  compositionFrame(frame) {
+    return this.#pictureIndex(frame);
   }
 
   frameTime(frame) {
-    if (!this.asset.video) return 0;
-    if (this.asset.composition) return this.plateClock.seconds(this.compositionFrame(frame));
-    const { plate_keys, offset, length } = this.settings;
-    if (this.sampler) return this.sampler.sample(frame, this.plateClock, offset);
-    const duration = this.clock.seconds(length);
-    const local = plate_keys
-      ? this.timeline.phase(frame)
-      : Math.min(duration - 2e-9, this.timeline.phase(frame) * duration);
-    return this.plateClock.seconds(Math.floor((offset + local + 1e-9) * this.plateClock.fps));
+    return this.asset.video ? this.plateClock.seconds(this.#pictureIndex(frame)) : 0;
   }
 
   validate(shot) {
@@ -703,6 +723,7 @@ class PlatePool {
     const current = () => epoch === this.#epoch && active();
     const task = this.#pending.then(async () => {
       if (!current()) return;
+      this.#checkExposure(plan);
       if (this.#children.size || plan.meta?.compositions) {
         await this.#resolveChildren(plan, current);
         if (!current()) return;
@@ -712,6 +733,40 @@ class PlatePool {
     });
     this.#pending = task.catch(() => {});
     return task;
+  }
+
+  // An unlocked shutter can cross a cut or need several pictures of the
+  // same movie. Check the union before allocating any of its planes.
+  #checkExposure(plan) {
+    if (!plan.taps) return;
+    const pictures = new Map();
+    let bytes = 0;
+    for (const {
+      shot: { plate },
+      frame,
+    } of plan.layers) {
+      if (!plate) continue;
+      const { asset, settings } = plate;
+      const key =
+        asset.composition != null
+          ? plate.compositionFrame(frame)
+          : asset.frames
+            ? Math.round(plate.frameTime(frame) * plate.plateClock.fps)
+            : asset.video
+              ? plate.frameTime(frame)
+              : 0;
+      const source = asset.frames?.[key] ?? asset;
+      const sample = source.linear ? (settings.exr_pass ?? asset.defaultPass) : key;
+      if (!pictures.has(source)) pictures.set(source, new Set());
+      const seen = pictures.get(source);
+      if (seen.has(sample)) continue;
+      seen.add(sample);
+      bytes += source.width * source.height * (source.linear || asset.composition != null ? 16 : 4);
+      if (bytes > 128 << 20)
+        throw Error(
+          "Shutter pictures exceed 128 MiB. Reduce source dimensions or shutter samples.",
+        );
+    }
   }
 
   // A child clock can hold a picture across parent frames. A split screen
@@ -738,20 +793,26 @@ class PlatePool {
       const plate = layer.shot.plate;
       if (plate?.asset.composition == null) continue;
       const { sequence } = plate.asset;
-      const index = plate.compositionFrame(layer.frame);
+      const frame = plate.compositionFrame(layer.frame);
+      // A playback proxy must never stand in for the child's full exposure.
+      const index =
+        plan.preview && sequence.meta.shutter_samples > 1 && sequence.meta.shutter_deg > 0
+          ? "preview:" + frame
+          : frame;
       if (!wanted.has(sequence)) wanted.set(sequence, new Map());
       const times = wanted.get(sequence);
-      if (!times.has(index)) times.set(index, []);
-      times.get(index).push(layer);
+      if (!times.has(index)) times.set(index, { frame, layers: [] });
+      times.get(index).layers.push(layer);
     }
     this.#prune(wanted);
     for (const [sequence, times] of wanted) {
       if (!this.#children.has(sequence))
         this.#children.set(sequence, { graphics: new FilmGraphics(sequence), frames: new Map() });
       const { graphics, frames } = this.#children.get(sequence);
-      for (const [index, layers] of times) {
+      for (const [index, { frame, layers }] of times) {
         if (!frames.has(index)) {
-          const child = sequence.sample(index);
+          const child = FilmGraphics.plan(sequence, frame, plan.preview);
+          this.#checkExposure(child);
           // Finish this canvas before the next seek can recycle its source
           // planes. Only the linear result has to survive the parent draw.
           await this.#decode(child, current);
@@ -786,6 +847,7 @@ class PlatePool {
       plane.free();
       this.#linear.delete(decode);
     }
+    const pictures = new Map();
     for (const layer of plan.layers) {
       const plate = layer.shot.plate;
       if (!plate || plate.asset.composition != null) continue;
@@ -795,7 +857,11 @@ class PlatePool {
         layer.media = this.#linear.get(layer.decode);
         continue;
       }
-      layer.media = await this.#frame(layer.source, layer.source.video ? layer.time : 0, current);
+      const time = layer.source.video ? layer.time : 0;
+      if (!pictures.has(layer.source)) pictures.set(layer.source, new Map());
+      const samples = pictures.get(layer.source);
+      if (!samples.has(time)) samples.set(time, await this.#frame(layer.source, time, current));
+      layer.media = samples.get(time);
     }
   }
 

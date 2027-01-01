@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "size": [64, 48],
+  "rate": "30000/1001",
+  "shutter_samples": 4,
+  "shutter_deg": 270,
+  "media": {
+    "tile": {
+      "type": "comp",
+      "path": "child.json"
+    }
+  },
+  "clips": [
+    {
+      "id": "moving",
+      "src": "tile",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 8,
+      "rect": [0, 0, 32, 24],
+      "transform": {
+        "ty": [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 7,
+            "value": 21
+          }
+        ]
+      }
+    },
+    {
+      "id": "reverse",
+      "src": "tile",
+      "track": 1,
+      "at": 0,
+      "in": 7,
+      "duration": 8,
+      "rect": [32, 12, 32, 24],
+      "speed": "-1",
+      "audio": false
+    }
+  ]
+}

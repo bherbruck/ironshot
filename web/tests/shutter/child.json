@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "size": [32, 24],
+  "rate": "24000/1001",
+  "shutter_samples": 3,
+  "shutter_deg": 360,
+  "media": {
+    "dot": {
+      "type": "solid",
+      "color": "#00FF8080"
+    }
+  },
+  "clips": [
+    {
+      "id": "move",
+      "src": "dot",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 6,
+      "rect": [2, 2, 6, 8],
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 0
+          },
+          {
+            "at": 5,
+            "value": 20
+          }
+        ],
+        "ty": [
+          {
+            "at": 0,
+            "value": 0,
+            "ease": "hold"
+          },
+          {
+            "at": 3,
+            "value": 10
+          }
+        ]
+      }
+    }
+  ]
+}
