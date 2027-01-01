@@ -110,6 +110,49 @@ fn mirrored_and_moving_instances_preserve_picks_and_mesh_shadows() {
     assert!(frame.ids().iter().all(|&id| id == 0));
 }
 
+#[test]
+#[ignore = "requires a GPU"]
+fn glass_over_large_floor_does_not_self_shadow() {
+    use crate::product::{Rig, ground};
+
+    let mut query = GpuPathTracer::headless_with_ray_query(32, 8).unwrap();
+    if !query.uses_ray_query() {
+        return;
+    }
+    let mut software = portable(&query);
+    let mut scene = Scene::default();
+    scene.push(Instance::new(
+        geometry::sphere(0.5, 64, 32).unwrap(),
+        Material::glass(),
+    ));
+    let (lo, hi) = scene.bounds().unwrap();
+    let mut camera = Camera::fit(lo, hi, 16. / 9.).orbit(0., 19f32.to_radians());
+    camera.projection = camera.projection.zoomed(1.57);
+    Rig::Softbox.apply(&mut scene);
+    ground(
+        &mut scene,
+        Material {
+            roughness: 0.75,
+            ..Material::srgb([86, 91, 101])
+        },
+    )
+    .unwrap();
+    let mut a = Frame::new(160, 90).unwrap();
+    a.enable_linear();
+    let mut b = a.clone();
+    query.render_frame(&scene, &camera, &mut a).unwrap();
+    software.render_frame(&scene, &camera, &mut b).unwrap();
+    let pixels = a.linear().unwrap();
+    let mae = pixels
+        .iter()
+        .zip(b.linear().unwrap())
+        .map(|(x, y)| (*x - *y).abs().element_sum())
+        .sum::<f32>()
+        / (3 * pixels.len()) as f32;
+    eprintln!("Glass over ground, linear RGB MAE {mae:.7}");
+    assert!(mae < 0.0005);
+}
+
 fn assembly() -> (Scene, Camera) {
     let mut scene = Scene::default();
     let sphere = Arc::new(geometry::sphere(0.46, 192, 96).unwrap());

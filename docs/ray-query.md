@@ -40,13 +40,20 @@ cargo test --release --locked --lib --no-default-features --features gpu gpu::tr
 
 The [test](../src/gpu/trace/tests/hardware.rs) renders 15 instances of one smooth sphere mesh and a ground plane, totaling 547,212 triangles. Materials include steel and refractive glass. Both tracers share a device, render 384 × 216 pixels with eight samples per pixel and four bounces, and read back each frame. The test warms each pipeline, then alternates five independent frames per traversal. Timings exclude initialization and the first geometry build.
 
-Two runs on an RTX 4090 using Vulkan produced the following median frame times for this scene.
+An RTX 4090 using Vulkan produced the following median frame times for this scene. The two earlier runs used the distance-only origin offset.
 
 | Run | Compute BVH | Ray queries | Speedup |
 | --- | ---: | ---: | ---: |
-| Hardware tests alone | 35.54 ms | 11.40 ms | 3.12× |
-| Full GPU path tracing suite | 39.29 ms | 13.84 ms | 2.84× |
+| Edge-aware origin offset, driver 621.01 | 36.23 ms | 11.60 ms | 3.12× |
+| Earlier hardware tests alone | 35.54 ms | 11.40 ms | 3.12× |
+| Earlier full GPU path tracing suite | 39.29 ms | 13.84 ms | 2.84× |
 
-Both runs had a mean absolute RGB difference of 0.0086 on an 8-bit scale. One of 82,944 pixels differed in its object ID, face label or normalized depth beyond a 0.00002 depth tolerance. Edge hits can round differently between traversal methods. Keep the same traversal when comparing frame hashes.
+The mean absolute RGB difference was 0.0011 on an 8-bit scale, down from 0.0086 on the earlier runs. One of 82,944 pixels differed in its object ID, face label or normalized depth beyond a 0.00002 depth tolerance. Edge hits can round differently between traversal methods. Keep the same traversal when comparing frame hashes.
+
+## Short rays near large surfaces
+
+A short path from a glass surface to a very large floor can hit the floor twice because the hardware intersection rounds slightly behind the surface. This produces dark patches in transmission. For ray queries the renderer takes the larger of its usual origin offset and 1.8 × 10⁻⁷ times the largest absolute component of the triangle’s two world-space edge vectors. This is an empirical margin. Closely spaced details below that scale can still be missed.
+
+The glass regression test renders a refractive sphere above two floor triangles at 160 × 90, 32 samples per pixel and eight bounces. It compares linear RGB before display mapping, using both traversal methods on the same device. On the same RTX 4090 the mean absolute difference dropped from 0.0016123 to 0.0000008. The test requires less than 0.0005. This compares traversal implementations, independent of the [Cycles reference shots](cycles.md).
 
 The suite also checks moving and mirrored instances, shared mesh reuse, degenerate triangles, emissive mesh shadows and [nested dispersive glass](dispersion.md). In the prism test, the measured color centroids agreed with numerical integration of Snell's law to within 0.04 pixels on both paths.

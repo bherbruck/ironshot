@@ -100,7 +100,8 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         }
         transmission *= 1.-m.albedo.w;
         let p = ray.o + ray.d * hit.t;
-        let bias = max(peak(abs(p))+hit.t,0.001)*0.000001;
+        let distance_bias = max(peak(abs(p))+hit.t,0.001)*0.000001;
+        let bias = max(distance_bias, peak(max(abs(tri.e),abs(tri.f)))*EDGE_BIAS);
         let origin = p + geo * bias;
         if peak(m.emission.rgb)>0. {
             // A phase sample competes only with the mesh proposal. For a

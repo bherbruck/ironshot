@@ -1,4 +1,5 @@
 @group(0) @binding(3) var<storage, read> nodes: array<Node>;
+const EDGE_BIAS = 0.;
 
 // A mesh-light endpoint is part of the BVH. Ignore exactly that triangle
 // instead of shortening the shadow segment and losing close occluders.

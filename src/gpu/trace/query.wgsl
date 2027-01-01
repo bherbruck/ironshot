@@ -1,4 +1,7 @@
 enable wgpu_ray_query;
+// Intersections on large triangles can round behind the surface even
+// when the incoming ray is short. Allow for error at the edge scale.
+const EDGE_BIAS = 1.8e-7;
 @group(0) @binding(3) var acceleration: acceleration_structure;
 
 // The BLAS references immutable object-space mesh indices. The TLAS

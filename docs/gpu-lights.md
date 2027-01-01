@@ -28,6 +28,8 @@ The same table gives the probability of hitting a lamp by following a scattered 
 
 The distribution is rebuilt with the world-space acceleration structure. Moving the camera alone reuses it. Each cell uses eight bytes in an integer texture so the compute stage stays within WebGPU's eight portable storage buffer bindings. Large meshes automatically use fewer cells per triangle. The table supports up to 8,388,608 cells, subject to device limits.
 
+Inside homogeneous scattering glass, each volume event also samples the mesh distribution. The shader combines phase-function and lamp samples with multiple importance sampling and attenuates the shadow ray through the medium. A test places a small off-axis lamp inside a slab. At 128 samples per pixel, the mean linear signal must agree with the single-scattering integral within 2% for both isotropic and forward scattering.
+
 ## Check convergence
 
 The [GPU image test](../src/gpu/trace/tests/emitters.rs) uses a steel sphere, a matte ground plane and two colored triangular sources. It compares an eight-sample render with mesh sampling against an eight-sample render that follows scattered rays alone. Both are compared with the same 256-sample reference, without denoising.
