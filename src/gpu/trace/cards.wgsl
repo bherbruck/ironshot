@@ -30,7 +30,9 @@ fn cards(ray:Ray,far:f32,pdf:f32,absorption:vec3f)->vec3f {
         let half_area=0.5*dot(area,area);
         if abs(dot(cross(offset,light.v.xyz),area))>half_area ||
            abs(dot(cross(light.u.xyz,offset),area))>half_area {continue;}
-        let light_pdf=t*t/projected;
+        var pdf_distance=t;
+        // @fiber pdf_distance+=fiber_travel;
+        let light_pdf=pdf_distance*pdf_distance/projected;
         let weight=select(1.,mis(pdf,light_pdf),pdf>0.);
         let value=light.radiance.rgb * weight * exp(-absorption*t);
         sum+=value;
@@ -47,6 +49,7 @@ struct Surface {
 }
 
 fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32,skip:u32)->vec3f {
+    // @fiber if m.medium.x<0. {return fiber_transfer(s,l,t,pdf,skip);}
     let local=transpose(b.basis)*l;
     let front=dot(s.geo,l);
     var e:Evaluation;

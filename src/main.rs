@@ -100,7 +100,7 @@ struct Args {
     /// Camera samples per shutter tap for native object mattes (default 8).
     #[arg(long, requires="multilayer",value_parser=clap::value_parser!(u32).range(1..=64))]
     matte_samples: Option<u32>,
-    /// A GLB, glTF, OBJ, STL or BLEND file. Omit for the bearing.
+    /// A GLB, glTF, OBJ, STL, STEP (requires cadquery-ocp) or BLEND file. Omit for the bearing.
     input: Option<PathBuf>,
     /// Render an edit with layered shots and frame-accurate transitions from JSON.
     #[arg(long,conflicts_with_all=["input","bake_motion","frames","temporal","shadow_catcher"])]
@@ -134,7 +134,7 @@ struct Args {
     width: u32,
     #[arg(long, default_value_t = 540)]
     height: u32,
-    /// Bake rigid part animation into GLB or BLEND output (bearing or --clip).
+    /// Bake rigid animation or a static model's camera orbit into GLB or BLEND.
     #[arg(long, conflicts_with = "at")]
     bake_motion: bool,
     /// Frames in one complete loop.
@@ -148,9 +148,18 @@ struct Args {
     /// Encode an MP4 with HEVC instead of H.264 (requires FFmpeg with libx265).
     #[arg(long)]
     hevc: bool,
-    /// Convert a Z-up source model into the renderer's Y-up frame.
+    /// Convert a Z-up source model into the renderer's Y-up frame. Automatic for STEP.
     #[arg(long, requires = "input")]
     z_up: bool,
+    /// STEP tessellation chordal deflection in millimetres (default 0.1).
+    #[arg(long, requires = "input", value_name = "MM")]
+    step_deflection: Option<f64>,
+    /// STEP tessellation angular deflection in degrees (default about 20).
+    #[arg(long, requires = "input", value_name = "DEGREES")]
+    step_angle: Option<f64>,
+    /// Treat STEP coordinates as Y-up instead of the default Z-up.
+    #[arg(long, requires = "input", conflicts_with = "z_up")]
+    step_y_up: bool,
     /// Use a glTF animation clip (zero-based) instead of a turntable.
     #[arg(long, requires = "input", conflicts_with = "z_up")]
     clip: Option<usize>,
@@ -526,7 +535,43 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
     let mut authored = None;
     let mut rig = None;
     let mut has_lighting = false;
+    let step = args
+        .input
+        .as_deref()
+        .and_then(std::path::Path::extension)
+        .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
+    ensure!(
+        step || (args.step_angle.is_none() && args.step_deflection.is_none() && !args.step_y_up),
+        "STEP options require a .step or .stp input"
+    );
     let (mut scene, mut motion) = match (&args.input, args.clip) {
+        (Some(path), _) if step => {
+            ensure!(
+                args.clip.is_none()
+                    && args.gltf_scene.is_none()
+                    && args.gltf_camera.is_none()
+                    && args.gltf_variant.is_none()
+                    && !args.keep_variants,
+                "STEP input does not contain glTF cameras, scenes, variants or clips"
+            );
+            let mut options = import::step::StepOptions::default();
+            if let Some(mm) = args.step_deflection {
+                options.linear_deflection_mm = mm;
+            }
+            if let Some(angle) = args.step_angle {
+                options.angular_deflection_rad = angle.to_radians();
+            }
+            if args.step_y_up {
+                options.space.up = ironshot::cad::UpAxis::Y;
+            }
+            (
+                options
+                    .load(path)
+                    .with_context(|| format!("opening {}", path.display()))?
+                    .scene,
+                None,
+            )
+        }
         (Some(path), clip)
             if args.gltf_scene.is_some()
                 || args.keep_variants
@@ -604,7 +649,7 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
         }
     }
     for part in &mut scene.instances {
-        if args.z_up {
+        if args.z_up && !step {
             part.transform = ironshot::cad::UpAxis::Z.matrix() * part.transform;
         }
         if let Some(finish) = args.material {
@@ -934,9 +979,10 @@ fn main() -> Result<()> {
             "scene export does not support --bench, --hevc or --shadow-catcher"
         );
         if args.bake_motion {
+            let orbit = args.input.is_some() && motion.is_none();
             ensure!(
-                args.input.is_none() || motion.is_some(),
-                "choose a glTF --clip to export part motion"
+                !orbit || args.frames >= 3,
+                "a camera orbit needs at least three frames"
             );
             ensure!(
                 args.frames >= 2
@@ -944,6 +990,20 @@ fn main() -> Result<()> {
                 "use at least two frames and at most eight million part poses"
             );
             let camera = pose(&mut scene, Duration::ZERO)?;
+            if orbit {
+                let rig = rig.get_or_insert_with(|| VariantRig {
+                    variants: Vec::new(),
+                    cameras: Vec::new(),
+                });
+                rig.cameras.insert(
+                    0,
+                    import::GltfCamera {
+                        camera,
+                        aspect_ratio: Some(frame.aspect()),
+                        name: Some("Ironshot orbit".into()),
+                    },
+                );
+            }
             let mut clip = if let Some(rig) = &mut rig {
                 rig.sample(motion.as_ref(), 0.)?;
                 ironshot::export::TransformClip::new_with_cameras(&scene, &rig.cameras, args.fps)?
@@ -954,6 +1014,11 @@ fn main() -> Result<()> {
                 let t = i as f32 / args.frames as f32;
                 if let Some(motion) = &motion {
                     motion.try_pose(&mut scene, t * motion.duration())?;
+                } else if orbit {
+                    // Write a duplicate of the first key to close the loop exactly.
+                    if let Some(rig) = &mut rig {
+                        rig.cameras[0].camera = camera.orbit(TAU * t.fract(), 0.);
+                    }
                 } else {
                     // Keep the half-turn of the cage instead of jumping to
                     // the equivalent permutation of parts at the loop seam.

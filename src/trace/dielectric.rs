@@ -54,32 +54,18 @@ impl Media {
         }
     }
 
-    /// Invert the Henyey–Greenstein CDF about the incident direction.
-    /// The phase function cancels its sampling density exactly.
-    pub fn scatter(&self, forward: Vec3, uv: Vec2) -> Vec3 {
-        let g = self.current.map_or(0.0, |m| f64::from(m.phase_g));
-        let u = f64::from(uv.x);
-        let cos = if g.abs() < 1e-6 {
-            2.0 * u - 1.0
-        } else {
-            let ratio = (1.0 - g * g) / (1.0 - g + 2.0 * g * u);
-            (1.0 + g * g - ratio * ratio) / (2.0 * g)
-        }
-        .clamp(-1.0, 1.0) as f32;
-        let ring = Vec2::from_angle(std::f32::consts::TAU * uv.y) * (1.0 - cos * cos).sqrt();
-        let (x, y) = forward.any_orthonormal_pair();
-        forward * cos + x * ring.x + y * ring.y
+    pub fn phase(&self) -> super::Phase {
+        self.current.map_or(super::Phase::Isotropic, |m| {
+            super::Phase::HenyeyGreenstein(m.phase_g)
+        })
     }
 
-    /// Henyey–Greenstein density per steradian. Keep the denominator
-    /// positive and well conditioned near either pole for strongly
-    /// forward or backward scattering.
-    pub fn phase_pdf(&self, cosine: f32) -> f32 {
-        let g = self.current.map_or(0.0, |m| m.phase_g);
-        let axis = if g < 0.0 { -cosine } else { cosine };
-        let g = g.abs();
-        let d = (1.0 - g).powi(2) + 2.0 * g * (1.0 - axis.clamp(-1.0, 1.0));
-        (1.0 - g) * (1.0 + g) / (4.0 * std::f32::consts::PI * d * d.sqrt())
+    pub fn scatter(&self, forward: Vec3, uv: Vec2) -> Vec3 {
+        self.phase().sample(forward, uv)
+    }
+
+    pub fn absorption(&self) -> Vec3 {
+        self.current.map_or(Vec3::ZERO, |m| m.absorption)
     }
 
     pub fn attenuation(&self, distance: f32) -> Vec3 {

@@ -81,8 +81,11 @@ try {
     Object.defineProperty(window, "VideoEncoder", { value: undefined });
     Object.defineProperty(navigator, "gpu", { value: undefined });
   });
-  await unsupported.goto(source);
+  await unsupported.goto(source + "#coupling");
   await unsupported.waitForSelector("body[data-ready=true]");
+  assert.equal(await unsupported.textContent("#parts"), "15 parts");
+  assert.equal(await unsupported.textContent("#gltfCamera option:checked"), "Assembly");
+  assert.equal(await unsupported.textContent("#duration"), "6.000 s");
   assert.equal(await unsupported.textContent("#webm"), "WebM unavailable");
   assert.ok(await unsupported.isDisabled("#webm"));
   assert.ok(await unsupported.isEnabled('#format option[value="gif"]'));
@@ -108,6 +111,11 @@ try {
     const mode = await active();
     console.log(fallback ? "WebGPU disabled" : "Auto", mode);
     if (fallback || process.env.REQUIRE_GPU) assert.equal(mode, fallback ? "cpu" : "gpu");
+    assert.equal(await page.textContent("#parts"), "56 parts");
+    await page.selectOption("#scene", "coupling");
+    assert.equal(await page.textContent("#parts"), "15 parts");
+    assert.equal(await page.inputValue("#gltfCamera"), "0");
+    await page.selectOption("#scene", "bearing");
     assert.equal(await page.textContent("#parts"), "56 parts");
     await page.click("#studio summary");
     if (mode === "cpu") assert.ok(await page.isDisabled("#quality"));

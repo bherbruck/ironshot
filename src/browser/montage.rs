@@ -3,7 +3,7 @@
 //! captures are already graded and need only the inverse display transfer.
 use crate::shading::{Lighting, ToneMap, srgb};
 use crate::{Camera, Frame, Rasterizer, Scene};
-use glam::{Vec3, Vec4};
+use glam::{Vec2, Vec3, Vec4};
 use std::sync::OnceLock;
 
 struct Transfer {
@@ -122,6 +122,88 @@ impl Mixer {
     pub fn begin(&mut self, width: u32, height: u32) -> Result<(), String> {
         self.grade = None;
         self.stack.begin(width, height)
+    }
+
+    pub fn grade(&mut self, name: &str) -> Result<(), String> {
+        self.grade = Some(Lighting {
+            tone_map: match name {
+                "agx" => ToneMap::AgX,
+                "clip" => ToneMap::Clip,
+                _ => return Err("Unknown plate display transform.".into()),
+            },
+            exposure: 0.,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    /// Decode the four neighboring source pixels before interpolation.
+    /// Filtering unassociated sRGB would darken edges and leak hidden RGB.
+    pub fn plate(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        fit: &str,
+        placement: &[f32],
+        operation: &str,
+    ) -> Result<(), String> {
+        let [cx, cy, scale, amount, opacity] = *placement else {
+            return Err("Expected center, scale, blend and opacity.".into());
+        };
+        let (pixels, tail) = rgba.as_chunks::<4>();
+        if self.stack.output.is_empty()
+            || !tail.is_empty()
+            || !(1..=8192).contains(&width)
+            || !pixels.len().is_multiple_of(width)
+            || !(1..=8192).contains(&(pixels.len() / width))
+            || pixels.len() > 33_554_432
+        {
+            return Err("Invalid plate dimensions.".into());
+        }
+        let w = self.stack.width;
+        let h = self.stack.output.len() / w;
+        let height = pixels.len() / width;
+        let output = Vec2::new(w as f32, h as f32);
+        let source = Vec2::new(width as f32, height as f32);
+        let ratio = output / source;
+        let extent = scale
+            * match fit {
+                "contain" => source * ratio.min_element(),
+                "cover" => source * ratio.max_element(),
+                "stretch" => output,
+                _ => return Err("Unknown plate fit.".into()),
+            };
+        let origin = output * Vec2::new(cx, cy) - 0.5 * extent;
+        if !extent.is_finite() || extent.min_element() <= 0. || !origin.is_finite() {
+            return Err("Invalid plate scale or position.".into());
+        }
+        static LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
+        let linear = LINEAR.get_or_init(|| std::array::from_fn(|i| srgb([i as u8; 3]).x));
+        let decode = |index: usize| {
+            let [r, g, b, a] = pixels[index];
+            Vec3::new(linear[r as usize], linear[g as usize], linear[b as usize]).extend(1.)
+                * (f32::from(a) / 255.)
+        };
+        self.stack.push(operation, amount, opacity, |i| {
+            let center = Vec2::new((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            let uv = (center - origin) / extent;
+            if uv.min_element() < 0. || uv.max_element() >= 1. {
+                return Vec4::ZERO;
+            }
+            let p = (uv * source - Vec2::splat(0.5)).clamp(Vec2::ZERO, source - Vec2::ONE);
+            let [x, y] = p.as_uvec2().to_array().map(|v| v as usize);
+            let f = p.fract();
+            let row = |j: usize| {
+                let i = j * width;
+                decode(i + x).lerp(decode(i + (x + 1).min(width - 1)), f.x)
+            };
+            let sample = row(y).lerp(row((y + 1).min(height - 1)), f.y);
+            if sample.w > 0. {
+                (sample.truncate() / sample.w).extend(sample.w)
+            } else {
+                Vec4::ZERO
+            }
+        })
     }
     pub fn render(
         &mut self,
@@ -277,6 +359,32 @@ pub fn blend_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plates_resample_linear_premultiplied_color_and_leave_margins_clear() {
+        let mut mix = Mixer::default();
+        let center = [0.5, 0.5, 1., 0., 1.];
+        let mut input = [255, 0, 0, 255, 0, 0, 255, 255];
+        mix.begin(1, 1).unwrap();
+        mix.grade("clip").unwrap();
+        mix.plate(&input, 2, "stretch", &center, "over").unwrap();
+        assert_eq!(mix.finish(false).unwrap(), [188, 0, 188, 255]);
+        input[7] = 0;
+        mix.begin(1, 3).unwrap();
+        mix.plate(&input, 2, "contain", &center, "over").unwrap();
+        assert_eq!(
+            mix.finish(false).unwrap(),
+            [0, 0, 0, 0, 255, 0, 0, 128, 0, 0, 0, 0]
+        );
+        mix.begin(2, 1).unwrap();
+        mix.plate(&input, 2, "cover", &[0.75, 0.5, 0.5, 0., 0.5], "over")
+            .unwrap();
+        assert_eq!(mix.finish(false).unwrap(), [0, 0, 0, 0, 255, 0, 0, 64]);
+        assert!(mix.plate(&input, 3, "cover", &center, "over").is_err());
+        assert!(mix.plate(&input, 2, "unknown", &center, "over").is_err());
+        assert!(mix.plate(&input, 2, "contain", &[0.; 5], "over").is_err());
+        assert!(mix.grade("bad").is_err());
+    }
 
     #[test]
     fn track_opacity_respects_coverage_and_an_empty_gap_stays_clear() {

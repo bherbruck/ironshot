@@ -1,4 +1,4 @@
-# Native Vulkan ray queries
+# Native hardware ray queries
 
 Enable the `gpu` feature and add `--ray-query` to a GPU path-traced render. The CLI prints whether the selected device uses hardware queries or falls back to the portable compute traversal.
 
@@ -6,7 +6,11 @@ Enable the `gpu` feature and add `--ray-query` to a GPU path-traced render. The 
 cargo run --release --locked --features gpu -- --gpu --trace 8 --bounces 4 --ray-query -o bearing.png
 ```
 
-The default stays on the existing compute BVH. Browsers always use that path. Native ray queries require the Vulkan backend and a device advertising wgpu 30's experimental ray query feature. Set `WGPU_BACKEND=vulkan` to select Vulkan explicitly on a system with multiple backends.
+Native ray queries require a device advertising wgpu 30’s experimental ray query feature and suitable acceleration structure limits. The default and browser paths use a compute BVH. A rejected query device request or initial query pipeline compilation falls back to compute. Check the CLI startup line or `uses_ray_query()` before recording measurements.
+
+Select Vulkan with `WGPU_BACKEND=vulkan`. On Windows, set `WGPU_BACKEND=dx12` and `WGPU_DX12_COMPILER=dxc` with the [DXC libraries on PATH](backends.md). The same capability check applies to Metal. Metal hardware has yet to be tested.
+
+An offline Naga 30.0.2 check generated all 32 ray-query compute variants for Metal Shading Language 3.2 and 4.0. This checks translation only. Apple's compiler and GPU execution still need testing.
 
 ## Embedded rendering
 
@@ -15,7 +19,7 @@ use ironshot::gpu::{GpuError, trace::GpuPathTracer};
 
 fn viewport() -> Result<GpuPathTracer, GpuError> {
     let tracer = GpuPathTracer::headless_with_ray_query(4, 4)?;
-    println!("Vulkan ray queries enabled = {}", tracer.uses_ray_query());
+    println!("Native ray queries enabled = {}", tracer.uses_ray_query());
     Ok(tracer)
 }
 ```
@@ -39,6 +43,8 @@ cargo test --release --locked --lib --no-default-features --features gpu gpu::tr
 ```
 
 The [test](../src/gpu/trace/tests/hardware.rs) renders 15 instances of one smooth sphere mesh and a ground plane, totaling 547,212 triangles. Materials include steel and refractive glass. Both tracers share a device, render 384 × 216 pixels with eight samples per pixel and four bounces, and read back each frame. The test warms each pipeline, then alternates five independent frames per traversal. Timings exclude initialization and the first geometry build.
+
+On the same RTX 4090 with DirectX 12 and the Windows SDK DXC compiler, the five hardware tests passed. The benchmark measured 20.04 ms for compute and 19.00 ms for ray queries (1.05×). Mean absolute RGB error was 0.0007 and two of 82,944 pick IDs differed. These are measurements for one scene and driver.
 
 An RTX 4090 using Vulkan produced the following median frame times for this scene. The two earlier runs used the distance-only origin offset.
 

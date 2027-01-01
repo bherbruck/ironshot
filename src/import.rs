@@ -25,6 +25,8 @@ mod obj;
 mod options;
 mod rig;
 mod scene;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod step;
 mod stl;
 mod uv;
 
@@ -40,7 +42,10 @@ pub use stl::stl;
 
 #[derive(Debug, Error)]
 pub enum ImportError {
-    #[error("expected a .glb, .gltf, .obj or .stl file")]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error(transparent)]
+    Step(#[from] step::StepError),
+    #[error("expected GLB, glTF, OBJ, STL or (on native builds) STEP")]
     Format,
     #[error("invalid OBJ geometry at line {0}")]
     Obj(usize),
@@ -72,7 +77,7 @@ pub enum ImportError {
     Mesh(#[from] MeshError),
 }
 
-/// Load a .glb, .gltf, .obj or .stl file. External glTF buffers and images are resolved
+/// Load GLB, glTF, OBJ, STL or native STEP. External glTF buffers and images are resolved
 /// relative to the model directory. No network requests are made.
 pub fn load(path: impl AsRef<Path>) -> Result<Scene, ImportError> {
     let path = path.as_ref();
@@ -81,6 +86,8 @@ pub fn load(path: impl AsRef<Path>) -> Result<Scene, ImportError> {
         .and_then(|s| s.to_str())
         .ok_or(ImportError::Format)?;
     match ext.to_ascii_lowercase().as_str() {
+        #[cfg(not(target_arch = "wasm32"))]
+        "step" | "stp" => Ok(step::load(path)?),
         format @ ("stl" | "obj") => {
             let mesh = if format == "obj" {
                 obj(&fs::read_to_string(path)?)?

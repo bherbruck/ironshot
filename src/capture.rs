@@ -89,14 +89,16 @@ pub(super) fn surfaces(
             samples,
             |part| materials.get(part.id),
         )?;
-        return Ok(Passes::from_coverage(
+        let surfaces = ironshot::gpu::mattes::surfaces(
+            device,
+            queue,
             size,
             center,
             Some(before),
             Some(after),
-            objects,
-            finishes,
-            materials,
+        )?;
+        return Ok(Passes::from_surfaces(
+            size, surfaces, objects, finishes, materials,
         )?);
     }
     #[cfg(not(feature = "gpu"))]

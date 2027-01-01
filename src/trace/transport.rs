@@ -4,8 +4,8 @@
 //! using the power heuristic.
 
 use super::{
-    PreparedScene,
-    bvh::{Hit, Ray},
+    CameraSegment, Phase, PreparedScene,
+    bvh::Ray,
     dielectric::{self, Media},
     dispersion::Band,
     fiber::Event,
@@ -41,7 +41,11 @@ struct Surface<'a> {
 /// and volume collisions. The latter have no surface cosine or horizon.
 enum Vertex<'a> {
     Surface(&'a Surface<'a>),
-    Volume { position: Vec3, forward: Vec3 },
+    Volume {
+        position: Vec3,
+        forward: Vec3,
+        phase: Phase,
+    },
 }
 
 struct DirectOutput<'a, 'b> {
@@ -60,11 +64,11 @@ impl Vertex<'_> {
         }
     }
 
-    fn response(&self, dir: Vec3, media: &Media) -> (Vec3, f32) {
+    fn response(&self, dir: Vec3) -> (Vec3, f32) {
         match self {
             Self::Surface(s) => s.response(dir),
-            Self::Volume { forward, .. } => {
-                let pdf = media.phase_pdf(forward.dot(dir));
+            Self::Volume { forward, phase, .. } => {
+                let pdf = phase.pdf(forward.dot(dir));
                 (Vec3::splat(pdf), pdf)
             }
         }
@@ -244,7 +248,8 @@ impl PreparedScene<'_> {
             if visibility == 0.0 {
                 return Vec3::ZERO;
             }
-            let radiance = radiance * visibility;
+            let radiance =
+                radiance * visibility * self.grid_transmission(&shadow, 0., remaining, true);
             // Delta sources have no competing BSDF sample.
             if proposal.is_none()
                 && let Vertex::Surface(surface) = &vertex
@@ -259,7 +264,7 @@ impl PreparedScene<'_> {
                     surface.material.brdf(n, surface.view, dir) * radiance * n.dot(dir),
                 );
             }
-            let (transfer, path_pdf) = vertex.response(dir, media);
+            let (transfer, path_pdf) = vertex.response(dir);
             let factor = match proposal {
                 None => 1.0,
                 Some(pdf) if pdf > 0.0 && pdf.is_finite() => {
@@ -274,9 +279,10 @@ impl PreparedScene<'_> {
             record(source, dir, transfer * radiance * factor)
         };
         let mut sum = Vec3::ZERO;
-        // An infinite source is never visible directly from a scattering
-        // medium. Its boundary must be sampled via continuation.
-        if matches!(vertex, Vertex::Surface(_)) {
+        // Open grids can see the sky. Inside a glass shell a continuation
+        // must first cross the refracting boundary.
+        let open = matches!(vertex, Vertex::Surface(_)) || !media.inside();
+        if open {
             for (index, light) in lights.lights.iter().enumerate() {
                 sum += incident(
                     LightSource::Directional(index),
@@ -313,9 +319,7 @@ impl PreparedScene<'_> {
                 );
             }
         }
-        if matches!(vertex, Vertex::Surface(_))
-            && let Some(hdri) = &lights.hdri
-        {
+        if open && let Some(hdri) = &lights.hdri {
             let (dir, radiance, pdf) = hdri.sample(sample.pair(dimension + 8));
             sum += incident(
                 LightSource::Environment,
@@ -341,7 +345,7 @@ impl PreparedScene<'_> {
                 .bvh
                 .visibility(self.scene, &ray, f32::INFINITY, Some(light.key));
             if visibility > 0.0 {
-                let (transfer, pdf) = vertex.response(light.direction, media);
+                let (transfer, pdf) = vertex.response(light.direction);
                 let w = if terminal { 1.0 } else { mis(light.pdf, pdf) };
                 sum += record(
                     LightSource::Mesh(self.scene.instances[light.key.0].id),
@@ -349,6 +353,7 @@ impl PreparedScene<'_> {
                     transfer
                         * light.radiance
                         * media.unscattered(light.distance)
+                        * self.grid_transmission(&ray, 0., light.distance, true)
                         * (w / light.pdf)
                         * visibility,
                 );
@@ -359,13 +364,19 @@ impl PreparedScene<'_> {
 
     pub(super) fn trace_band(
         &self,
-        mut ray: Ray,
-        mut next: Option<Hit>,
+        camera: CameraSegment,
         sample: Sample,
         band: &mut Band,
         mut training: Option<&mut Vec<Observation>>,
         mut passes: Option<&mut Recorder<'_>>,
     ) -> Vec3 {
+        let CameraSegment {
+            mut ray,
+            mut next,
+            near,
+            far,
+            flight: camera_flight,
+        } = camera;
         let lights = &self.scene.lighting;
         let mut weight = Vec3::ONE;
         let mut sum = Vec3::ZERO;
@@ -384,15 +395,53 @@ impl PreparedScene<'_> {
         let mut eta_compensation = 1.0;
         // Delta events have no competing explicit light sample.
         let mut continuation: Option<f32> = None;
+        let mut fiber_travel = 0.0;
         // Count interfaces since the last opaque receiver. Exclude the
         // corresponding finite-light paths only when the forward pass owns
         // that exact family of paths. Glass viewed directly stays visible.
         let mut chain: Option<u8> = None;
         for depth in 0..=self.settings.bounces {
+            // A transmitted fibre ray already crossed the tube before
+            // traversal. Match the light sampler's squared distance from
+            // the scattering point, including that chord on this leg only.
+            let chord = std::mem::take(&mut fiber_travel);
+            let finite_pdf = |distance: f32, pdf: f32| {
+                if chord > 0.0 && distance > 0.0 {
+                    pdf * (1.0 + chord / distance).powi(2)
+                } else {
+                    pdf
+                }
+            };
             let stride = if self.emitters.is_empty() { 11 } else { 14 };
-            let dim = 4 + stride * depth as usize;
-            let flight = media.free_flight(sample, dim + 10);
-            let boundary = next.as_ref().map_or(f32::INFINITY, |h| h.distance);
+            let dim = sampling::FIRST_BOUNCE + stride * depth as usize;
+            let solid_flight = media.free_flight(sample, dim + 10);
+            let min = if depth == 0 { near } else { 0. };
+            let max = if depth == 0 { far } else { f32::INFINITY };
+            let boundary = next.as_ref().map_or(max, |h| h.distance);
+            let grid = if depth == 0
+                && let Some(branch) = camera_flight
+            {
+                branch
+            } else {
+                self.grid_flight(&ray, min, boundary.min(solid_flight), &media, sample, dim)
+            };
+            let flight = grid
+                .collision
+                .map_or(solid_flight, |(distance, _)| distance);
+            if grid.emission.max_element() > 0. {
+                let value = weight * grid.emission;
+                sum += value;
+                if let Some(out) = passes.as_deref_mut() {
+                    // Grids have no mesh ID. Assign their self-emission
+                    // to the environment group, keeping beauty additive.
+                    out.source(LightSource::Environment, value);
+                    if depth == 0 {
+                        out.primary(LightPass::Emission, value);
+                    } else {
+                        out.deposit(value, depth == 1);
+                    }
+                }
+            }
             let photon_path = chain.is_some_and(|n| n >= 2) && !media.inside();
             if depth != 0 && !photon_path {
                 let limit = boundary.min(flight);
@@ -400,9 +449,14 @@ impl PreparedScene<'_> {
                     if let Some((distance, pdf)) = light.intersect(ray.origin, ray.direction)
                         && distance < limit
                     {
+                        let pdf = finite_pdf(distance, pdf);
                         let w =
                             continuation.map_or(1.0, |p| mis(p, pdf / lights.areas.len() as f32));
-                        let value = weight * media.attenuation(distance) * light.radiance * w;
+                        let value = weight
+                            * media.attenuation(distance)
+                            * self.grid_transmission(&ray, 0., distance, false)
+                            * light.radiance
+                            * w;
                         sum += value;
                         if let Some(out) = passes.as_deref_mut() {
                             out.source(LightSource::Area(index), value);
@@ -411,15 +465,27 @@ impl PreparedScene<'_> {
                     }
                 }
             }
-            if flight < boundary {
+            weight *= grid.transmission;
+            if grid.collision.is_some() || flight < boundary {
                 chain = None;
                 weight *= media.attenuation(flight);
                 let position = ray.origin + flight * ray.direction;
                 let forward = ray.direction;
                 let terminal = depth == self.settings.bounces;
                 let finite_lights = !lights.areas.is_empty() || !self.emitters.is_empty();
-                if finite_lights || !lights.punctual.is_empty() {
-                    let vertex = Vertex::Volume { position, forward };
+                let open = !media.inside();
+                let phase = grid
+                    .collision
+                    .map_or_else(|| media.phase(), |(_, phase)| phase);
+                if finite_lights
+                    || !lights.punctual.is_empty()
+                    || (open && (!lights.lights.is_empty() || lights.hdri.is_some()))
+                {
+                    let vertex = Vertex::Volume {
+                        position,
+                        forward,
+                        phase,
+                    };
                     let output = DirectOutput {
                         glossy: None,
                         passes: passes.as_deref_mut(),
@@ -431,22 +497,44 @@ impl PreparedScene<'_> {
                         out.deposit(value, depth == 0);
                     }
                 }
-                if terminal || weight.max_element() <= 0.0 {
+                if weight.max_element() <= 0.0 {
                     break;
                 }
-                let direction = media.scatter(forward, sample.pair(dim + 4));
+                let direction = phase.sample(forward, sample.pair(dim + 4));
                 ray = Ray::new(position, direction);
-                continuation = finite_lights.then(|| media.phase_pdf(forward.dot(direction)));
+                if terminal {
+                    // HDRIs and finite lights were sampled explicitly.
+                    // The phase-sampled dome remains a direct source.
+                    if open && (lights.studio.is_some() || lights.ambient.max_element() > 0.) {
+                        let visibility = self.bvh.visibility(self.scene, &ray, f32::INFINITY, None);
+                        let value = weight
+                            * lights.dome(direction)
+                            * visibility
+                            * self.grid_transmission(&ray, 0., f32::INFINITY, true);
+                        sum += value;
+                        if let Some(out) = passes.as_deref_mut() {
+                            out.source(LightSource::Environment, value);
+                            out.deposit(value, depth == 0);
+                        }
+                    }
+                    break;
+                }
+                continuation = (finite_lights || (open && lights.hdri.is_some()))
+                    .then(|| phase.pdf(forward.dot(direction)));
                 next = self.bvh.continuation(self.scene, &ray, sample, depth + 1);
                 continue;
             }
             let Some(hit) = next else {
                 if depth == 0 {
-                    if let Some(out) = passes.as_deref_mut() {
-                        out.primary(LightPass::Environment, lights.background);
-                        out.source(LightSource::Background, lights.background);
+                    if self.transparent {
+                        return sum;
                     }
-                    return lights.background;
+                    let value = weight * lights.background;
+                    if let Some(out) = passes.as_deref_mut() {
+                        out.primary(LightPass::Environment, value);
+                        out.source(LightSource::Background, value);
+                    }
+                    return sum + value;
                 }
                 let mut sky = lights.dome(ray.direction);
                 if let Some(hdri) = &lights.hdri {
@@ -489,8 +577,10 @@ impl PreparedScene<'_> {
             if !photon_path && material.emission.max_element() > 0.0 {
                 // Only the emitted term has a competing mesh-light sample.
                 // Reflected illumination on this surface keeps full weight.
-                let w = continuation
-                    .map_or(1.0, |pdf| mis(pdf, self.emitters.pdf(&hit, ray.direction)));
+                let w = continuation.map_or(1.0, |pdf| {
+                    let light_pdf = self.emitters.pdf(&hit, ray.direction);
+                    mis(pdf, finite_pdf(hit.distance, light_pdf))
+                });
                 let value = weight * material.emission * w;
                 sum += value;
                 if let Some(out) = passes.as_deref_mut() {
@@ -748,6 +838,9 @@ impl PreparedScene<'_> {
                 weight *= factor;
                 continuation = Some(pdf);
                 ray = surface.spawn(self, dir);
+                if fiber.is_some() {
+                    fiber_travel = (ray.origin - p).dot(dir).max(0.0);
+                }
             }
             if !weight.is_finite() || weight.max_element() <= 0.0 {
                 break;

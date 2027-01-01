@@ -11,7 +11,7 @@ cargo run --release --example groom -- lamp.png 18
 
 The lamp uses 56 tapered guides in eight locks, with animated airflow, contacts, clump constraints and a glowing tip on each fibre. It settles for one cycle before recording 64 frames at 25 fps. Selecting a still frame evaluates the same fixed animation steps as the GIF.
 
-## Render a fibre material on the CPU
+## Render a fibre material
 
 The [interleaved braid example](../examples/fiber.rs) uses three locks
 with different absorption spectra. The first number is samples per
@@ -19,6 +19,7 @@ pixel and the second is image width.
 
 ```sh
 cargo run --release --example fiber -- braid.png 32 720
+cargo run --release --features gpu --example fiber -- braid-gpu.png 32 720 gpu
 ```
 
 Use the same `geometry::strands` or `Groom::mesh` output for preview and
@@ -55,7 +56,8 @@ For animation, update the mesh from the current guide pose before
 preparation. `prepare_cached` also supports `with_fiber`. Apply bindings
 to each newly prepared shot. Multiple calls can assign different
 materials to different instances. Each mesh can contain many guides.
-Rebinding the same index replaces the previous settings.
+Rebinding the same index replaces the previous settings. The
+[GPU path tracer](gpu-fiber.md) keeps its bindings across renders.
 
 ### Control the appearance
 
@@ -101,7 +103,7 @@ from −1 to 1 along the normalized cross product of tangent and view.
   fibre without absorption returns one per channel. This is a
   single-intersection quantity, distinct from the bundle swatch.
 
-The CPU tracer uses the same kernel for direct lights and secondary
+The CPU and GPU tracers use the same kernel for direct lights and secondary
 paths, including multiple importance sampling of area lights, emissive
 triangles and HDR environments. Light groups keep their original source
 assignments. At the first hit, outgoing paths on the view side enter
@@ -110,8 +112,9 @@ transmission passes. The ten lighting passes still sum to beauty.
 
 ### Geometry and limits
 
-- Use the original row layout, UVs and guide labels from the strand
-  builder. The tracer interpolates the root-to-tip axis and measures
+- Preserve the original vertex rows and UVs from the strand builder.
+  The UV rows identify each guide even if mesh exchange loses face
+  labels. The tracer interpolates the root-to-tip axis and measures
   the projected span of each tube section. Ribbons approximate one
   cylinder across their width. They do not model a thick fibre bundle.
 - A ray travelling through a tube skips the immediate exit wall of
@@ -120,8 +123,8 @@ transmission passes. The ten lighting passes still sum to beauty.
   cylinder's internal reflections count as one interaction.
 - The underlying material supplies emission and alpha coverage. Leave
   its glass transmission at zero. Fibre scattering replaces GGX,
-  coatings and subsurface response on the CPU. The rasterizer and GPU
-  continue to use the underlying material.
+  coatings and subsurface response in both path tracers. Raster
+  previews continue to use the underlying material.
 - The cylinder model assumes local circular sections. Tight bends,
   intersecting guides, extreme nonuniform scaling and nearby lights
   comparable in size to a fibre can expose this approximation.

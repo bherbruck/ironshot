@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
-const source = ["timeline", "sequence", "audio", "film"]
+const source = ["timeline", "sequence", "audio", "plate", "film"]
   .map((name) => readFileSync(new URL("../" + name + ".js", import.meta.url), "utf8"))
   .join("\n");
 const { FilmProject, FilmTimeline, CameraTrack, ShotSequence, filmArchive, ViewerProject } =
@@ -132,7 +132,8 @@ test("folder resolution is relative, pools shared files, and ZIP preserves disti
 test("unsupported native features fail with actionable errors", async () => {
   const spec = { start: 0, end: 12 };
   for (const [partial, pattern] of [
-    [{ plate: "movie.mp4" }, /plates/],
+    [{ plate: "movie.mp4" }, /Missing plate/],
+    [{ plate: "movie.exr" }, /native renderer/],
     [{ opacity: 1.7 }, /opacity/],
     [{ transparent: "yes" }, /background/],
     [{ fade_in: -1 }, /fades/],

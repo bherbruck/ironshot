@@ -133,6 +133,11 @@ impl Cycles {
         if let Some(clip) = clip {
             job["fps"] = json!(clip.fps());
             job["frames"] = json!(clip.frames());
+            job["animated_camera"] = json!(
+                clip.cameras()
+                    .iter()
+                    .position(|view| view.camera == *camera)
+            );
         }
         fs::write(dir.join("job.json"), serde_json::to_vec(&job)?)?;
         if let Err(err) = w.run() {

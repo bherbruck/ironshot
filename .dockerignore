@@ -12,6 +12,7 @@ examples/*
 docs/*
 !docs/*.md
 !examples/showreel.json
+!examples/coupling.glb
 !container/
 !dist/
 dist/*

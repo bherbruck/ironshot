@@ -94,12 +94,14 @@ impl Globals {
 const SPECTRAL: usize = 1;
 const CUTOUTS: usize = 2;
 const SCATTERING: usize = 4;
-const VARIANTS: usize = 8;
+const FIBERS: usize = 8;
+const VARIANTS: usize = 16;
 
 fn variant(world: &World) -> usize {
     usize::from(world.dispersive) * SPECTRAL
         + usize::from(world.alpha) * CUTOUTS
         + usize::from(world.scattering) * SCATTERING
+        + usize::from(!world.fibers.is_empty()) * FIBERS
 }
 
 pub(super) struct Pipelines {
@@ -139,13 +141,13 @@ impl Pipelines {
         })
     }
 
-    fn source(ray_query: bool) -> String {
+    fn source(ray_query: bool, fibers: bool) -> String {
         let traversal = match ray_query {
             #[cfg(not(target_arch = "wasm32"))]
             true => include_str!("query.wgsl"),
             _ => include_str!("bvh.wgsl"),
         };
-        [
+        let source = [
             traversal,
             concat!(
                 include_str!("geometry.wgsl"),
@@ -175,7 +177,17 @@ impl Pipelines {
                 include_str!("integrate.wgsl")
             ),
         ]
-        .concat()
+        .concat();
+        // Fibre state includes four distributions per invocation. Keep
+        // it out of the ordinary shader, including its private storage.
+        if fibers {
+            let mut source = source.replace("// @fiber ", "");
+            source.push('\n');
+            source.push_str(include_str!("fiber.wgsl"));
+            source
+        } else {
+            source
+        }
     }
 
     // A separate native module keeps the browser and ordinary beauty shaders
@@ -191,7 +203,8 @@ impl Pipelines {
         if let Some(pipeline) = slot.get() {
             return Ok(pipeline);
         }
-        let mut source = Self::source(self.ray_query).replace("// @capture ", "");
+        let mut source =
+            Self::source(self.ray_query, index & FIBERS != 0).replace("// @capture ", "");
         source.push('\n');
         source.push_str(include_str!("capture.wgsl"));
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -211,7 +224,7 @@ impl Pipelines {
     pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot path tracing"),
-            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query).into()),
+            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, false).into()),
         });
         let mut integrate = [const { OnceLock::new() }; VARIANTS];
         integrate[0] = OnceLock::from(Self::compute(device, &module, 0));
@@ -297,8 +310,16 @@ impl Pipelines {
         } = pass;
         let mut globals = Globals::new(scene, settings, world, image);
         let index = variant(world);
-        let integrate =
-            self.integrate[index].get_or_init(|| Self::compute(device, &self.module, index));
+        let integrate = self.integrate[index].get_or_init(|| {
+            if index & FIBERS == 0 {
+                return Self::compute(device, &self.module, index);
+            }
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Ironshot fibre paths"),
+                source: wgpu::ShaderSource::Wgsl(Self::source(self.ray_query, true).into()),
+            });
+            Self::compute(device, &module, index)
+        });
         let paths_per_pixel = if world.dispersive { 3 } else { 1 };
         let [width, height, _, _] = globals.image;
         let end = first + count;

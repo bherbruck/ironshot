@@ -1,5 +1,6 @@
 //! Macro study of three interleaved fibre bundles.
 //! `cargo run --release --example fiber -- braid.png 32`
+//! `cargo run --release --features gpu --example fiber -- braid.png 32 720 ray-query`
 use ironshot::{
     Camera, DirectionalLight, Frame, Instance, Material, Mesh, PathTracer, Projection, Scene,
     geometry::{self, StrandOptions, StrandPoint, StrandProfile},
@@ -92,16 +93,51 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let mut frame = Frame::new(width, width * 5 / 8)?;
     frame.enable_linear();
-    let mut shot = PathTracer {
-        samples,
-        bounces: 2,
-        seed: 14,
+    let backend = args.next().unwrap_or_else(|| "cpu".to_owned());
+    let start = std::time::Instant::now();
+    match backend.as_str() {
+        "cpu" => {
+            let mut shot = PathTracer {
+                samples,
+                bounces: 2,
+                seed: 14,
+            }
+            .prepare(&scene);
+            for (index, model) in fibers.into_iter().enumerate() {
+                shot = shot.with_fiber(index, model)?;
+            }
+            shot.render(&camera, &mut frame);
+        }
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        "gpu" | "ray-query" => {
+            use ironshot::{Renderer, gpu::trace::GpuPathTracer};
+            let mut shot = if backend == "gpu" {
+                GpuPathTracer::headless(samples, 2)?
+            } else {
+                GpuPathTracer::headless_with_ray_query(samples, 2)?
+            };
+            println!(
+                "Adapter {:?}, ray queries {}",
+                shot.adapter_name(),
+                shot.uses_ray_query()
+            );
+            shot.seed = 14;
+            for (index, model) in fibers.into_iter().enumerate() {
+                shot.set_fiber(&scene, index, model)?;
+            }
+            shot.render_frame(&scene, &camera, &mut frame)?;
+        }
+        _ => {
+            return Err(
+                "expected cpu, gpu or ray-query (GPU modes require --features gpu on native)"
+                    .into(),
+            );
+        }
     }
-    .prepare(&scene);
-    for (index, model) in fibers.into_iter().enumerate() {
-        shot = shot.with_fiber(index, model)?;
-    }
-    shot.render(&camera, &mut frame);
+    println!(
+        "Rendered via {backend} in {:.3}s",
+        start.elapsed().as_secs_f64()
+    );
     PostProcess {
         vignette: 0.225,
         ..Default::default()

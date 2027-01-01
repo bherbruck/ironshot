@@ -123,7 +123,7 @@ impl Calibration {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Intrinsics {
     /// Ratio of estimated focal length to the bootstrap focal length.
     pub gain: f64,
@@ -162,7 +162,7 @@ impl Intrinsics {
 
     // The Brown offset is a * r² + 2(a · p)p. Its derivative is symmetric.
     // Both bundle adjustment and inverse warping use this exact derivative.
-    fn evaluate(self, p: DVec2) -> Option<(DVec2, DMat2)> {
+    pub(super) fn evaluate(self, p: DVec2) -> Option<(DVec2, DMat2)> {
         let a = DVec2::new(self.p2, self.p1);
         let scale = 1. + self.k1 * p.length_squared() + 2. * a.dot(p);
         let mixed = 2. * (self.k1 * p.x * p.y + a.x * p.y + a.y * p.x);

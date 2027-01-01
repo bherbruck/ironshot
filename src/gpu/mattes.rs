@@ -4,8 +4,12 @@
 //! shaders combine all shutter and lens samples before ranking the six most
 //! visible objects and materials independently. The CPU receives the ranked
 //! IDs and weights for [crate::trace::passes::Passes], without a color pass.
+//! [surfaces] traces pinhole center rays for the matching geometry and
+//! motion-vector passes independently of the exposure samples.
 
 mod compute;
+mod surface;
+pub use surface::surfaces;
 
 use super::{GpuError, trace::World};
 use crate::{
@@ -27,6 +31,14 @@ fn validate(view: View<'_>) -> Result<(), GpuError> {
         .map_err(|e| GpuError::Validation(e.to_string()))?;
     if !view.camera.is_valid() {
         return Err(GpuError::Validation("invalid matte camera".into()));
+    }
+    Ok(())
+}
+
+fn check_size([width, height]: [u32; 2]) -> Result<(), GpuError> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) || width * height > 16_777_216
+    {
+        return Err(GpuError::Limit("matte dimensions exceed pass budget"));
     }
     Ok(())
 }
@@ -79,10 +91,7 @@ pub fn render(
     material_id: impl Fn(&Instance) -> u32,
 ) -> Result<(Vec<Coverage>, Vec<Coverage>), GpuError> {
     let [width, height] = size;
-    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) || width * height > 16_777_216
-    {
-        return Err(GpuError::Limit("matte dimensions exceed pass budget"));
-    }
+    check_size(size)?;
     if !(1..=64).contains(&samples) || exposure.len() > 16 {
         return Err(GpuError::Limit(
             "mattes require 1–64 samples and at most 16 shutter taps",

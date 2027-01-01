@@ -53,6 +53,8 @@ class FilmTimeline extends Timeline {
 
 class FilmFiles {
   #cache = new Map();
+  #plates = new Map();
+  #plateBytes = 0;
   #total = 0;
   #audio = 0;
   constructor(files) {
@@ -60,7 +62,7 @@ class FilmFiles {
     if (this.files.length > 4096) throw Error("Select a smaller folder with up to 4,096 files.");
     const projects = this.files.filter((f) => /\.json$/i.test(f.name));
     if (projects.length !== 1)
-      throw Error("Select one film JSON file together with its models and WAV files.");
+      throw Error("Select one film JSON file together with its models, plates and WAV files.");
     this.project = projects[0];
     this.directory = this.project.webkitRelativePath?.split("/").slice(0, -1) ?? [];
   }
@@ -72,13 +74,22 @@ class FilmFiles {
       throw Error("The film must be valid JSON.");
     }
   }
-  async model(input, audio = false) {
+  async plate(input) {
+    if (typeof input !== "string" || input.includes("#") || !PlateAsset.accepts(input))
+      throw Error(
+        "Use PNG, JPEG, WebM, MP4, M4V or MOV plates. Numbered images and EXR need the native renderer.",
+      );
+    const { name, bytes } = await this.model(input, false, true);
+    if (!this.#plates.has(bytes)) this.#plates.set(bytes, await PlateAsset.open(name, bytes));
+    return this.#plates.get(bytes);
+  }
+  async model(input, audio = false, plate = false) {
     if (input == null) return {};
     if (typeof input !== "string" || input.length > 1024 || /^[\\/]|[:\x00-\x1f]/.test(input))
       throw Error("Use a relative file path within the selected files.");
     if (audio && !/\.wav$/i.test(input))
       throw Error("Audio in browser films requires local WAV files.");
-    if (!audio && !/\.(glb|gltf|obj|stl)$/i.test(input))
+    if (!plate && !audio && !/\.(glb|gltf|obj|stl)$/i.test(input))
       throw Error("Only GLB, embedded glTF, OBJ and STL models can be opened in a browser film.");
     const path = this.directory.slice();
     for (const part of input.split(/[\\/]/)) {
@@ -99,20 +110,23 @@ class FilmFiles {
     if (matches.length !== 1)
       throw Error(
         matches.length
-          ? (audio ? "Ambiguous audio " : "Ambiguous model ") +
+          ? (plate ? "Ambiguous plate " : audio ? "Ambiguous audio " : "Ambiguous model ") +
               input +
               ". Open its folder to resolve duplicate names."
-          : (audio ? "Missing audio file " : "Missing model ") +
+          : (plate ? "Missing plate " : audio ? "Missing audio file " : "Missing model ") +
               input +
-              ". Select the film JSON, models and WAV files together or open their folder.",
+              ". Select the film JSON with its models, plates and WAV files or open their folder.",
       );
     const file = matches[0];
-    if (file.size > 32 << 20) throw Error(file.name + " exceeds 32 MiB.");
+    const limit = plate ? 64 : 32;
+    if (file.size > limit << 20) throw Error(file.name + " exceeds " + limit + " MiB.");
     if (!this.#cache.has(file)) {
-      if (audio) this.#audio += file.size;
+      if (plate) this.#plateBytes += file.size;
+      else if (audio) this.#audio += file.size;
       else this.#total += file.size;
       if (this.#total > 64 << 20) throw Error("Film models exceed 64 MiB in total.");
       if (this.#audio > 64 << 20) throw Error("WAV files exceed 64 MiB in total.");
+      if (this.#plateBytes > 128 << 20) throw Error("Film plates exceed 128 MiB in total.");
       this.#cache.set(file, new Uint8Array(await file.arrayBuffer()));
     }
     return { name: file.name, bytes: this.#cache.get(file) };
@@ -140,12 +154,15 @@ class FilmProject {
     const count = film.tracks.reduce((total, row) => total + row.length, 0);
     if (!count || count > 32) throw Error("Choose a film with 1 to 32 shots.");
     const fps = film.fps ?? 24;
+    const grade =
+      film.tone_map ??
+      (film.tracks.some((row) => row.some((shot) => shot?.plate != null)) ? "clip" : "");
     const items = [];
     for (const [track, shots] of film.tracks.filter((row) => row.length).entries()) {
       let previousEnd = 0;
       for (const [index, spec] of shots.entries()) {
         try {
-          const item = await this.#shot(spec, pool, previousEnd, fps, film.tone_map ?? "", output);
+          const item = await this.#shot(spec, pool, previousEnd, fps, grade, output);
           items.push({ ...item, track });
           previousEnd = spec.end;
           if (new ShotSequence(items, fps).entries.at(-1).end !== previousEnd)
@@ -160,8 +177,11 @@ class FilmProject {
       }
     }
     const sequence = new ShotSequence(items, fps);
+    const source =
+      items.find((item) => item.project) ??
+      (await this.#shot({ start: 0, end: 96 }, pool, 0, fps, grade, output));
     return {
-      ...items[0].project,
+      ...source.project,
       sequence,
       soundtrack,
       edit: { selected: 0, frame: 0, preview: true, speed: "1", open: true, fps },
@@ -169,38 +189,56 @@ class FilmProject {
   }
 
   static async #shot(spec, pool, previousEnd, fps, grade, output) {
-    if (spec?.plate != null) throw Error("Video and image plates require the native renderer.");
+    const media = spec?.plate != null;
     if (spec?.pins !== undefined && (!Array.isArray(spec.pins) || spec.pins.length))
       throw Error("Tracked camera pins require the native renderer.");
     this.#fields(
       spec,
-      [
-        "start",
-        "end",
-        "input",
-        "clip",
-        "demo",
-        "gltf_scene",
-        "gltf_variant",
-        "gltf_camera",
-        "studio",
-        "material",
-        "orbit",
-        "pitch",
-        "zoom",
-        "z_up",
-        "keys",
-        "ground",
-        "camera_keys",
-        "camera_space",
-        "transition",
-        "turntable",
-        "pins",
-        "opacity",
-        "fade_in",
-        "fade_out",
-        "transparent",
-      ],
+      media
+        ? [
+            "start",
+            "end",
+            "plate",
+            "offset",
+            "keys",
+            "position",
+            "scale",
+            "plate_fps",
+            "fit",
+            "first",
+            "transition",
+            "opacity",
+            "fade_in",
+            "fade_out",
+            "transparent",
+          ]
+        : [
+            "start",
+            "end",
+            "input",
+            "clip",
+            "demo",
+            "gltf_scene",
+            "gltf_variant",
+            "gltf_camera",
+            "studio",
+            "material",
+            "orbit",
+            "pitch",
+            "zoom",
+            "z_up",
+            "keys",
+            "ground",
+            "camera_keys",
+            "camera_space",
+            "transition",
+            "turntable",
+            "pins",
+            "opacity",
+            "fade_in",
+            "fade_out",
+            "transparent",
+          ],
       "shot",
     );
     const {
@@ -227,6 +265,29 @@ class FilmProject {
     if ((transition === "cut") !== (overlap === 0))
       throw Error("Use a cut for adjacent shots and overlap frames for a transition.");
     if (overlap > 240) throw Error("Transitions can overlap up to 240 frames.");
+    const timing = {
+      first: 0,
+      last: end - start - 1,
+      rate: 1,
+      transition,
+      overlap: overlap || 12,
+      gap: Math.max(0, start - previousEnd),
+      opacity: spec.opacity ?? 1,
+      transparent: spec.transparent ?? false,
+      fadeIn: spec.fade_in ?? 0,
+      fadeOut: spec.fade_out ?? 0,
+      nativeDissolve: overlap > 0 && spec.transition == null,
+    };
+    if (media) {
+      if (spec.first)
+        throw Error("The first field applies to numbered images in the native renderer.");
+      const asset = await pool.plate(spec.plate);
+      return {
+        ...timing,
+        name: asset.name.slice(0, 80),
+        plate: new PlateClip(asset, { ...spec, fps, length: end - start, grade }),
+      };
+    }
     const scene = input != null ? "local" : (spec.demo ?? "bearing");
     if (
       (input != null && spec.demo != null) ||
@@ -316,17 +377,7 @@ class FilmProject {
         0,
         80,
       ),
-      first: 0,
-      last: timeline.maxFrame,
-      rate: 1,
-      transition,
-      overlap: overlap || 12,
-      gap: Math.max(0, start - previousEnd),
-      opacity: spec.opacity ?? 1,
-      transparent: spec.transparent ?? false,
-      fadeIn: spec.fade_in ?? 0,
-      fadeOut: spec.fade_out ?? 0,
-      nativeDissolve: overlap > 0 && spec.transition == null,
+      ...timing,
     };
   }
 
@@ -426,7 +477,7 @@ class FilmProject {
     const input = (name, bytes) => {
       if (byBytes.has(bytes)) return byBytes.get(bytes);
       if (!name || !bytes?.length || /[\\/<>:"|?*\x00-\x1f]/.test(name) || name.length > 240)
-        throw Error("Use a portable model filename without directories or reserved characters.");
+        throw Error("Use a portable asset filename without directories or reserved characters.");
       let chosen = name;
       for (
         let n = 2;
@@ -444,13 +495,19 @@ class FilmProject {
     const shots = sequence.entries.map((entry) => {
       try {
         const { shot, start, length, mix } = entry;
-        const { state, model } = shot.project;
-        const { studio, film } = state;
         const spec = { start, end: start + length };
         if (shot.opacity !== 1) spec.opacity = shot.opacity;
         if (shot.transparent) spec.transparent = true;
         if (shot.fadeIn) spec.fade_in = shot.fadeIn;
         if (shot.fadeOut) spec.fade_out = shot.fadeOut;
+        if (mix && !(shot.nativeDissolve && shot.transition === "dissolve"))
+          spec.transition = shot.transition;
+        if (shot.plate) {
+          grades.add(shot.plate.settings.grade);
+          return Object.assign(spec, shot.plate.film(entry, fps, input));
+        }
+        const { state, model } = shot.project;
+        const { studio, film } = state;
         if (state.scene === "local") {
           spec.input = input(state.model, model);
           if (state.clip !== null) spec.clip = state.clip;
@@ -463,8 +520,6 @@ class FilmProject {
         } else if (state.scene === "planetary") spec.demo = "planetary";
         if (film?.world) spec.camera_space = "world";
         if (film?.grade) grades.add(film.grade);
-        if (mix && !(shot.nativeDissolve && shot.transition === "dissolve"))
-          spec.transition = shot.transition;
         if (studio.floor) spec.ground = true;
         if (studio.finish !== "original") spec.material = studio.finish;
         if (studio.parts.some(([, value]) => value !== "inherit"))
@@ -491,7 +546,13 @@ class FilmProject {
       }
     });
     if (grades.size > 1) throw Error("Use one tone map for the film.");
-    if (Array.from(assets.values()).reduce((sum, bytes) => sum + bytes.length, 0) > 64 << 20)
+    if (
+      Array.from(assets).reduce(
+        (sum, [name, bytes]) => sum + (PlateAsset.accepts(name) ? 0 : bytes.length),
+        0,
+      ) >
+      64 << 20
+    )
       throw Error("Film models exceed 64 MiB in total.");
     const document = {
       fps,

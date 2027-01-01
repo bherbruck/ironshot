@@ -7,6 +7,7 @@
 //! fields supply impermeable walls for transport and pressure projection.
 //! Use [Plume::solver_with_motion] for rotating or translating obstacles
 //! and local outlets. See `examples/moving_smoke.rs` for a rotary burner.
+//! Use [Plume::coupled] to let gas pressure move and spin rigid parts.
 //!
 //! Call [Frame::enable_linear](crate::Frame::enable_linear) before rendering
 //! opaque geometry, then [Solver::composite] before display post-processing.
@@ -16,6 +17,7 @@
 //! between the flow domain and the visible scene.
 
 mod combustion;
+mod coupling;
 mod grid;
 mod motion;
 #[cfg(test)]
@@ -32,6 +34,7 @@ use thiserror::Error;
 
 use crate::geometry::sdf::Sdf;
 pub use combustion::Combustion;
+pub use coupling::{Coupled, CouplingError, GasBody, PressureImpulse};
 use grid::Grid;
 pub use motion::{Kinematics, MovingBody};
 pub use render::Volume;
@@ -189,6 +192,7 @@ pub struct Solver<'a> {
     grid: Grid,
     walls: Walls,
     bodies: &'a [MovingBody],
+    coupled: &'a [GasBody],
     stats: PressureStats,
     reaction: Vec<f32>,
     reactive: bool,
@@ -224,6 +228,7 @@ impl Plume {
             grid,
             walls: Walls::new(grid, self)?,
             bodies: &[],
+            coupled: &[],
             stats: PressureStats::default(),
             reaction: vec![0.0; len],
             reactive: self.sources.iter().any(|s| s.fuel > 0.0),
@@ -242,12 +247,16 @@ impl Plume {
 }
 
 impl Solver<'_> {
+    fn target_tick(&self, time: Duration) -> Result<u64, SmokeError> {
+        let hz = u128::from(self.config.ticks_per_second);
+        u64::try_from(((time.as_nanos() + 1) * hz - 1) / 1_000_000_000)
+            .map_err(|_| SmokeError::Diverged)
+    }
+
     /// Advance to the last completed tick. Rewinding resets the fields and
     /// replays from zero, so no previous frame can affect the requested pose.
     pub fn seek(&mut self, time: Duration) -> Result<(), SmokeError> {
-        let hz = u128::from(self.config.ticks_per_second);
-        let target = u64::try_from(((time.as_nanos() + 1) * hz - 1) / 1_000_000_000)
-            .map_err(|_| SmokeError::Diverged)?;
+        let target = self.target_tick(time)?;
         if target < self.tick {
             self.reset()?;
         }
@@ -324,13 +333,19 @@ impl Solver<'_> {
                 }
             }
             self.substep(from, to);
-            if self.velocity.iter().any(|v| !v.is_finite())
-                || self.medium.iter().any(|v| !v.is_finite())
-                || self.reaction.iter().any(|v| !v.is_finite())
-            {
-                return Err(SmokeError::Diverged);
-            }
+            self.project();
+            self.validate_fields()?;
             from = to;
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self) -> Result<(), SmokeError> {
+        if self.velocity.iter().any(|v| !v.is_finite())
+            || self.medium.iter().any(|v| !v.is_finite())
+            || self.reaction.iter().any(|v| !v.is_finite())
+        {
+            return Err(SmokeError::Diverged);
         }
         Ok(())
     }
@@ -400,7 +415,6 @@ impl Solver<'_> {
         if c.vorticity > 0.0 {
             self.confine(dt * c.vorticity);
         }
-        self.project();
     }
 
     fn inject(&mut self, t: f64, end: f64) {
@@ -415,7 +429,13 @@ impl Solver<'_> {
             .iter()
             .flat_map(|m| self.bodies.iter().zip(&m.poses))
             .flat_map(|(body, &pose)| body.sources.iter().map(move |s| (s, pose)));
-        for (s, pose) in stationary.chain(moving) {
+        let coupled = self
+            .walls
+            .motion
+            .iter()
+            .flat_map(|m| self.coupled.iter().zip(&m.poses))
+            .flat_map(|(body, &pose)| body.sources.iter().map(move |s| (s, pose)));
+        for (s, pose) in stationary.chain(moving).chain(coupled) {
             let start = s.start.as_secs_f64();
             let stop = s
                 .duration
@@ -485,6 +505,10 @@ impl Solver<'_> {
     }
 
     fn project(&mut self) {
+        self.project_with(None);
+    }
+
+    fn project_with(&mut self, mut exchange: Option<&mut coupling::Exchange>) {
         self.walls
             .seal(self.grid, &mut self.velocity, self.config.wind);
         self.compute_divergence();
@@ -504,15 +528,24 @@ impl Solver<'_> {
             for parity in 0..2 {
                 let p = &mut self.pressure;
                 self.grid.color(parity, |i| {
-                    if self.walls.solid[i] || self.walls.open[i] == 0 {
+                    if self.walls.solid[i] {
                         return;
                     }
-                    let next = (p[i + x] + p[i - x] + p[i + y] + p[i - y] + p[i + z] + p[i - z]
-                        - self.divergence[i])
-                        / f32::from(self.walls.open[i]);
-                    p[i] += 1.55 * (next - p[i]);
+                    let open = f32::from(self.walls.open[i]);
+                    let rhs = p[i + x] + p[i - x] + p[i + y] + p[i - y] + p[i + z] + p[i - z]
+                        - self.divergence[i];
+                    if open < 6.
+                        && let Some(coupling) = exchange.as_deref_mut()
+                    {
+                        coupling.relax(&self.walls, i, open, rhs, &mut p[i]);
+                    } else if open > 0. {
+                        p[i] += 1.55 * (rhs / open - p[i]);
+                    }
                 });
             }
+        }
+        if let Some(coupling) = exchange {
+            coupling.apply(&mut self.walls);
         }
         self.grid.each(|i, pos| {
             if self.walls.solid[i] {

@@ -139,7 +139,7 @@ pub(super) struct Motion {
     fixed: Vec<bool>,
     previous: Vec<bool>,
     /// Zero for static cells. Other values are one-based indices into poses.
-    owner: Vec<u16>,
+    pub(super) owner: Vec<u16>,
     pub poses: Vec<Kinematics>,
 }
 
@@ -166,12 +166,7 @@ impl Plume {
             return Err(SmokeError::Settings);
         }
         let walls = &mut solver.walls;
-        walls.motion = Some(Motion {
-            fixed: walls.solid.clone(),
-            previous: walls.solid.clone(),
-            owner: vec![0; solver.grid.len],
-            poses: vec![Kinematics::default(); bodies.len()],
-        });
+        walls.allocate_motion(bodies.len());
         solver.bodies = bodies;
         solver.reactive |= bodies.iter().flat_map(|b| &b.sources).any(|s| s.fuel > 0.);
         solver.reset()?;
@@ -180,6 +175,15 @@ impl Plume {
 }
 
 impl Walls {
+    pub(super) fn allocate_motion(&mut self, count: usize) {
+        self.motion = Some(Motion {
+            fixed: self.solid.clone(),
+            previous: self.solid.clone(),
+            owner: vec![0; self.solid.len()],
+            poses: vec![Kinematics::default(); count],
+        });
+    }
+
     pub(super) fn wall_velocity(&self, i: usize, world: Vec3) -> Vec3 {
         let Some(m) = &self.motion else {
             return Vec3::ZERO;
@@ -200,21 +204,33 @@ impl Walls {
         bodies: &[MovingBody],
         seconds: f64,
     ) -> Result<(), SmokeError> {
+        self.place(
+            grid,
+            bodies
+                .iter()
+                .map(|body| (body.shape.as_ref(), body.radius, body.pose(seconds))),
+        )
+    }
+
+    pub(super) fn place<'a>(
+        &mut self,
+        grid: Grid,
+        bodies: impl Iterator<Item = (Option<&'a Sdf>, f32, Kinematics)>,
+    ) -> Result<(), SmokeError> {
         let Some(motion) = &mut self.motion else {
             return Ok(());
         };
         std::mem::swap(&mut motion.previous, &mut self.solid);
         self.solid.copy_from_slice(&motion.fixed);
         motion.owner.fill(0);
-        for (id, body) in bodies.iter().enumerate() {
-            let pose = body.pose(seconds);
+        for (id, (shape, radius, pose)) in bodies.enumerate() {
             if !pose.valid() {
                 return Err(SmokeError::Settings);
             }
             motion.poses[id] = pose;
-            let Some(shape) = &body.shape else { continue };
+            let Some(shape) = shape else { continue };
             let center = grid.local(pose.position);
-            let span = body.radius / grid.cell;
+            let span = radius / grid.cell;
             let low = (center - span).ceil().max(Vec3::ONE).as_uvec3();
             let high = (center + span).floor().min(grid.limit - 1.).as_uvec3();
             let inverse = pose.rotation.conjugate();

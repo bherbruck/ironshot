@@ -3,7 +3,6 @@
 // including distinct objects at the same depth. Exclude the preceding
 // object's shared triangle edges when advancing an equal-depth ray.
 @group(0) @binding(3) var<storage,read> nodes: array<Node>;
-@group(0) @binding(9) var<storage,read> atlas: array<u32>;
 @group(0) @binding(13) var<storage,read> materials: array<u32>;
 
 fn trace_except(ray: Ray, near: f32, far: f32, shadow: bool, previous: u32) -> Hit {

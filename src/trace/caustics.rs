@@ -54,6 +54,7 @@ pub(super) struct Receiver {
 }
 
 pub(super) struct PhotonMap {
+    pub options: Caustics,
     points: Vec<Photon>,
     lo: Vec3,
     hi: Vec3,
@@ -119,6 +120,15 @@ impl PreparedScene<'_> {
                 self.scene.instances[hit.instance].surface(hit.face, hit.weights, smooth);
             let glass = mat.transmission * (1.0 - mat.metallic);
             flux *= media.unscattered(hit.distance);
+            if !self.volumes.is_empty() {
+                // A parallel beam starts just outside the mesh bounds.
+                // An upstream cloud can lie anywhere beyond that plane.
+                flux *= if depth == 0 && matches!(source, LightSource::Directional(_)) {
+                    self.grid_transmission(&Ray::new(position, incoming), 0., f32::INFINITY, true)
+                } else {
+                    self.grid_transmission(&ray, 0., hit.distance, true)
+                };
+            }
             if glass == 0.0 {
                 return (depth >= 2
                     && !media.inside()
@@ -206,6 +216,7 @@ impl PhotonMap {
         }
         let (lo, hi) = partition(&mut points);
         Some(Self {
+            options,
             points,
             lo: lo - Vec3::splat(radius),
             hi: hi + Vec3::splat(radius),

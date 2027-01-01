@@ -6,6 +6,8 @@ use glam::{Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
 const AXES: usize = 96;
+/// The first four dimensions belong to pixel and lens coordinates.
+pub(super) const FIRST_BOUNCE: usize = 4;
 const SAMPLES: usize = 1024;
 const POLY: [u32; 8] = [0, 3, 7, 11, 13, 19, 25, 37];
 const INIT: [&[u32]; 8] = [

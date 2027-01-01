@@ -4,6 +4,20 @@
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
+**[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
+
+[![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
+
+Press Space to play the six-second loop. The [Rust example](examples/coupling.rs) converts a STEP assembly, shares five mesh definitions across 15 parts, assigns finishes by product name and turns the screws about their CAD axes. The GLB includes the camera. It works offline without a CAD installation.
+
+```sh
+ironshot examples/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --at 26 -o coupling.png
+```
+
+For frame 26 the Vulkan ray-query render differed from Blender Cycles by 0.434 levels out of 255 on average, or 1.107 in a tighter crop. [Measurements, settings and limitations](docs/compare/coupling.md) cover this shot. See the [parity checklist](docs/parity.md) for remaining work.
+
+Recent additions include [GPU fibre scattering](docs/gpu-fiber.md), [overlapping CPU volume grids](docs/volumes.md), [automatic UV unwrapping](docs/unwrap.md), [gas pressure on rigid bodies](docs/smoke.md), [rolling-shutter correction](docs/reconstruction.md) and [still and video layers in the browser](docs/browser.md).
+
 **[Relight the GPU render](https://bherbruck.github.io/ironshot/compare/assembly/)** · [Watch the lighting edit](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly.mp4) · [Source EXR](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly.exr) · [Film JSON](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly-mix.json)
 
 Choose **Material** and click a chrome ball to isolate the whole set. Tint the rim light, export a transparent PNG or [animate the lamp gains](docs/film.md#relight-an-exr). The four-second example uses a single 1,024-sample frame. Download the EXR and film JSON into the same directory to rebuild it.
@@ -30,7 +44,7 @@ To compare the browser and native audio mixers on the same timed noise fixture, 
 
 [CPU transparency](docs/transparency.md) · [Tracing through layers](docs/trace-alpha.md) · [GPU coverage](docs/gpu-alpha.md) · [Strand dynamics](docs/hair.md) · [3D reconstruction](docs/reconstruction.md) · [Adaptive remeshing](docs/remeshing.md) · [Cloth contact](docs/mesh-contact.md) · [Dialogue timing](docs/dialogue.md)
 
-Try [hardware ray queries](docs/ray-query.md) on supported Vulkan devices. Use the [offline catalog](docs/catalog.md) to search by Rust name or workflow, such as `ironshot catalog Camera::fit`. For models with their own cameras, choose a [glTF scene and lens](docs/import.md) or follow an animation clip.
+Try [hardware ray queries](docs/ray-query.md) on supported native devices. Vulkan and DirectX 12 have been tested on an RTX 4090. Use the [offline catalog](docs/catalog.md) to search by Rust name or workflow, such as `ironshot catalog Camera::fit`. For models with their own cameras, choose a [glTF scene and lens](docs/import.md) or follow an animation clip.
 
 ## Animation and lighting
 
@@ -85,7 +99,10 @@ Pass CLI arguments to render directly. Mount your working directory at `/data`. 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/bherbruck/ironshot:latest -o bearing.png
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/bherbruck/ironshot:latest part.stl --z-up -o turntable.gif --frames 48
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/bherbruck/ironshot:latest /usr/share/doc/ironshot/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --at 26 -o coupling.png
 ```
+
+The image includes the animated GLB. Convert [trusted STEP assemblies](docs/step.md) on a host with the optional Open CASCADE worker before rendering in this image.
 
 On PowerShell with Docker Desktop, use `-v "${PWD}:/data"` and omit `--user`. CPU rendering works without a GPU. For native NVIDIA Vulkan rendering on Linux with NVIDIA Container Toolkit and a compatible host driver, add `--gpus all -e NVIDIA_DRIVER_CAPABILITIES=graphics,utility,compute` **before** the image name and `--gpu` **after** it. The image includes the Vulkan loader. Device access and vendor drivers come from the host.
 

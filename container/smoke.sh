@@ -15,8 +15,13 @@ render() {
 }
 render -o test.png
 file "$tmp/test.png" | grep -F 'PNG image data, 128 x 72'
+render /usr/share/doc/ironshot/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --at 26 -o coupling.png
+file "$tmp/coupling.png" | grep -F 'PNG image data, 128 x 72'
 printf 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' > "$tmp/model.obj"
 render model.obj --frames 4 -o turntable.gif
+render model.obj --frames 8 --bake-motion -o orbit.glb
+render orbit.glb --clip 0 --gltf-camera 0 --frames 8 --at 1 -o orbit.png
+test -s "$tmp/orbit.png"
 file "$tmp/turntable.gif" | grep -F 'GIF image data' | grep -F '128 x 72'
 render --trace 4 --studio strip --denoise --transparent -o plate.exr
 test -s "$tmp/plate.exr"

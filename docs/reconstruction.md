@@ -178,6 +178,124 @@ labels. Missing source pixels become transparent. For decoded sRGB plates,
 choose `ToneMap::Clip` with zero exposure. For HDR renders, retain linear
 frame data and pass the render's view transform.
 
+## Correct a rolling shutter
+
+When the camera moves during a sensor readout, the top and bottom of the
+same image can show different poses. The [rolling shutter example](../examples/rolling_shutter.rs)
+fits a moving camera to surveyed 3D points. It also corrects PNG or JPEG
+sequences using measured camera poses or motion recovered from the plates.
+
+```sh
+cargo run --release --no-default-features --example rolling_shutter
+```
+
+The synthetic shot has a 22 ms readout, a distorted lens, subpixel
+measurement noise and 16 false matches. The fit retained 124 of 140 pins
+at 0.197 pixel RMS. The true midpoint pose alone placed a withheld marker
+11.712 pixels away from its rolling-shutter position. The estimated moving
+camera placed it within 0.097 pixels. Real results depend on calibration
+and the distribution of tracked points.
+
+### Process an image sequence
+
+Use original images in capture order. Include the actual cadence of the
+selected frames and the readout time for the recording mode. Readout means
+the time between opposite sensor edges. Exposure time and frame interval
+are separate quantities. For a 30 fps shot scanned downwards in 12 ms,
+the example below uses a 930 pixel focal length, k1 of -0.135, p1 of
+0.006 and p2 of -0.009.
+
+```sh
+cargo run --release --no-default-features --features import --example rolling_shutter -- --clip corrected 30 12 down 930 -0.135 0.006 -0.009 track median a.png b.png c.png d.png > motion.csv
+```
+
+| Argument after `--clip` | Meaning |
+| --- | --- |
+| `corrected` | Directory for new `corrected-0000.png`, `corrected-0001.png` and subsequent frames. Use a fresh directory for each run. |
+| `30 12 down` | Frames per second, readout in milliseconds and scan direction. Use `down`, `up`, `right` or `left` in displayed image coordinates. |
+| `930 -0.135 0.006 -0.009` | Calibrated `focal_px k1 p1 p2` at the plate resolution. Enter zero for absent distortion terms. |
+| `track` | Automatically match features over 2 to 96 images. Alternatively supply a midpoint camera CSV path. |
+| `median` | Approximate each frame by a front-facing plane at the median recovered distance. Alternatively supply a positive axial distance in the camera path's world units, or `infinity` for pure rotation or distant scenery. |
+| `a.png b.png ...` | Equally sized input files, in chronological order. |
+
+For known motion use one camera row per image in the format written by
+`reconstruct`. With no rates provided, the example computes central
+differences of positions and relative rotations, with one-sided rates at
+the ends. It also accepts a CSV ending in `vx,vy,vz,wx,wy,wz` for supplied
+world-space velocities. These are world units per second and right-handed
+radians per second, respectively. The output `motion.csv` contains these
+columns and can be reused. Supply a numerical depth or `infinity` when
+using CSV poses, which have no associated point cloud.
+
+### Use rolling poses in Rust
+
+```rust
+use ironshot::{
+    Camera, glam::Vec3,
+    tracking::{Calibration, RollingCamera, RollingError, RollingShutter, ScanDirection},
+};
+
+fn exposure(midpoint: Camera, v: Vec3, omega: Vec3) -> Result<RollingCamera, RollingError> {
+    let lens = Calibration::new([1280, 960], 930., -0.135)
+        .with_tangential(0.006, -0.009);
+    let mut sensor = RollingShutter::new(lens, 0.012);
+    sensor.direction = ScanDirection::TopToBottom;
+    sensor.camera(midpoint, v, omega)
+}
+```
+
+The Rust API takes **seconds**. `RollingShutter::trajectory` converts a
+uniformly sampled camera path into one moving camera per frame. For a
+static point, `RollingCamera::project` solves for the scan time at which
+the projected, distorted position coincides with the scanned sensor line.
+`ray`, `at_pixel` and `time_offset` accept raw pixels. The first pixel
+center is (0.5, 0.5). `rectify` maps a raw observation into the ideal
+midpoint image given its axial distance at exposure. Pass `None` to
+correct rotation and lens distortion only.
+
+For surveyed landmarks, call `camera.refine(&pins)` with normalized
+raw UVs. It jointly fits the midpoint pose, linear velocity and angular
+velocity using robust reprojection residuals and analytic derivatives.
+Use at least ten reliable points spread over depth and at least a quarter
+of the scan. The starting pose must be close. For measured velocities,
+`refine_pose` holds the motion fixed and requires six reliable pins.
+Inspect the returned mask and pixel RMS on the original moving plate.
+
+For unknown landmarks, `sensor.reconstruct(&tracks, fps)` takes raw pixel
+`FeatureTrack` values with optional survey anchors. A pinhole solve provides
+initial depths and poses. Up to five passes transfer observations to the
+midpoint using their estimated depths and line poses, then refit the
+bundle. The solver retains the best pass by reprojection on the original
+plates, charging a penalty for rejected observations. This method needs
+enough overlap and parallax for the initial solve. Use known poses for
+pure rotation or severe skew.
+
+Use `camera.rectification_map(surface)` to correct a decoded frame and
+`camera.distortion_map(surface)` to place an ideal render on the original
+footage. Apply each map with `LensMap::apply` as above. The camera maps
+include the lens warp. Regenerate the table for each new pose and motion.
+
+- `RollingSurface::Infinity` ignores translation.
+- `RollingSurface::Plane { point, normal }` supplies a world-space plane.
+- `RollingSurface::Depth(&depths)` uses positive linear axial distances
+  at **output** pixels. For correction use a depth image from the ideal
+  midpoint camera. For simulation use depths in each instantaneous camera.
+  Convert projected NDC depths first. Invalid depths map to transparency.
+
+For a CAD assembly, render the model once with `camera.midpoint()` at
+the image resolution and call `camera.rectification_from_render(&render)`.
+The returned map converts Ironshot depth values and samples the raw
+footage at the visible CAD surfaces. Background pixels remain transparent.
+This lets nearby and distant parts use different parallax corrections.
+
+A single plane cannot correct parallax at every depth. The map resamples
+colors and copies nearest picking metadata. It does not reconstruct newly
+visible surfaces. The model assumes a rigid scene and constant linear and
+angular velocity within each readout. Split shots at cuts. Rapid
+acceleration, motion blur and independently moving subjects can leave
+residual distortion. Readout time, scan direction and lens calibration
+must be supplied.
+
 ## Prepare a shot
 
 1. Use the resolution and vertical field of view **after** any centered crop.
@@ -288,7 +406,7 @@ accepted surveyed positions.
 
 This CPU solver targets short sequences with a common centered lens.
 It produces sparse points. It does not solve for a shifted principal point,
-zoom, higher-order distortion, rolling shutter, a dense mesh
+zoom, higher-order distortion, unknown sensor timing, a dense mesh
 or a continuous camera spline. A low pixel residual alone
 cannot establish metric accuracy. Check withheld landmarks before using a
 solve for dimensional comparisons.

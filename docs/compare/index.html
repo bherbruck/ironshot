@@ -53,6 +53,7 @@ figure{margin-top:14px}
 <nav><b>Ironshot</b><a href="../">Open studio ↗</a></nav>
 <header><h1>Compare renderers</h1><div id="choices" role="group" aria-label="Scene">
 <button data-id="bearing" aria-pressed="true">Bearing</button>
+<button data-id="coupling" aria-pressed="false">F6 coupling</button>
 <button data-id="dial" aria-pressed="false">Machined dial</button>
 <button data-id="glass" aria-pressed="false">Glass</button>
 <button data-id="mesh" aria-pressed="false">Mesh lights</button>
@@ -81,6 +82,7 @@ figure{margin-top:14px}
 </main>
 <script>
 const notes = {
+ coupling:"Inspect the copper washers, socket recesses and the moving flange at frame 26 of the STEP assembly. The largest difference sits on the right edge of a washer.",
  layers:"Look through the circular grille and both translucent filters. Compare their edges and the shadows on the orange rotor. Switch the left side between CPU and GPU.",
  mesh:"Two triangular lights illuminate a steel sphere. Compare the reflected highlights and shadows at the foot of each light. Switch the left image between CPU and GPU.",
  bearing:"Strip lights reveal the edges of the races and reflections in the steel balls. Look closely at the bronze cage and the holes on the right.",
@@ -93,6 +95,10 @@ const version=document.getElementById("version");
 // [mean absolute error, RMS error, peak absolute error, first peak x, first peak y]
 // Verified against the decoded PNG pairs by web/tests/compare.mjs.
 const errors={
+ "coupling": {
+  "native": [0.436,1.850,85,823,241],
+  "query": [0.434,1.848,86,823,241]
+ },
  "bearing": {
   "native": [0.775,2.53,116,883,558],
   "previous": [0.919,2.916,116,883,558]
@@ -125,7 +131,8 @@ function select(scene,requested){
  version.replaceChildren(...Object.keys(names).filter(k=>Object.hasOwn(options,k)).map(k=>new Option(names[k],k)));
  version.value=key;
  byId("depth").textContent=id==="mesh"?"two":"eight";
- const guide=id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ const guide=id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ document.querySelector("nav a").href=id==="coupling"?"../#coupling":"../";
  byId("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+guide;
  byId("label").textContent="Ironshot · "+names[key];
  const [mean,rms,peak,x,y]=options[key];

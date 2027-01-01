@@ -3,7 +3,7 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
-const source = ["timeline", "audio", "sequence", "film"]
+const source = ["timeline", "audio", "plate", "sequence", "film"]
   .map((file) => readFileSync(new URL("../" + file + ".js", import.meta.url), "utf8"))
   .join("\n");
 const { WaveAsset, Soundtrack, FilmProject, ViewerProject } = runInNewContext(

@@ -3,8 +3,7 @@
 //! to one after normalization, so a flat spectrum stays neutral.
 
 use super::{
-    PreparedScene, Ray, Sample,
-    bvh::Hit,
+    CameraSegment, PreparedScene, Sample,
     passes::{LightPass, LightSource, PixelLayers, Recorder},
 };
 use crate::Material;
@@ -56,27 +55,95 @@ impl Band {
 impl PreparedScene<'_> {
     pub(super) fn path(
         &self,
-        ray: Ray,
-        next: Option<Hit>,
+        segment: CameraSegment,
+        coverage: f32,
+        sample: Sample,
+        mut lighting: Option<&mut PixelLayers<'_>>,
+    ) -> (Vec3, f32) {
+        let mut color = Vec3::ZERO;
+        let mut opacity = coverage;
+        if coverage > 0. {
+            color = self.component(segment, coverage, sample, lighting.as_deref_mut());
+        }
+        if coverage < 1. {
+            // A hole in the surface coverage can expose a longer path
+            // through the same volume. Use a distinct weighted trace for
+            // that branch, retaining the same camera sample.
+            let uncovered = 1. - coverage;
+            if !self.volumes.is_empty() {
+                color += self.component(
+                    CameraSegment {
+                        next: None,
+                        ..segment
+                    },
+                    uncovered,
+                    sample,
+                    lighting,
+                );
+                if self.transparent {
+                    let t = self.grid_transmission(&segment.ray, segment.near, segment.far, true);
+                    opacity =
+                        1. - uncovered * t.dot(Vec3::new(0.2126, 0.7152, 0.0722)).clamp(0., 1.);
+                }
+            } else if !self.transparent {
+                let backdrop = self.scene.lighting.background * uncovered;
+                color += backdrop;
+                if let Some(pixel) = lighting {
+                    let mut record = Recorder::new(pixel);
+                    record.primary(LightPass::Environment, backdrop);
+                    record.source(LightSource::Background, backdrop);
+                    record.commit(pixel);
+                }
+            }
+        }
+        (color, opacity)
+    }
+
+    fn component(
+        &self,
+        mut segment: CameraSegment,
+        coverage: f32,
+        sample: Sample,
+        mut lighting: Option<&mut PixelLayers<'_>>,
+    ) -> Vec3 {
+        // A camera inside refractive glass already participates in the
+        // solid's free-flight process. Keep the competing clocks there.
+        if self.volumes.is_empty()
+            || segment.next.is_some_and(|h| {
+                let material = &self.scene.instances[h.instance].material;
+                !h.front_face && material.transmission > 0.
+            })
+        {
+            return self.spectral_path(segment, coverage, sample, lighting);
+        }
+        let (through, collision) = self.camera_flights(&segment, sample);
+        segment.flight = Some(through);
+        let mut result = self.spectral_path(segment, coverage, sample, lighting.as_deref_mut());
+        if let Some(event) = collision {
+            segment.flight = Some(event);
+            result += self.spectral_path(segment, coverage, sample, lighting);
+        }
+        result
+    }
+
+    fn spectral_path(
+        &self,
+        segment: CameraSegment,
         coverage: f32,
         sample: Sample,
         lighting: Option<&mut PixelLayers<'_>>,
     ) -> Vec3 {
-        if next.is_none() && self.transparent {
-            return Vec3::ZERO;
-        }
         // The first path is a normal RGB path until it meets dispersive
         // glass. Replay only affected paths, keeping random choices common
         // across channels so noise does not create artificial color fringes.
         let mut red = Band::new(0);
         let mut passes = lighting.as_deref().map(Recorder::new);
-        let mut rgb = self.trace_band(ray, next, sample, &mut red, None, passes.as_mut());
+        let mut rgb = self.trace_band(segment, sample, &mut red, None, passes.as_mut());
         if red.wavelength.is_some() {
             for channel in 1..3 {
                 let mut other = lighting.as_deref().map(Recorder::new);
                 let color = self.trace_band(
-                    ray,
-                    next,
+                    segment,
                     sample,
                     &mut Band::new(channel),
                     None,
@@ -88,17 +155,10 @@ impl PreparedScene<'_> {
                 }
             }
         }
-        if next.is_some() && coverage < 1.0 {
-            let backdrop = if self.transparent {
-                Vec3::ZERO
-            } else {
-                self.scene.lighting.background * (1.0 - coverage)
-            };
-            rgb = rgb * coverage + backdrop;
+        if coverage < 1.0 {
+            rgb *= coverage;
             if let Some(src) = &mut passes {
                 src.scale(coverage);
-                src.primary(LightPass::Environment, backdrop);
-                src.source(LightSource::Background, backdrop);
             }
         }
         if let (Some(dst), Some(src)) = (lighting, passes) {

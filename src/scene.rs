@@ -70,6 +70,21 @@ impl Mesh {
         })
     }
 
+    /// Move the local origin to a pivot while retaining all face and vertex attributes.
+    /// Postmultiply the instance transform by `Mat4::from_translation(pivot)`
+    /// to keep the original placement before animating a rotation about the pivot.
+    pub fn with_origin(mut self, pivot: Vec3) -> Result<Self, MeshError> {
+        for (index, p) in self.positions.iter_mut().enumerate() {
+            *p -= pivot;
+            if !p.is_finite() {
+                return Err(MeshError::Position(index));
+            }
+        }
+        self.min -= pivot;
+        self.max -= pivot;
+        Ok(self)
+    }
+
     /// Supply the source CAD face label of each triangle. Labels may repeat.
     pub fn with_faces(mut self, faces: Vec<u32>) -> Result<Self, MeshError> {
         if faces.len() != self.indices.len() {

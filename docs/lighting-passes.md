@@ -24,7 +24,7 @@ denoising. For example, render the built-in scene with 32 samples per pixel.
 cargo run --release --bin ironshot -- --trace 32 --multilayer --lighting-passes --output layers.exr
 ```
 
-To use GPU compute or Vulkan ray queries, follow the [GPU capture example](light-groups.md#gpu-capture-and-offline-viewer). Camera rays starting inside homogeneous, fully transmissive scattering glass infer the first medium from a back-facing boundary. A nearer unrelated object can obscure this boundary. For embedded mesh lamps, [the GPU test](../tests/light_groups.rs) compares direct volume energy against the single-scatter integral. CPU-only features such as photon maps and fibre scattering retain their CPU restriction.
+To use GPU compute or native ray queries, follow the [GPU capture example](light-groups.md#gpu-capture-and-offline-viewer). Camera rays starting inside homogeneous, fully transmissive scattering glass infer the first medium from a back-facing boundary. A nearer unrelated object can obscure this boundary. For embedded mesh lamps, [the GPU test](../tests/light_groups.rs) compares direct volume energy against the single-scatter integral. Photon maps require CPU rendering. [GPU fibre scattering](gpu-fiber.md) works through the Rust API.
 
 ## Reconstruct and edit
 

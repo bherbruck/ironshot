@@ -3,6 +3,52 @@ use crate::{Camera, Projection};
 use bytemuck::{Pod, Zeroable};
 use wgpu::{Buffer, BufferUsages, ComputePipeline, util::DeviceExt};
 
+pub(super) fn kernels<const N: usize>(
+    device: &Device,
+    names: [&str; N],
+) -> Result<[ComputePipeline; N], GpuError> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Matte coverage"),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("../trace/geometry.wgsl"),
+                "\n",
+                include_str!("../trace/atlas.wgsl"),
+                "\n",
+                include_str!("../lighting.wgsl"),
+                "\n",
+                include_str!("../sampler.wgsl"),
+                "\n",
+                include_str!("../trace/scatter.wgsl"),
+                "\n",
+                include_str!("../trace/alpha.wgsl"),
+                "\n",
+                include_str!("coverage.wgsl"),
+                "\n",
+                include_str!("surface.wgsl")
+            )
+            .into(),
+        ),
+    });
+    let pipeline = |name| {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(name),
+            layout: None,
+            module: &shader,
+            entry_point: Some(name),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    };
+    let kernels = names.map(pipeline);
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        return Err(GpuError::Validation(error.to_string()));
+    }
+
+    Ok(kernels)
+}
+
 pub(super) struct Pipelines {
     sum: ComputePipeline,
     rank: ComputePipeline,
@@ -11,41 +57,7 @@ pub(super) struct Pipelines {
 
 impl Pipelines {
     pub fn new(device: &Device, queue: &Queue) -> Result<Self, GpuError> {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Matte coverage"),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("../trace/geometry.wgsl"),
-                    "\n",
-                    include_str!("../lighting.wgsl"),
-                    "\n",
-                    include_str!("../sampler.wgsl"),
-                    "\n",
-                    include_str!("../trace/scatter.wgsl"),
-                    "\n",
-                    include_str!("../trace/alpha.wgsl"),
-                    "\n",
-                    include_str!("coverage.wgsl")
-                )
-                .into(),
-            ),
-        });
-        let pipeline = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(name),
-                layout: None,
-                module: &shader,
-                entry_point: Some(name),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let sum = pipeline("accumulate");
-        let rank = pipeline("rank");
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(GpuError::Validation(error.to_string()));
-        }
+        let [sum, rank] = kernels(device, ["accumulate", "rank"])?;
         let net = &crate::trace::NET[..64];
         let net = device
             .create_texture_with_data(
@@ -144,6 +156,52 @@ struct Bin {
 }
 type Pixel = [Bin; 6];
 
+pub(super) fn globals(
+    device: &Device,
+    camera: Camera,
+    size: [u32; 2],
+    counts: [u32; 4],
+    paths: [u32; 2],
+    weight: f32,
+) -> Buffer {
+    let [width, height] = size;
+    let aspect = width as f32 / height as f32;
+    let forward = camera.forward();
+    let right = forward.cross(camera.up.normalize()).normalize();
+    let up = right.cross(forward);
+    let (scale, focus) = match camera.projection {
+        Projection::Perspective { fov_y } => (
+            (0.5 * fov_y).tan(),
+            camera
+                .focus_distance
+                .unwrap_or_else(|| camera.eye.distance(camera.target)),
+        ),
+        Projection::Orthographic { height } => (0.5 * height, 0.),
+    };
+    let globals = Globals {
+        vp: camera.view_projection(aspect).to_cols_array(),
+        eye: camera.eye.extend(focus).into(),
+        forward: forward.extend(camera.lens_radius).into(),
+        right: (right * (scale * aspect)).extend(camera.near).into(),
+        up: (up * scale).extend(camera.far).into(),
+        ambient: [weight, 0., 0., 0.],
+        counts,
+        image: [width, height, paths[0], paths[1]],
+        sampling: [
+            0,
+            0,
+            (1. / width as f32).to_bits(),
+            (1. / height as f32).to_bits(),
+        ],
+        ..Globals::zeroed()
+    };
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Matte camera"),
+        contents: bytemuck::bytes_of(&globals),
+        usage: BufferUsages::UNIFORM,
+    })
+}
+
 pub(super) struct Batch<'a> {
     device: &'a Device,
     queue: &'a Queue,
@@ -222,65 +280,23 @@ impl<'a> Batch<'a> {
         })
     }
 
-    fn globals(&self, tap: &Tap, index: u32, start: u32, count: u32) -> Buffer {
-        let [width, height] = self.size;
-        let aspect = width as f32 / height as f32;
-        let camera = tap.camera;
-        let forward = camera.forward();
-        let right = forward.cross(camera.up).normalize();
-        let up = right.cross(forward);
-        let (scale, focus) = match camera.projection {
-            Projection::Perspective { fov_y } => (
-                (0.5 * fov_y).tan(),
-                camera
-                    .focus_distance
-                    .unwrap_or_else(|| camera.eye.distance(camera.target)),
-            ),
-            Projection::Orthographic { height } => (0.5 * height, 0.),
-        };
-        let globals = Globals {
-            eye: camera.eye.extend(focus).into(),
-            forward: forward.extend(camera.lens_radius).into(),
-            right: (right * (scale * aspect)).extend(camera.near).into(),
-            up: (up * scale).extend(camera.far).into(),
-            ambient: [tap.weight, 0., 0., 0.],
-            counts: [self.capacity, tap.world.node_count, start, index],
-            image: [width, height, self.samples, count],
-            sampling: [
-                0,
-                0,
-                (1. / width as f32).to_bits(),
-                (1. / height as f32).to_bits(),
-            ],
-            ..Globals::zeroed()
-        };
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Matte camera"),
-                contents: bytemuck::bytes_of(&globals),
-                usage: BufferUsages::UNIFORM,
-            })
-    }
-
     pub fn record(&self, pipelines: &Pipelines, taps: &[Tap], start: u32, remaining: u32) -> u32 {
         let count = self.pixels.min(remaining);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.bins, 0, None);
-        let mut dispatch = |pipeline: &ComputePipeline, entries: &[wgpu::BindGroupEntry<'_>]| {
-            let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Matte inputs"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries,
-            });
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
-        };
         for (index, tap) in taps.iter().enumerate() {
             let world = &tap.world;
-            let globals = self.globals(tap, index as u32, start, count);
+            let globals = globals(
+                self.device,
+                tap.camera,
+                self.size,
+                [self.capacity, world.node_count, start, index as u32],
+                [self.samples, count],
+                tap.weight,
+            );
             dispatch(
+                self.device,
+                &mut encoder,
                 &pipelines.sum,
                 &[
                     binding(0, &globals),
@@ -298,15 +314,19 @@ impl<'a> Batch<'a> {
                     binding(13, &tap.materials),
                     binding(14, &self.bins),
                 ],
+                count,
             );
             if index + 1 == taps.len() {
                 dispatch(
+                    self.device,
+                    &mut encoder,
                     &pipelines.rank,
                     &[
                         binding(0, &globals),
                         binding(14, &self.bins),
                         binding(15, &self.ranks),
                     ],
+                    count,
                 );
             }
         }
@@ -327,31 +347,58 @@ impl<'a> Batch<'a> {
         start: u32,
         count: u32,
     ) -> Result<Option<(u32, u32)>, GpuError> {
-        let end = u64::from(count) * size_of::<Pixel>() as u64;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.staging
-            .map_async(wgpu::MapMode::Read, ..end, move |result| {
-                let _ = tx.send(result);
-            });
-        let result = (|| {
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|e| GpuError::Readback(e.to_string()))?;
-            rx.try_recv()
-                .map_err(|e| GpuError::Readback(e.to_string()))?
-                .map_err(|e| GpuError::Readback(e.to_string()))?;
-            let bytes = self
-                .staging
-                .get_mapped_range(..end)
-                .map_err(|e| GpuError::Readback(e.to_string()))?;
-            Ok(unpack(output, start, bytemuck::cast_slice(&bytes)))
-        })();
-        self.staging.unmap();
-        result
+        read(self.device, &self.staging, count, |pixels| {
+            unpack(output, start, pixels)
+        })
     }
 }
 
-fn binding(binding: u32, buffer: &Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(super) fn dispatch(
+    device: &Device,
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &ComputePipeline,
+    entries: &[wgpu::BindGroupEntry<'_>],
+    count: u32,
+) {
+    let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Matte inputs"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries,
+    });
+    let mut pass = encoder.begin_compute_pass(&Default::default());
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &bindings, &[]);
+    pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+}
+
+pub(super) fn read<T: Pod, R>(
+    device: &Device,
+    staging: &Buffer,
+    count: u32,
+    unpack: impl FnOnce(&[T]) -> R,
+) -> Result<R, GpuError> {
+    let end = u64::from(count) * size_of::<T>() as u64;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    staging.map_async(wgpu::MapMode::Read, ..end, move |result| {
+        let _ = tx.send(result);
+    });
+    let result = (|| {
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::Readback(e.to_string()))?;
+        rx.try_recv()
+            .map_err(|e| GpuError::Readback(e.to_string()))?
+            .map_err(|e| GpuError::Readback(e.to_string()))?;
+        let bytes = staging
+            .get_mapped_range(..end)
+            .map_err(|e| GpuError::Readback(e.to_string()))?;
+        Ok(unpack(bytemuck::cast_slice(&bytes)))
+    })();
+    staging.unmap();
+    result
+}
+
+pub(super) fn binding(binding: u32, buffer: &Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),

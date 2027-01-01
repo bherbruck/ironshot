@@ -25,6 +25,7 @@ COPY --from=build /build/licenses/ /usr/share/doc/ironshot/
 COPY container/nginx.conf /etc/nginx/nginx.conf
 COPY --chmod=755 container/entrypoint.sh /usr/local/bin/ironshot-entrypoint
 COPY examples/showreel.json /usr/share/doc/ironshot/showreel.json
+COPY examples/coupling.glb /usr/share/doc/ironshot/coupling.glb
 COPY dist/ironshot.html /srv/ironshot/index.html
 ENV XDG_RUNTIME_DIR=/tmp/ironshot
 USER 10001:10001

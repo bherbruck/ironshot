@@ -23,6 +23,42 @@ fn cube(position: Vec3) -> Scene {
     scene
 }
 #[test]
+fn resolved_passes_validate_gpu_data_before_export() {
+    use ironshot::trace::passes::{Coverage, MaterialIds, Surface};
+    let ids = MaterialIds::from_scene(&cube(Vec3::ZERO));
+    let sample = Surface {
+        part: 1,
+        depth: 3.,
+        ..Default::default()
+    };
+    let mut full = Coverage::default();
+    full.0[0] = (1, 1.);
+    let mut missing = full;
+    missing.0[0].0 = 2;
+    let build = |size, samples, object, material| {
+        Passes::from_surfaces(size, samples, vec![object], vec![material], &ids)
+    };
+    let valid = build([1, 1], vec![sample], full, full).unwrap();
+    assert_eq!(valid.surfaces()[0].depth, 3.);
+    assert!(build([u32::MAX, 2], vec![], full, full).is_err());
+    assert!(build([1, 1], vec![], full, full).is_err());
+    assert!(
+        build(
+            [1, 1],
+            vec![Surface {
+                depth: f32::NAN,
+                ..sample
+            }],
+            full,
+            full
+        )
+        .is_err()
+    );
+    assert!(build([1, 1], vec![Surface { part: 2, ..sample }], full, full).is_err());
+    assert!(build([1, 1], vec![sample], missing, full).is_err());
+    assert!(build([1, 1], vec![sample], full, missing).is_err());
+}
+#[test]
 fn material_mattes_reduce_after_merging_all_contributing_objects() {
     use ironshot::trace::passes::{Coverage, MaterialIds};
     let camera = camera();

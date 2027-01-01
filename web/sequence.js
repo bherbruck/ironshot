@@ -4,6 +4,7 @@ class ShotSequence {
   length = 0;
   entries = [];
   tracks = [];
+  plateGrade;
 
   constructor(items = [], fps = 24) {
     if (!Number.isInteger(fps) || fps < 1 || fps > 240)
@@ -19,6 +20,7 @@ class ShotSequence {
       fadeOut: 0,
       ...shot,
     }));
+    const plates = new Set();
     for (const [index, shot] of this.items.entries()) {
       const { track, gap, opacity, transparent, fadeIn, fadeOut } = shot;
       if (
@@ -40,7 +42,14 @@ class ShotSequence {
         throw RangeError("Use whole frames from 0 to 72,000 for gaps and fades.");
       const row = (this.tracks[track] ??= []);
       const { first, last, rate, transition, overlap, name } = shot;
-      const max = shot.project?.state?.track?.lastFrame;
+      if (shot.plate) {
+        if (!(shot.plate instanceof PlateClip) || shot.project) throw Error("Invalid plate shot.");
+        plates.add(shot.plate.asset);
+        this.plateGrade ??= shot.plate.settings.grade;
+        if (this.plateGrade !== shot.plate.settings.grade)
+          throw Error("Use one display transform for the film.");
+      }
+      const max = shot.plate?.maxFrame ?? shot.project?.state?.track?.lastFrame;
       if (
         !Number.isSafeInteger(max) ||
         !Number.isSafeInteger(first) ||
@@ -61,6 +70,7 @@ class ShotSequence {
         overlap > 240
       )
         throw RangeError("Choose a transition lasting 1 to 240 frames.");
+      shot.plate?.validate(shot);
       const length = Math.ceil((last - first + 1) / Math.abs(rate));
       const previous = row.at(-1);
       // Resolve transitions inside each track, then stack the resulting images.
@@ -75,6 +85,20 @@ class ShotSequence {
       const entry = { index, shot, start, end, length, mix };
       row.push(entry);
       this.entries.push(entry);
+    }
+    if (Array.from(plates).reduce((n, a) => n + a.bytes.length, 0) > 128 << 20)
+      throw Error("Plate files exceed 128 MiB in total.");
+    // The maximum can only increase on a shot's first frame. Count both
+    // sides of a transition, even when two clips share the same decoder.
+    const media = this.entries.filter(({ shot }) => shot.plate);
+    for (const { start } of media) {
+      const pixels = media.reduce((n, entry) => {
+        if (start < entry.start || start >= entry.end) return n;
+        const { width, height } = entry.shot.plate.asset;
+        return n + width * height;
+      }, 0);
+      if (pixels > 33554432)
+        throw Error("Simultaneous plates exceed 32 megapixels. Reduce their source dimensions.");
     }
   }
 
@@ -112,7 +136,7 @@ class ShotSequence {
         layers.push(layer(this.entries[last.index - 1], "hold"), layer(last, transition, mix));
       }
     }
-    return { layers, transition, mix };
+    return { layers, transition, mix, grade: this.plateGrade };
   }
 }
 
@@ -122,6 +146,8 @@ class SequenceRenderer {
   #players = new Map();
   #reader;
   #mixer;
+  #plates = new PlatePool();
+  #grade;
 
   constructor(prepare, output, gpu) {
     this.prepare = prepare;
@@ -130,6 +156,7 @@ class SequenceRenderer {
   }
 
   clear() {
+    this.#plates.clear();
     for (const { player } of this.#players.values()) player.free();
     this.#players.clear();
     this.#reader = null;
@@ -137,6 +164,11 @@ class SequenceRenderer {
     this.#mixer = null;
     this.output.width = 1;
     this.output.height = 1;
+  }
+
+  async resolveFrame(sequence, frame, current) {
+    const plan = sequence.sample(frame);
+    return this.#plates.prepare(plan, current);
   }
 
   #pose({ shot, frame }, aspect, traceDevice) {
@@ -150,6 +182,7 @@ class SequenceRenderer {
         this.#players.delete(oldest);
       }
       ready = this.prepare(project);
+      if (this.#grade) ready.player.defer_grade();
     }
     this.#players.set(project, ready);
     const { player, timeline, activeTrack } = ready;
@@ -168,7 +201,12 @@ class SequenceRenderer {
     return player;
   }
 
-  job({ layers }, width, height, device, limit, flatten = false) {
+  job({ layers, grade }, width, height, device, limit, flatten = false) {
+    if (this.#grade !== grade) {
+      for (const { player } of this.#players.values()) player.free();
+      this.#players.clear();
+      this.#grade = grade;
+    }
     const canvas = this.output;
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
@@ -177,10 +215,12 @@ class SequenceRenderer {
     // when the browser unpremultiplies a saved PNG.
     const output = canvas.getContext("2d", { alpha: true, willReadFrequently: !device });
     // No copy or readback for ordinary GPU cuts. Composite only when needed.
-    const direct = layers.length === 1 && layers[0].opacity === 1 && !layers[0].shot.transparent;
+    const direct =
+      !grade && layers.length === 1 && layers[0].opacity === 1 && !layers[0].shot.transparent;
     if (!direct) {
       this.#mixer ??= new wasm_bindgen.FrameMixer();
       this.#mixer.begin(width, height);
+      if (grade) this.#mixer.grade(grade);
       if (device) {
         this.#reader ??= document
           .createElement("canvas")
@@ -197,6 +237,18 @@ class SequenceRenderer {
     const step = () => {
       while (layer < layers.length) {
         const { shot, operation, amount, opacity } = layers[layer];
+        if (shot.plate) {
+          const { position, scale, fit } = shot.plate.settings;
+          this.#mixer.plate(
+            layers[layer].media,
+            shot.plate.asset.width,
+            fit,
+            Float32Array.of(...position, scale, amount, opacity),
+            operation,
+          );
+          layer++;
+          continue;
+        }
         if (!player) {
           device?.transparent(shot.transparent);
           player = this.#pose(layers[layer], width / height, limit ? device : null);
@@ -251,6 +303,7 @@ class SequenceEditor {
   preview = false;
   #layersOpen = false;
   #buttons = [];
+  #plateVersion = 0;
   #cursor;
   #previous;
   #fields = {
@@ -272,6 +325,27 @@ class SequenceEditor {
     this.switchView = switchView;
     this.notify = notify;
     this.sound = new SoundEditor($, this);
+    const picker = (mode) => {
+      $("plateFile").dataset.mode = mode;
+      $("plateFile").click();
+    };
+    $("addPlate").onclick = () => picker("append");
+    $("overlayPlate").onclick = () => picker("overlay");
+    $("replacePlate").onclick = () => picker("replace");
+    $("plateFile").onchange = (event) => {
+      const file = event.target.files[0];
+      event.target.value = "";
+      if (file) this.addPlate(file, event.target.dataset.mode);
+    };
+    for (const id of ["plateScale", "plateX", "plateY", "plateFit", "plateOffset", "plateFps"]) {
+      $(id).onchange = () => this.#editPlate();
+      if ($(id).type === "number")
+        $(id).onkeydown = (e) => {
+          if (e.key === "Enter") $(id).blur();
+        };
+    }
+    $("plateReset").onclick = () => this.#editPlate(true);
+    this.#placement();
     $("filmFps").onchange = () => {
       this.#commit(this.sequence.items, this.selected, $("filmFps").valueAsNumber, this.frame);
     };
@@ -400,6 +474,134 @@ class SequenceEditor {
     }
   }
 
+  async addPlate(file, mode = "append") {
+    const version = ++this.#plateVersion;
+    const source = this.sequence;
+    try {
+      if (file.size > 64 << 20) throw Error("Choose a plate file up to 64 MiB.");
+      const asset = await PlateAsset.open(file.name, new Uint8Array(await file.arrayBuffer()));
+      if (version !== this.#plateVersion || source !== this.sequence) return;
+      const { fps, items, tracks } = source;
+      const selected = items[this.selected];
+      const overlay = mode === "overlay";
+      const replace = mode === "replace";
+      const track = overlay ? tracks.length : (selected?.track ?? 0);
+      const available = overlay ? Math.max(1, source.length - this.frame) : fps * 4;
+      const length = Math.min(
+        72000,
+        asset.video ? Math.max(1, Math.ceil(asset.duration * fps - 1e-6)) : available,
+      );
+      const grade =
+        source.plateGrade ??
+        (items.find((s) => s.project?.state.film?.grade)?.project.state.film.grade || "clip");
+      const old = replace ? selected.plate.settings : {};
+      const plate = new PlateClip(asset, {
+        fps,
+        length,
+        grade,
+        fit: old.fit,
+        position: old.position,
+        scale: old.scale,
+      });
+      const shot = {
+        rate: 1,
+        transition: "cut",
+        overlap: 12,
+        gap: overlay ? this.frame : 0,
+        ...(replace ? selected : {}),
+        name: asset.name.slice(0, 80),
+        track,
+        plate,
+        first: 0,
+        last: replace ? Math.min(length - 1, selected.last) : length - 1,
+      };
+      const position = replace
+        ? this.selected
+        : tracks[track]
+          ? tracks[track].at(-1).index + 1
+          : items.length;
+      const next = [...items];
+      next.splice(position, replace ? 1 : 0, shot);
+      this.#open(true);
+      this.#commit(next, position, fps, undefined, true);
+    } catch (error) {
+      this.notify(error);
+    }
+  }
+
+  // The outline tracks the pointer immediately. Recompose once on release,
+  // so even a high-resolution movie drag makes just one undoable edit.
+  #placement() {
+    const $ = this.$;
+    const program = $("program");
+    const outline = $("plateBounds");
+    program.onwheel = program.ondblclick = (event) => event.stopPropagation();
+    program.onpointerdown = (event) => {
+      event.stopPropagation();
+      const shot = this.sequence.items[this.selected];
+      if (!event.isPrimary || event.button || !shot?.plate || !program.hasAttribute("data-place"))
+        return;
+      const { asset, settings } = shot.plate;
+      const { position, fit, scale } = settings;
+      const rect = program.getBoundingClientRect();
+      const rx = rect.width / asset.width,
+        ry = rect.height / asset.height;
+      const factor = fit === "contain" ? Math.min(rx, ry) : Math.max(rx, ry);
+      outline.style.width = 100 * scale * (fit === "stretch" ? 1 : factor / rx) + "%";
+      outline.style.height = 100 * scale * (fit === "stretch" ? 1 : factor / ry) + "%";
+      const move = (e) => {
+        if (e.pointerId !== event.pointerId) return;
+        const x = (100 * (position[0] + (e.clientX - event.clientX) / rect.width)).toFixed(3);
+        const y = (100 * (position[1] + (e.clientY - event.clientY) / rect.height)).toFixed(3);
+        outline.style.left = x + "%";
+        outline.style.top = y + "%";
+        $("plateX").value = x;
+        $("plateY").value = y;
+      };
+      const finish = (e) => {
+        if (e.pointerId !== event.pointerId) return;
+        program.onpointermove = program.onpointerup = program.onlostpointercapture = null;
+        outline.hidden = true;
+        if (
+          e.type === "pointerup" &&
+          this.sequence.items[this.selected] === shot &&
+          (e.clientX !== event.clientX || e.clientY !== event.clientY)
+        ) {
+          move(e);
+          this.#editPlate();
+        } else this.#paint();
+      };
+      program.setPointerCapture(event.pointerId);
+      program.onpointermove = move;
+      program.onpointerup = program.onlostpointercapture = finish;
+      move(event);
+      outline.hidden = false;
+    };
+  }
+
+  #editPlate(reset = false) {
+    const $ = this.$;
+    const shot = this.sequence.items[this.selected];
+    try {
+      const prev = shot.plate;
+      const plate = new PlateClip(prev.asset, {
+        ...prev.settings,
+        fit: reset ? "contain" : $("plateFit").value,
+        position: reset
+          ? [0.5, 0.5]
+          : [$("plateX").valueAsNumber / 100, $("plateY").valueAsNumber / 100],
+        scale: reset ? 1 : $("plateScale").valueAsNumber / 100,
+        offset: $("plateOffset").valueAsNumber,
+        plate_fps: $("plateFps").valueAsNumber,
+      });
+      const limit = plate.maxFrame;
+      this.#change({ plate, last: Math.min(shot.last, limit) });
+    } catch (error) {
+      this.notify(error);
+      this.#paint();
+    }
+  }
+
   #open(open) {
     this.$("editor").hidden = !open;
     this.$("editSequence").setAttribute("aria-expanded", String(open));
@@ -407,6 +609,7 @@ class SequenceEditor {
   }
 
   restore({ sequence = new ShotSequence(), edit, soundtrack }) {
+    this.#plateVersion++;
     this.sequence = sequence;
     this.sound.restore(soundtrack, edit?.audio);
     this.#layersOpen =
@@ -482,13 +685,13 @@ class SequenceEditor {
   #change(fields) {
     const items = [...this.sequence.items];
     items[this.selected] = { ...items[this.selected], ...fields };
-    const keepTime = ["opacity", "transparent", "fadeIn", "fadeOut"].some(
+    const keepTime = ["opacity", "transparent", "fadeIn", "fadeOut", "plate"].some(
       (field) => field in fields,
     );
     this.#commit(items, this.selected, this.sequence.fps, keepTime ? this.frame : undefined);
   }
 
-  #commit(items, selected, fps = this.sequence.fps, frame) {
+  #commit(items, selected, fps = this.sequence.fps, frame, preview = this.preview) {
     try {
       if (!items.length && this.sound.track.clips.length)
         throw Error("Remove the audio clips before deleting the last picture shot.");
@@ -496,8 +699,11 @@ class SequenceEditor {
       this.#previous = { sequence: this.sequence, selected: this.selected, frame: this.frame };
       this.sequence = next;
       this.selected = selected;
-      this.frame = frame ?? next.entries[selected]?.start ?? 0;
-      this.#mode(this.preview);
+      this.frame = Math.min(
+        Math.max(0, next.length - 1),
+        frame ?? next.entries[selected]?.start ?? 0,
+      );
+      this.#mode(preview);
     } catch (error) {
       this.notify(error);
       this.#paint();
@@ -514,8 +720,29 @@ class SequenceEditor {
     $("programMode").setAttribute("aria-pressed", String(this.preview));
     $("programMode").disabled = !entry;
     $("addShot").hidden = this.preview;
-    $("updateShot").hidden = !entry || this.preview;
-    $("loadShot").hidden = !entry || !this.preview;
+    const plate = entry?.shot.plate;
+    $("updateShot").hidden = !entry || Boolean(plate) || this.preview;
+    $("loadShot").hidden = !entry || Boolean(plate) || !this.preview;
+    $("plateControls").hidden = !plate;
+    $("transparent").parentElement.hidden = Boolean(plate);
+    $("overlayPlate").disabled =
+      this.sequence.tracks.length >= 8 || this.sequence.items.length >= 32;
+    if (plate) {
+      const { fit, position, scale, plate_fps, offset } = plate.settings;
+      $("plateFit").value = fit;
+      $("plateX").value = Number((position[0] * 100).toFixed(6));
+      $("plateY").value = Number((position[1] * 100).toFixed(6));
+      $("plateScale").value = Number((scale * 100).toFixed(6));
+      $("plateFps").value = plate_fps;
+      $("plateOffset").value = offset;
+      $("plateFps").parentElement.hidden = $("plateOffset").parentElement.hidden =
+        !plate.asset.video;
+      $("plateSize").textContent =
+        plate.asset.width +
+        "×" +
+        plate.asset.height +
+        (plate.asset.video ? " · " + plate.asset.duration.toFixed(2) + " s" : "");
+    }
     $("undoShot").disabled =
       !this.#previous || Boolean(this.sound.track.clips.length && !this.#previous.sequence.length);
     $("sequenceTime").value = entry
@@ -548,7 +775,7 @@ class SequenceEditor {
     $("trackUp").disabled = shot.track === tracks.length - 1;
     $("trackDown").disabled = shot.track === 0;
     const first = entry === tracks[shot.track][0];
-    $("shotOut").max = $("shotIn").max = shot.project.state.track.lastFrame;
+    $("shotOut").max = $("shotIn").max = shot.plate?.maxFrame ?? shot.project.state.track.lastFrame;
     $("transition").disabled = first;
     $("overlapLabel").hidden = first || shot.transition === "cut";
     $("leftShot").disabled = first;
@@ -579,6 +806,7 @@ class SequenceEditor {
     }
     for (const { shot, index, start, length, mix } of this.sequence.entries) {
       const button = document.createElement("button");
+      if (shot.plate) button.dataset.plate = shot.plate.asset.video ? "movie" : "image";
       const detail = document.createElement("small");
       const title = document.createElement("strong");
       const mode =
@@ -619,10 +847,14 @@ class SequenceEditor {
     this.#buttons[index].scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
-  show(frame, speed) {
+  show(frame, speed, playing) {
     this.sound.show(frame);
     const layers = this.sequence.sample(frame).layers;
     const $ = this.$;
+    const place =
+      !playing && layers.some(({ index, shot }) => index === this.selected && shot.plate);
+    $("program").toggleAttribute("data-place", place);
+    $("program").title = place ? "Drag to place the selected image or movie" : "";
     const labels = layers.map(
       ({ index, shot, operation }, i) =>
         (i === 0 ? "" : operation === "hold" || operation === "over" ? "  +  " : "  →  ") +

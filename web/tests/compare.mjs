@@ -19,7 +19,8 @@ try {
   const candidate = page.locator("#native");
   const slider = page.locator("input");
   assert.equal(await menu.inputValue(), "query");
-  for (const scene of ["bearing", "dial", "glass", "mesh", "layers"]) {
+  let pairs = 0;
+  for (const scene of ["bearing", "coupling", "dial", "glass", "mesh", "layers"]) {
     await page.click(`button[data-id="${scene}"]`);
     await page.waitForSelector(`#native[src="${scene}-native.png"]`);
     const keys = await menu.locator("option").evaluateAll(options => options.map(o => o.value));
@@ -36,6 +37,7 @@ try {
         "measure", "docs/compare/" + left, "docs/compare/" + right,
       ]));
       assert.equal(await page.locator("#metric b").textContent(), d.mae.toFixed(3));
+      pairs++;
       const detail = await page.locator("#detail").textContent();
       assert(detail.includes(d.rmse.toFixed(3)) && detail.includes(d.peak + " at (" + d.worst.join(", ") + ")"));
       await page.click("#diff");
@@ -54,7 +56,7 @@ try {
   await page.goto(url + "#glass/legacy");
   await page.waitForSelector('#native[src="glass-legacy.png"]');
   assert(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
-  console.log("Verified comparison controls and 12 sets of PNG measurements");
+  console.log("Verified comparison controls and", pairs, "sets of PNG measurements");
 } finally {
   await browser.close();
 }

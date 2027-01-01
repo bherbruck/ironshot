@@ -66,7 +66,7 @@ At 128 samples per pixel, the test's two sheets should contribute approximately 
 
 ## GPU object and material mattes
 
-On native builds, `--gpu --multilayer` computes `CryptoObject` and `CryptoMaterial` on the GPU. Set `--matte-samples` independently of the beauty sample count. The default is eight samples per shutter pose.
+On native builds, `--gpu --multilayer` computes geometry, motion, `CryptoObject` and `CryptoMaterial` passes on the GPU. Set `--matte-samples` independently of the beauty sample count. The default is eight samples per shutter pose.
 
 ```sh
 ironshot --gpu --multilayer --matte-samples 16 -o preview.exr
@@ -98,18 +98,29 @@ fn data_passes(
         gpu.device(), gpu.queue(), size, view, &[], 16,
         |part| ids.get(part.id),
     )?;
-    Ok(Passes::from_coverage(
-        size, view, None, None, objects, materials, ids,
-    )?)
+    let surfaces = mattes::surfaces(
+        gpu.device(), gpu.queue(), size, view, None, None,
+    )?;
+    Ok(Passes::from_surfaces(size, surfaces, objects, materials, ids)?)
 }
 ```
 
-For a static frame, pass `&MaterialIds::from_scene(scene)`. For motion blur, replace the empty exposure slice with up to 16 weighted views. The GPU uses the CPU pass sampler's Sobol sequence, pixel jitter and lens sampling. One spatial sample uses the pinhole center. Visibility runs on the GPU's software BVH even when the beauty pass uses hardware ray queries. Floating-point differences at shared edges and texture cutoffs can change a sample. `Passes::from_coverage` still computes center-ray attributes and optional motion vectors on the CPU.
+For a static frame, pass `&MaterialIds::from_scene(scene)`. For motion blur, replace the empty exposure slice with up to 16 weighted views. The GPU uses the CPU pass sampler's Sobol sequence, pixel jitter and lens sampling. One spatial sample uses the pinhole center. Visibility runs on the GPU's software BVH even when the beauty pass uses hardware ray queries. Floating-point differences at shared edges and texture cutoffs can change a sample.
 
-The native call blocks for readback. It requires six compute storage buffers per shader stage. Different shutter scenes each need their geometry and base-color maps resident. Camera poses sharing one scene reuse those buffers. The initial histogram has eight entries per category. A pixel needing more entries triggers a retry of the affected span with twice as many entries per pixel. Histogram storage stays within 32 MiB per batch. A pixel that cannot fit returns `GpuError::Limit`.
+The native coverage call blocks for readback. It requires six compute storage buffers per shader stage. Different shutter scenes each need their geometry and base-color maps resident. Camera poses sharing one scene reuse those buffers. The initial histogram has eight entries per category. A pixel needing more entries triggers a retry of the affected span with twice as many entries per pixel. Histogram storage stays within 32 MiB per batch. A pixel that cannot fit returns `GpuError::Limit`.
 
-Run the [matte tests](../tests/gpu_mattes.rs) on a native adapter.
+## Center-ray surfaces and motion
+
+`mattes::surfaces` records the first point with positive coverage on a pinhole ray through each pixel center. This gives stable part and face keys, original triangle indices and barycentric weights even on mirrored geometry. The GPU evaluates texture maps for the surface normal, albedo, emission, roughness and metallic channels. The UV channel retains the mesh coordinates before sampler transforms. Depth is world-space distance along the normalized ray.
+
+To get motion vectors, pass previous and next `View` values to `mattes::surfaces` in place of the two `None` arguments. The GPU finds the same point on each neighboring mesh using the center triangle and weights. The part ID and triangle connectivity must match. Vertices, object transforms, cameras, UVs and alpha maps may change.
+
+Each motion vector points from the center pose to the neighboring pose, in pixels with positive Y down. Check `Surface::valid` to distinguish a stationary point from an unavailable correspondence. A hidden or missing part, a changed topology, zero coverage or a point behind the neighboring camera invalidates that direction. A point outside the frame or occluded by another part can still have valid motion.
+
+The surface pass uses seven compute storage buffers and reads back batches of up to 32 MiB. The center texture atlas and the combined buffer for CAD labels, neighboring mesh streams and neighboring alpha maps must each fit one storage binding. `Passes::from_surfaces` combines the GPU results. `Passes::from_coverage` remains available for CPU center-ray geometry with precomputed coverage.
+
+Run the [matte](../tests/gpu_mattes.rs) and [surface](../tests/gpu_surfaces.rs) tests on a native adapter.
 
 ```sh
-cargo test --release --locked --no-default-features --features gpu --test gpu_mattes -- --ignored --test-threads 1
+cargo test --release --locked --no-default-features --features gpu --test gpu_mattes --test gpu_surfaces -- --ignored --test-threads 1
 ```

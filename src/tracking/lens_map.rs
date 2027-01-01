@@ -8,6 +8,7 @@ use rayon::{iter::Either, prelude::*};
 /// Precomputed pixel-center lookup shared by all images in a shot.
 /// Radial-only lenses use one quadrant. A nonzero tangential coefficient
 /// requires a full lookup along the corresponding asymmetric axis.
+/// Rolling-shutter correction builds a new map for each moving frame.
 #[derive(Debug, Clone)]
 pub struct LensMap {
     size: [u32; 2],
@@ -28,6 +29,25 @@ impl Calibration {
 }
 
 impl LensMap {
+    pub(super) fn from_pixels(
+        size: [u32; 2],
+        inverse: impl Fn(usize, Vec2) -> Option<Vec2> + Sync,
+    ) -> Self {
+        let [w, h] = size.map(|n| n as usize);
+        let samples = (0..w * h)
+            .into_par_iter()
+            .map(|i| {
+                let p = vec2((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                inverse(i, p).unwrap_or(Vec2::NAN)
+            })
+            .collect();
+        Self {
+            size,
+            extent: [w, h],
+            samples,
+        }
+    }
+
     fn new(
         lens: Calibration,
         inverse: fn(Calibration, Vec2) -> Option<Vec2>,

@@ -453,6 +453,33 @@ pub struct Solver<'a> {
 }
 
 impl Solver<'_> {
+    pub(crate) fn advance_slice(
+        &mut self,
+        interval: std::ops::Range<f64>,
+    ) -> Result<(), RigidError> {
+        self.scratch
+            .slice(self.world, &mut self.state, self.tick, interval)
+    }
+
+    pub(crate) fn mobility(&self, index: usize) -> (f32, Mat3) {
+        dynamics::mobility(self.world, self.state[index], self.tick)
+    }
+
+    // Only the coupled solver may change velocities between rigid slices.
+    pub(crate) fn coupled_state(&mut self) -> &mut [Body] {
+        &mut self.state[..self.world.bodies.len()]
+    }
+
+    pub(crate) fn finish_tick(&mut self) -> Result<(), RigidError> {
+        self.tick += 1;
+        dynamics::events(self.world, &mut self.state, self.tick);
+        if self.state.iter().any(|body| !body.finite()) {
+            return Err(RigidError::Diverged);
+        }
+        self.display.copy_from_slice(&self.state);
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.state.copy_from_slice(&self.initial);
         self.tick = 0;

@@ -39,7 +39,9 @@ fn mesh_hit(tri:Triangle,hit:Hit,d:vec3f,pdf:f32)->vec3f {
     let side=u32(tri.nb.w);
     let ij=min(vec2u(square*tri.nb.w),vec2u(side-1u));
     let cell=u32(tri.na.w)+ij.x+ij.y*side;
-    return rgb*mis(pdf,mesh_pdf(tri,cell,d,hit.t*hit.t));
+    var pdf_distance=hit.t;
+    // @fiber pdf_distance+=fiber_travel;
+    return rgb*mis(pdf,mesh_pdf(tri,cell,d,pdf_distance*pdf_distance));
 }
 
 struct MeshPoint { position:vec3f, emission:vec3f, index:u32, cell:u32 }

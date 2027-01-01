@@ -38,6 +38,10 @@ impl MaterialIds {
         self.0.get(&part).copied().unwrap_or(0)
     }
 
+    pub(super) fn finishes(&self) -> std::collections::HashSet<u32> {
+        self.0.values().copied().collect()
+    }
+
     #[cfg(feature = "cycles")]
     pub(super) fn assignments(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.0.iter().map(|(&part, &material)| (part, material))

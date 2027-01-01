@@ -1,4 +1,5 @@
 fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
+    // @fiber fiber_travel=0.;
     var ray = start;
     var hit = first;
     var result = vec3f(0.);
@@ -55,6 +56,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             result += weight * cards(ray,min(hit.t,flight),pdf,absorption);
         }
         if SCATTERING && flight<hit.t {
+            // @fiber fiber_travel=0.;
             if depth==globals.counts.z {break;}
             pdf=0.;
             weight *= exp(-absorption*flight);
@@ -127,6 +129,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             // @capture else {aov_light(aov_mesh(tri.object),emission);}
         }
         phase_pdf=0.;
+        // @fiber fiber_travel=0.;
         let min_slope=filter_slope(min_pdf);
         // Lighting sampled at a second scattering point is indirect.
         // @capture aov_indirect=select(0u,1u,depth>0u);
@@ -179,6 +182,18 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             } else {
                 ray=Ray(origin,normalize(event.direction));
             }
+        // @fiber } else if m.medium.x<0. {
+        // @fiber     let surface=Surface(p,p,geo,false,extinction,hit.index);
+        // @fiber     fiber_prepare(tri,hit,v,geo,bias,entering);
+        // @fiber     result+=weight*direct(surface,m,Lobe());
+        // @fiber     let event=fiber_scatter();
+        // @fiber     if event.pdf<=0. {break;}
+        // @fiber     pdf=event.pdf;
+        // @fiber     min_pdf=min(min_pdf,pdf);
+        // @fiber     weight*=event.weight;
+        // @fiber     ray=fiber_spawn(p,event.direction);
+        // @fiber     fiber_travel=max(0.,dot(ray.o-p,event.direction));
+        // @fiber     opaque_bounces++;
         } else {
             opaque_bounces++;
             if transmission>0. {m.albedo.w=min(m.albedo.w/(1.-transmission),1.);}

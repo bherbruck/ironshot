@@ -39,12 +39,17 @@ def device(scene, use_gpu):
 
 
 def camera(scene, job):
-    data = bpy.data.cameras.new("Ironshot lens")
-    obj = attach(data, "Camera")
-    f = Vector(job["forward"]).normalized()
-    r = f.cross(Vector(job["up"])).normalized()
-    obj.matrix_world = Matrix((r, r.cross(f), -f)).transposed().to_4x4()
-    obj.location = job["eye"]
+    index = job.get("animated_camera")
+    if index is None:
+        data = bpy.data.cameras.new("Ironshot lens")
+        obj = attach(data, "Camera")
+        f = Vector(job["forward"]).normalized()
+        r = f.cross(Vector(job["up"])).normalized()
+        obj.matrix_world = Matrix((r, r.cross(f), -f)).transposed().to_4x4()
+        obj.location = job["eye"]
+    else:
+        obj = next(o for o in scene.objects if o.type == "CAMERA" and o.get("ironshot_camera") == index)
+        data = obj.data
     data.clip_start = job["near"]
     data.clip_end = job["far"]
     data.sensor_fit = "VERTICAL"
@@ -195,6 +200,10 @@ def run(j):
         raise RuntimeError("Blender failed to load the exported scene")
     if "frames" in j:
         scene.frame_set(0)
+    # Rebuild lights below in renderer units, without duplicate glTF lamps.
+    for obj in list(scene.objects):
+        if obj.type == "LIGHT":
+            bpy.data.objects.remove(obj, do_unlink=True)
     surfaces(j)
     camera(scene, j)
     lighting(scene, j)

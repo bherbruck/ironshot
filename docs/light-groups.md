@@ -42,7 +42,7 @@ ironshot --gpu --trace 128 --bounces 8 --studio strip --width 960 --height 540 -
 ironshot relight assembly.exr --mattes -o assembly.html
 ```
 
-Add `--ray-query` for [Vulkan hardware traversal](ray-query.md). Keep denoising and temporal filtering off. To isolate a part, click the render. Choose **Material** and click a ball to include all matching steel balls. [Matte controls and limits](passes.md) apply to both this browser export and the native project.
+Add `--ray-query` for [native hardware traversal](ray-query.md). Keep denoising and temporal filtering off. To isolate a part, click the render. Choose **Material** and click a ball to include all matching steel balls. [Matte controls and limits](passes.md) apply to both this browser export and the native project.
 
 In a native Rust host, call `let layers = gpu.render_lighting(scene, camera, frame, Some(&config))?;` on a [GpuPathTracer](../src/gpu/trace/capture.rs). Use `None` for interaction passes alone. Both the returned layers and the frame’s linear plane contain 32-bit floats. The capture shader compiles lazily for each traversal, transparency, scattering and dispersion combination. A staging buffer of up to 64 MiB holds one band. Device limits must accommodate the picking plane, source table and at least one band. The whole CPU-side image remains resident for EXR encoding.
 

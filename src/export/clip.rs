@@ -67,6 +67,10 @@ impl TransformClip {
     pub fn scene(&self) -> &Scene {
         &self.base
     }
+    /// Lenses at the first key, in the order used for each pose.
+    pub fn cameras(&self) -> &[GltfCamera] {
+        self.cameras.as_deref().unwrap_or_default()
+    }
 
     /// Append one pose. Deformed meshes and shear require a different representation.
     pub fn push(&mut self, scene: &Scene) -> Result<(), ExportError> {

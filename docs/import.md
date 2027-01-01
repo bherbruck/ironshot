@@ -1,6 +1,8 @@
 # Import local assets
 
-Enable the `import` feature to load glTF 2.0, GLB, OBJ and STL. The CLI already includes it. See [native Blender input](blend.md) for rendering a Blender project directly with Cycles.
+Enable the `import` feature to load glTF 2.0, GLB, OBJ and STL. The CLI already includes it. Native builds can also open [STEP assemblies](step.md) with an optional Open CASCADE worker. See [native Blender input](blend.md) for rendering a Blender project directly with Cycles.
+
+With a static input, `ironshot housing.obj --bake-motion --frames 96 --fps 24 -o orbit.glb` records the fitted camera orbit while preserving world-space part placement. Use three or more frames. Play the first camera with `--clip 0 --gltf-camera 0` or select **Ironshot orbit** in the viewer. BLEND output uses the same animated camera as the active lens and requires Blender. With `--clip`, baking records the imported animation instead.
 
 ```rust
 use ironshot::import::{load, load_animated};

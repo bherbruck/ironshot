@@ -40,6 +40,8 @@ pub enum Error {
     MaterialId,
     #[error("invalid coverage length, ID, rank or weight")]
     Coverage,
+    #[error("invalid surface length, part ID or sample data")]
+    Surface,
 }
 
 /// Center ray sample. Background pixels have part ID zero and zero vectors.
@@ -359,6 +361,65 @@ impl Passes {
         )
     }
 
+    /// Assemble independently captured center surfaces and ranked mattes
+    /// in row-major order. No geometry or camera traversal is performed.
+    /// The ID table must cover every contributing part across all poses.
+    pub fn from_surfaces(
+        size: [u32; 2],
+        surfaces: Vec<Surface>,
+        objects: Vec<Coverage>,
+        finishes: Vec<Coverage>,
+        materials: &MaterialIds,
+    ) -> Result<Self, Error> {
+        let len = Self::pixel_count(size)?;
+        if surfaces.len() != len
+            || !surfaces.par_iter().all(|s| {
+                (s.part == 0 || materials.get(s.part) != 0)
+                    && s.position.is_finite()
+                    && s.normal.is_finite()
+                    && s.uv.is_finite()
+                    && s.barycentric.is_finite()
+                    && s.albedo.is_finite()
+                    && s.emission.is_finite()
+                    && s.roughness.is_finite()
+                    && s.metallic.is_finite()
+                    && s.depth.is_finite()
+                    && s.depth >= 0.
+                    && s.previous.is_finite()
+                    && s.next.is_finite()
+            })
+        {
+            return Err(Error::Surface);
+        }
+        let known = materials.finishes();
+        if objects.len() != len
+            || finishes.len() != len
+            || !objects.par_iter().zip(&finishes).all(|(o, f)| {
+                o.valid()
+                    && f.valid()
+                    && o.0.iter().all(|&(id, _)| id == 0 || materials.get(id) != 0)
+                    && f.0.iter().all(|&(id, _)| id == 0 || known.contains(&id))
+            })
+        {
+            return Err(Error::Coverage);
+        }
+        Ok(Self {
+            size,
+            surfaces,
+            coverage: objects,
+            material_coverage: Some(finishes),
+            materials: Some(materials.clone()),
+        })
+    }
+
+    fn pixel_count([width, height]: [u32; 2]) -> Result<usize, Error> {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 16_777_216
+        {
+            return Err(Error::Size);
+        }
+        Ok((width * height) as usize)
+    }
+
     fn evaluate(
         size: [u32; 2],
         center: View<'_>,
@@ -368,10 +429,7 @@ impl Passes {
         materials: Option<&MaterialIds>,
     ) -> Result<Self, Error> {
         let [width, height] = size;
-        if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 16_777_216
-        {
-            return Err(Error::Size);
-        }
+        let len = Self::pixel_count(size)?;
         if let Some(ids) = materials {
             ids.validate(center.scene)?;
         }
@@ -386,7 +444,6 @@ impl Passes {
                 .transpose()?,
         ];
         let view = Visibility::new(center, aspect, Bvh::default())?;
-        let len = (width * height) as usize;
         let corner = |pixel: usize| {
             Vec2::new(
                 (pixel % width as usize) as f32,
@@ -400,19 +457,16 @@ impl Passes {
         };
         let (exposure, samples) = match sampling {
             Sampling::Resolved(objects, finishes) => {
-                if objects.len() != len
-                    || finishes.len() != len
-                    || !objects.par_iter().chain(&finishes).all(Coverage::valid)
-                {
+                if objects.len() != len || finishes.len() != len {
                     return Err(Error::Coverage);
                 }
-                return Ok(Self {
+                return Self::from_surfaces(
                     size,
-                    surfaces: (0..len).into_par_iter().map(surface_at).collect(),
-                    coverage: objects,
-                    material_coverage: Some(finishes),
-                    materials: materials.cloned(),
-                });
+                    (0..len).into_par_iter().map(surface_at).collect(),
+                    objects,
+                    finishes,
+                    materials.ok_or(Error::MaterialId)?,
+                );
             }
             Sampling::Camera(taps, samples) => (taps, samples),
         };

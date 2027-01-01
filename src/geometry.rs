@@ -25,6 +25,7 @@ mod remesh;
 pub mod sdf;
 mod sections;
 mod strands;
+mod uv;
 mod validate;
 
 pub use bevel::{BevelOptions, bevel};
@@ -41,6 +42,7 @@ pub use remesh::{
 pub use sections::{LoftOptions, Section, loft, loft_with, sweep, sweep_contours, sweep_oval};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 pub use strands::{StrandOptions, StrandPoint, StrandProfile, strands};
+pub use uv::{UnwrapOptions, UvAtlas, UvIsland, UvMethod, UvStats, unwrap_uv};
 pub use validate::validate_solid;
 
 use crate::{Mesh, MeshError};

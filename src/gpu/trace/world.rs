@@ -1,6 +1,6 @@
 //! World-space BVH serialized in depth-first order. Internal nodes carry
 //! an escape index, so traversal requires no fixed-size stack in WGSL.
-use super::{GpuError, atlas::Atlas, emitters, importance::Distribution};
+use super::{GpuError, atlas::Atlas, emitters, fiber::Models, importance::Distribution};
 use crate::Scene;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
@@ -105,6 +105,7 @@ pub(crate) struct World {
     pub(super) emitters: emitters::Table,
     pub dispersive: bool,
     pub scattering: bool,
+    pub(super) fibers: Models,
     pub alpha: bool,
     pub node_count: u32,
 }
@@ -179,6 +180,7 @@ impl World {
                 })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(
         device: &Device,
         queue: &wgpu::Queue,
@@ -186,6 +188,24 @@ impl World {
         previous: Option<&Self>,
         ray_query: bool,
     ) -> Result<Self, GpuError> {
+        Self::with_fibers(device, queue, scene, previous, ray_query, &Models::new())
+    }
+
+    pub(super) fn with_fibers(
+        device: &Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        previous: Option<&Self>,
+        ray_query: bool,
+        fibers: &Models,
+    ) -> Result<Self, GpuError> {
+        if let Some((&index, _)) = fibers.last_key_value()
+            && index >= scene.instances.len()
+        {
+            return Err(GpuError::Validation(format!(
+                "missing fibre instance {index}"
+            )));
+        }
         let mut triangles = Vec::new();
         let mut objects = Vec::new();
         let mut dispersive = false;
@@ -196,7 +216,12 @@ impl World {
         let mut emission = emitters::Builder::new(scene);
         let max_triangles =
             device.limits().max_storage_buffer_binding_size as usize / size_of::<Triangle>();
-        for inst in scene.instances.iter().filter(|i| i.visible) {
+        for (index, inst) in scene
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.visible)
+        {
             let mesh = &inst.mesh;
             if mesh.indices().len() > max_triangles - triangles.len() {
                 return Err(GpuError::Limit("world-space triangle buffer"));
@@ -214,6 +239,13 @@ impl World {
             scattering |= m.scattering > 0. && m.transmission > 0. && m.metallic < 1.;
             let object = objects.len() as u32;
             let (mut keys, maps) = atlas.maps(inst)?;
+            let fiber = fibers.get(&index);
+            if let Some(&model) = fiber {
+                // The strand frame replaces the normal map. Reuse its
+                // scale lane for an exact integer offset into the atlas.
+                keys[1] = 0;
+                keys[2] = atlas.fiber(inst, index, model)?;
+            }
             if m.alpha_mode != crate::shading::AlphaMode::Opaque {
                 alpha = true;
                 // Preserve the tangent bit in the low lane. Opaque objects
@@ -232,7 +264,13 @@ impl World {
                 emission: m.emission.extend(m.roughness).into(),
                 surface: [m.base_ior, m.clearcoat, m.coat_roughness, m.coat_ior],
                 axis: m.tangent.extend(m.anisotropy).into(),
-                medium: [m.subsurface, m.scattering, m.phase_g, cauchy_b],
+                // Negative subsurface is reserved for the strand kernel.
+                medium: [
+                    if fiber.is_some() { -1. } else { m.subsurface },
+                    m.scattering,
+                    m.phase_g,
+                    cauchy_b,
+                ],
                 glass: m.absorption.extend(m.transmission).into(),
                 keys,
                 maps,
@@ -279,7 +317,11 @@ impl World {
                     f: f.into(),
                     object,
                     face: mesh.face(i),
-                    attributes: atlas.attributes(inst, indices)?,
+                    attributes: if fiber.is_some() {
+                        atlas.fiber_triangle(inst, indices)?
+                    } else {
+                        atlas.attributes(inst, indices)?
+                    },
                     normals,
                 });
             }
@@ -332,6 +374,7 @@ impl World {
             };
         Ok(Self {
             emitters,
+            fibers: fibers.clone(),
             dispersive,
             scattering,
             alpha,

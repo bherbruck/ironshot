@@ -66,6 +66,27 @@ fn center(scene: &PreparedScene<'_>, scale: f32) -> Vec3 {
 }
 
 #[test]
+fn clouds_above_mesh_bounds_filter_parallel_photons_before_refraction() {
+    use crate::trace::{VolumeGrid, VolumeMedium};
+    let scene = studio(false, 1., 1.);
+    let cloud = VolumeGrid::from_fn(
+        Vec3::new(-2., -2., 20.),
+        Vec3::new(2., 2., 21.),
+        [1; 3],
+        VolumeMedium {
+            absorption: Vec3::X * std::f32::consts::LN_2,
+            scattering: std::f32::consts::LN_2,
+            ..Default::default()
+        },
+        |_| 1.,
+    )
+    .unwrap();
+    let shot = prepare(&scene, 256, 0.2).with_volume(cloud);
+    let flux: Vec3 = shot.caustics.unwrap().points.iter().map(|p| p.flux).sum();
+    assert!(flux.abs_diff_eq(Vec3::new(1., 2., 2.), 1e-4), "{flux:?}");
+}
+
+#[test]
 fn lens_focus_is_refraction_and_not_shadow_brightening() {
     let flat = studio(true, 1.0, 1.0);
     let lens = studio(true, 1.5, 1.0);

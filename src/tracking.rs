@@ -9,6 +9,7 @@
 //!
 //! For a rigid 3D scene filmed with a moving camera, [Reconstructor]
 //! recovers both camera poses and landmarks from pixel [FeatureTrack]s.
+//! [RollingShutter] models the time of each sensor line on moving cameras.
 
 use crate::Frame;
 use glam::{DMat3, Vec2};
@@ -29,6 +30,8 @@ pub use lens_map::LensMap;
 pub use pose::{Pin, Solution, solve, track};
 pub use reconstruction::{
     Calibration, FeatureTrack, LensFit, Reconstruction, ReconstructionError, Reconstructor,
+    RollingCamera, RollingError, RollingReconstruction, RollingShutter, RollingSolution,
+    RollingSurface, ScanDirection,
 };
 
 /// Boundary points corresponding to the overlay's TL, TR, BR, BL, in order.

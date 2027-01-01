@@ -54,6 +54,11 @@ impl Player {
         self.shot = Shot::from_model(model)?;
         Ok(())
     }
+    /// For mixed footage, defer the common output transform to the compositor.
+    pub fn defer_grade(&mut self) {
+        self.shot.original.lighting.tone_map = crate::shading::ToneMap::Clip;
+        self.shot.scene.lighting.tone_map = crate::shading::ToneMap::Clip;
+    }
     pub fn film_settings(&mut self, world: bool, z_up: bool, grade: &str) -> Result<(), JsValue> {
         self.shot.film_settings(world, z_up, grade)?;
         Ok(())
@@ -281,6 +286,22 @@ impl FrameMixer {
             transparent,
         )?;
         self.mixer.submit(operation, amount, opacity)?;
+        Ok(())
+    }
+    pub fn grade(&mut self, name: &str) -> Result<(), JsValue> {
+        self.mixer.grade(name)?;
+        Ok(())
+    }
+    /// Placement is [center_x, center_y, scale, transition_fraction, opacity].
+    pub fn plate(
+        &mut self,
+        rgba: &[u8],
+        width: usize,
+        fit: &str,
+        placement: &[f32],
+        operation: &str,
+    ) -> Result<(), JsValue> {
+        self.mixer.plate(rgba, width, fit, placement, operation)?;
         Ok(())
     }
     pub fn capture(

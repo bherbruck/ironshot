@@ -2,9 +2,9 @@
 
 [Open the live viewer](https://bherbruck.github.io/ironshot/). GitHub Pages serves the same file as the offline download. Pushing an updated `dist/ironshot.html` to main deploys it automatically.
 
-Download [ironshot.html](../dist/ironshot.html) using GitHub's download button and open the saved file in a browser. The page embeds Rust WebAssembly, shaders, controls and notices. It makes no network requests and needs no server. The two built-in scenes are generated at runtime.
+Download [ironshot.html](../dist/ironshot.html) using GitHub's download button and open the saved file in a browser. The page embeds Rust WebAssembly, shaders, controls, notices and a six-second [coupling assembly](https://bherbruck.github.io/ironshot/#coupling). It makes no network requests and needs no server. The bearing and gears are generated at runtime. The F6 coupling uses an embedded animated GLB converted from [STEP](step.md) before packaging.
 
-The viewer starts paused at the first frame. Use the scene menu to switch between the exploded thrust bearing and the planetary gear train. Open a local static model for a turntable animation. For animated glTF or GLB, choose a clip and inspect its node transforms, joint skinning and morph weights. Model data stays in the browser.
+The viewer starts paused at the first frame. Choose a scene and press Space to play. Open a local static model for a turntable animation. For animated glTF or GLB, choose a clip and inspect its node transforms, joint skinning and morph weights. Model data stays in the browser.
 
 | Control | Action |
 | --- | --- |
@@ -14,6 +14,7 @@ The viewer starts paused at the first frame. Use the scene menu to switch betwee
 | Animation clip | Switch between animations in a local GLB or glTF |
 | Studio → Model scene or Model camera | Choose a glTF scene or view through an authored camera when available |
 | Sequence | Arrange shots on picture tracks, trim, change speed and add transitions |
+| Sequence → + Plate | Add a local still image or movie to the timeline |
 | Sequence → Layers | Overlay a scene, reorder tracks, adjust opacity and add gaps or fades |
 | Sequence → Audio | Place WAV files, trim and mix clips, preview sound or include it in a WebM |
 | Clip time | Enter seconds and press Enter to inspect an exact pose |
@@ -62,7 +63,9 @@ The reader checks all section lengths before allocating their contents. Single s
 
 Sequences use version 2 with the same header. JSON holds the source, edit state, ordered shots and byte lengths for the pooled assets. The model and HDR sections contain the corresponding concatenated files. Multiple shots from the same loaded file share one copy. Limits are 4 MiB of settings, 64 MiB of models and 32 MiB of HDR data, with the same per-file limits as version 1. The viewer stages each shot in turn before switching projects. During playback it caches at most two decoded shots alongside the source.
 
-Sequences containing audio use version 3. An additional little-endian 32-bit length after the CRC brings the header to 32 bytes. The original WAV files follow the HDR section and participate in the checksum. The JSON manifest stores file sizes, names and each clip's reference into this pool. Copied clips share one file. **Saving includes the entire WAV file, even for trimmed clips.**
+Sequences containing audio without plates use version 3. An additional little-endian 32-bit length after the CRC brings the header to 32 bytes. The original WAV files follow the HDR section and participate in the checksum. The JSON manifest stores file sizes, names and each clip's reference into this pool. Copied clips share one file. **Saving includes the entire WAV file, even for trimmed clips.**
+
+Sequences with plates use version 4. A little-endian 32-bit plate byte count at offset 32 extends the header to 36 bytes. The preceding WAV count may be zero. The final section concatenates the original media files in the order listed in the JSON `plates` table. The payload checksum includes this section. Shared references reuse one copy of a file. **Projects and film ZIPs include complete original movies, including trimmed footage, audio tracks and metadata.**
 
 ## Edit a sequence
 
@@ -85,6 +88,17 @@ Sequences support up to eight picture tracks, 32 shots in total and 72,000 frame
 
 Transitions mix within each track before the result covers lower tracks. CPU rendering applies each shot's exposure, composites premultiplied scene-linear colors and applies the first active shot's tone map once. WebGPU returns graded 8-bit pixels, which the viewer converts back to linear display light for compositing. Traced layers each complete their sample budget before the viewer displays the refined composite. Preview can skip frames while decoding assets. PNG preserves uncovered pixels and partial opacity. The preview, WebM and GIF show uncovered areas over black.
 
+### Add images and video
+
+1. Choose **Sequence → + Plate** or drop a PNG, JPEG or movie into the viewer. This appends the file to the selected track. To start a new track at the current frame instead, use **Layers → Overlay plate**. A still defaults to four seconds when appended and fills the remainder of the edit as an overlay.
+2. Select the shot and set **In**, **Out** and **Speed** as for a model. **Offset** advances the source in seconds before trimming. Moving the offset forward can shorten the available range. **Plate fps** samples the movie at a fixed cadence from 1 to 240 fps. It defaults to the sequence rate at insertion. A movie's embedded audio stays muted. Import a WAV separately for sound.
+3. **Contain** shows the whole image. **Cover** fills the frame and crops the excess. **Stretch** matches the output aspect ratio. After fitting, adjust **Scale** and set the center with **X** and **Y** as percentages from the upper left. Pause and drag in the preview to move the selected plate. Release to apply the outlined placement. **Reset fit** restores the centered, contained image.
+4. Use **Layers** to adjust opacity, gaps, fades or track order. To put a 3D model over a movie, position the model on the upper track and check **Transparent** on that shot. PNG alpha and space outside the image let lower layers show through. Preview, stills and movies use the same placement and source timing.
+
+The viewer accepts local WebM, MP4, M4V and MOV files when the browser can decode and seek the video. Use SDR footage. Limits are 64 MiB per file, 128 MiB of plate assets per sequence, 8,192 pixels per side and 33,554,432 source pixels across active plate layers. The viewer caches up to four decoders and seeks on demand. Long intervals between video keyframes can slow preview. Export waits for each requested sample.
+
+The browser decodes media as 8-bit sRGB. The Rust compositor converts to linear light before premultiplied bilinear sampling, transitions and blending. Films with plates use a shared display transform after compositing, defaulting to `clip`. GPU layers pass through an 8-bit intermediate, so highlights may clip earlier than in CPU rendering. Color profiles, video frame timestamps and decoder rounding can differ from native output.
+
 ### Edit sequence audio
 
 1. Add a picture shot, switch to **Sequence**, then move the playhead to the first frame where you want sound. Choose **Audio → + WAV** or drop a WAV onto the viewer. The waveform appears below the picture tracks. Select a clip from the menu, click its waveform to seek or drag it to move the whole clip.
@@ -99,7 +113,7 @@ The viewer supports eight audio tracks, 32 sound clips, up to 32 MiB per file an
 
 ## Exchange films with the native CLI
 
-Open **Studio → Native film JSON** and choose **Open film**. Select the JSON, local models and WAV files together. You can also drop those files onto the viewer. Try [showreel.json](../examples/showreel.json) on its own for a three-shot edit with camera motion and a dissolve.
+Open **Studio → Native film JSON** and choose **Open film**. Select the JSON, local models, plates and WAV files together. You can also drop those files onto the viewer. Try [showreel.json](../examples/showreel.json) on its own for a three-shot edit with camera motion and a dissolve.
 
 For models in subdirectories, **Open folder** resolves paths relative to the JSON within the selected directory. Select a folder containing one film JSON. In browsers without directory selection, select the JSON and all referenced models together by filename. Duplicate names require a directory selection. The viewer reads only selected local files and never fetches a URL. Embed glTF buffers and textures in each model. A missing file, unsupported edit or model error leaves the current project open.
 
@@ -120,7 +134,9 @@ MP4 rendering requires FFmpeg. The JSON records the sequence frame rate multipli
 - The viewer supports image-relative and world-relative camera angles, orthographic projection, zoom from 0.35 to 4.5, shifts up to 75% of the frame, roll up to 180°, aperture ratios through 0.12 and focus ratios from 0.1 to 2. Each shot supports 2,048 camera keys and 8,192 motion keys. A film can have up to 4 MiB of JSON and 64 MiB of model data.
 - Assembly finishes, ground planes, clip or AgX tone mapping and native strip, softbox and catalog studios transfer. Choose the **Native film** group in the lighting menu for the CLI rigs. Viewer strip lights map to the native strip rig. Viewer softbox and warm presets map to native softbox. Differences in lighting, display transforms and the stage at which layers are blended can change pixel values.
 
-Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Local WAV strips in `sound` retain their track, `start`, `end`, `offset`, `gain_db`, `fade_in`, `fade_out`, `pan`, `gain_keys`, `pan_keys` and time remapping `keys`. Each curve accepts up to 8,192 keys. A remap spans the entire strip. Use **Clear remap** to return to normal playback before changing its duration. Advanced audio routing, triggers, effects, plates and tracking pins need the native renderer.
+Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots carry `plate`, `plate_fps`, `offset`, `fit`, `scale`, `position` and source-time `keys`. Position and scale use fractions in JSON. Unedited remaps retain their timing. Export bakes retimed video to normalized keys. If the requested source span exceeds the output duration or requires more than 8,192 keys, save the portable project or reduce the speed. Numbered image sequences, EXR and tracking pins require native rendering.
+
+Local WAV strips in `sound` retain their track, `start`, `end`, `offset`, `gain_db`, `fade_in`, `fade_out`, `pan`, `gain_keys`, `pan_keys` and time remapping `keys`. Each curve accepts up to 8,192 keys. A remap spans the entire strip. Use **Clear remap** to return to normal playback before changing its duration. Advanced audio routing, triggers and effects need the native renderer.
 
 Native JSON export rejects per-part finish overrides, active HDR lighting and nondefault environment strength, rotation or exposure. Use **Save project** to keep all viewer-specific settings, original key timing, assets and the editable source in a portable `.ironshot` file.
 
@@ -239,10 +255,11 @@ For video export load [movie.js](../web/movie.js) as a classic script and check 
 ## Verify
 
 ```sh
-node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs web/tests/audio.test.mjs
+node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs web/tests/film.test.mjs web/tests/audio.test.mjs web/tests/plate.test.mjs
 npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 node web/tests/audio.mjs dist/ironshot.html
+node web/tests/plates.mjs dist/ironshot.html
 ```
 
 To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run or `CPU_ONLY=1` to disable GPU acceleration and skip that run.
@@ -250,6 +267,8 @@ To test the running Docker viewer, use `node web/tests/browser.mjs http://localh
 The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, glTF scenes, placed cameras, clip selection, exact seeking, failure recovery, camera editing, project and JSON round trips, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page.
 
 The separate audio test runs on CPU, schedules and inspects actual Web Audio buffers, reopens the local film and portable project, then decodes the exported WebM to verify stereo sample count, active interval and silence.
+
+The CPU plate test uses Chromium's VP8 encoder and decoder. It builds local fixtures, seeks forward and backward, checks placement, translucent linear compositing and a transparent model overlay, reopens both project formats and inspects the exported movie.
 
 The sequence test edits three shots, reverses a clip, reorders shots, scrubs a dissolve, restores the edit from a portable project and decodes the exported GIF. The CPU run verifies pixel equality after reopening both a single scene with an HDR panorama and a sequence paused during a transition. It also compares a decoded GIF frame to the keyed preview.
 

@@ -5,7 +5,7 @@
 //! count or scene starts a new image. Submit each recorded pass in order.
 //! If a host discards a command encoder, call [GpuPathTracer::reset].
 //!
-//! The default traversal uses a CPU-built world-space BVH. Native Vulkan
+//! The default traversal uses a CPU-built world-space BVH. Capable native
 //! hosts can opt into experimental hardware ray queries. Camera-only changes
 //! reuse either structure. Glass supports nested closed solids with consistently oriented
 //! normals, GGX transmission, absorption and homogeneous volume scattering.
@@ -29,6 +29,7 @@ mod atlas;
 #[cfg(not(target_arch = "wasm32"))]
 mod capture;
 mod emitters;
+mod fiber;
 #[cfg(not(target_arch = "wasm32"))]
 mod hardware;
 mod importance;
@@ -109,6 +110,7 @@ pub struct GpuPathTracer {
     queue: Queue,
     adapter_name: Option<String>,
     pipelines: Pipelines,
+    fibers: fiber::Models,
     world: Option<World>,
     image: Option<Image>,
     settings: Option<Settings>,
@@ -134,7 +136,7 @@ impl GpuPathTracer {
         Self::open(samples, bounces, false)
     }
 
-    /// Request experimental wgpu ray queries on native Vulkan. If the
+    /// Request experimental wgpu ray queries on the selected native backend. If the
     /// adapter lacks support or rejects the device request, fall back to
     /// the default GPU compute traversal. Check [Self::uses_ray_query].
     /// This opts into wgpu's experimental API risks, including possible
@@ -164,8 +166,7 @@ impl GpuPathTracer {
             Err(_) if ray_query => return Self::headless(samples, bounces),
             result => result?,
         };
-        let mut tracer =
-            pollster::block_on(Self::init(device, queue, samples, bounces, ray_query))?;
+        let mut tracer = Self::init_native(device, queue, samples, bounces, ray_query)?;
         tracer.adapter_name = Some(format!("{} ({:?})", info.name, info.backend));
         Ok(tracer)
     }
@@ -191,7 +192,7 @@ impl GpuPathTracer {
         Self::init(device, queue, samples, bounces, false).await
     }
 
-    /// Use a shared Vulkan device explicitly created with experimental ray
+    /// Use a shared native device explicitly created with experimental ray
     /// queries and acceleration structure limits. Other devices retain
     /// the portable compute path.
     #[cfg(not(target_arch = "wasm32"))]
@@ -202,15 +203,38 @@ impl GpuPathTracer {
         bounces: u32,
     ) -> Result<Self, GpuError> {
         let limits = device.limits();
-        let enabled = device.adapter_info().backend == wgpu::Backend::Vulkan
-            && device
-                .features()
-                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        let enabled = device
+            .features()
+            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
             && limits.max_acceleration_structures_per_shader_stage > 0
             && limits.max_blas_geometry_count > 0
             && limits.max_blas_primitive_count > 0
             && limits.max_tlas_instance_count > 0;
-        pollster::block_on(Self::init(device, queue, samples, bounces, enabled))
+        Self::init_native(device, queue, samples, bounces, enabled)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn init_native(
+        device: Device,
+        queue: Queue,
+        samples: u32,
+        bounces: u32,
+        enabled: bool,
+    ) -> Result<Self, GpuError> {
+        if enabled {
+            match pollster::block_on(Self::init(
+                device.clone(),
+                queue.clone(),
+                samples,
+                bounces,
+                true,
+            )) {
+                // A driver can advertise support but reject a specific shader.
+                Err(GpuError::Validation(_)) => (),
+                result => return result,
+            }
+        }
+        pollster::block_on(Self::init(device, queue, samples, bounces, false))
     }
 
     async fn init(
@@ -237,6 +261,7 @@ impl GpuPathTracer {
             device,
             queue,
             pipelines,
+            fibers: Default::default(),
             transparent: false,
             samples,
             bounces,
@@ -255,7 +280,7 @@ impl GpuPathTracer {
     pub fn adapter_name(&self) -> Option<&str> {
         self.adapter_name.as_deref()
     }
-    /// True when the integrator delegates ray traversal to Vulkan.
+    /// True when the integrator delegates traversal to native ray queries.
     pub fn uses_ray_query(&self) -> bool {
         self.pipelines.ray_query
     }
@@ -360,13 +385,18 @@ impl GpuPathTracer {
             self.settings = Some(settings);
             self.reset();
         }
-        if self.world.as_ref().is_none_or(|w| !w.matches(scene)) {
-            self.world = Some(World::new(
+        if self
+            .world
+            .as_ref()
+            .is_none_or(|w| !w.matches(scene) || w.fibers != self.fibers)
+        {
+            self.world = Some(World::with_fibers(
                 &self.device,
                 &self.queue,
                 scene,
                 self.world.as_ref(),
                 self.uses_ray_query(),
+                &self.fibers,
             )?);
             self.reset();
         }

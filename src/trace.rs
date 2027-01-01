@@ -15,7 +15,7 @@
 //! At volume collisions, explicit samples of embedded mesh and rectangular
 //! lights are combined with phase-function samples.
 //!
-//! For glass and participating media use closed, consistently wound shells.
+//! For glass with uniform interior media use closed, consistently wound shells.
 //! Set [Material::transmission](crate::Material::transmission) to one,
 //! define absorption and scattering in inverse scene units, and increase
 //! [PathTracer::bounces] to cover every crossed interface and volume event.
@@ -35,18 +35,22 @@
 //! event, independent of the configured number of indirect bounces.
 //! Attach a [crate::hair::Fiber] to a swept strand instance with
 //! [PreparedScene::with_fiber] to replace its surface scattering.
+//! Add overlapping [VolumeGrid]s with [PreparedScene::with_volume] for
+//! participating media independent of surface geometry.
 
 mod bvh;
 mod caustics;
 mod dielectric;
 mod dispersion;
 mod emitters;
-mod fiber;
+pub(crate) mod fiber;
 mod guiding;
 pub mod passes;
 mod sampling;
 mod subsurface;
 mod transport;
+mod volume;
+pub use volume::{Phase, VolumeError, VolumeGrid, VolumeMedium, Voxel};
 
 use crate::{Camera, Frame, Scene};
 use bvh::Ray;
@@ -138,6 +142,7 @@ impl PathTracer {
             caustics: None,
             guide: None,
             fibers: Vec::new(),
+            volumes: Vec::new(),
             transparent: false,
             settings: *self,
         }
@@ -153,6 +158,7 @@ impl PathTracer {
             caustics: None,
             guide: None,
             fibers: Vec::new(),
+            volumes: Vec::new(),
             transparent: false,
             settings: *self,
         }
@@ -183,8 +189,19 @@ pub struct PreparedScene<'s> {
     caustics: Option<Box<caustics::PhotonMap>>,
     guide: Option<Box<guiding::Guide>>,
     fibers: Vec<fiber::Binding>,
+    volumes: Vec<VolumeGrid>,
     transparent: bool,
     settings: PathTracer,
+}
+
+/// Clip planes apply only to the primary segment, including its grids.
+#[derive(Clone, Copy)]
+struct CameraSegment {
+    ray: Ray,
+    next: Option<bvh::Hit>,
+    near: f32,
+    far: f32,
+    flight: Option<volume::Flight>,
 }
 
 /// Progressive accumulation tied to a fixed scene, camera and output size.
@@ -346,8 +363,18 @@ impl<'s> PreparedScene<'s> {
                         let sample = Sample::new(pixel, self.settings.seed, 0);
                         let (primary, alpha) =
                             self.bvh.primary(self.scene, &center, hit, far, sample);
-                        sum = self.path(center, primary, alpha, sample, lighting.as_mut());
-                        opacity = alpha;
+                        (sum, opacity) = self.path(
+                            CameraSegment {
+                                ray: center,
+                                next: primary,
+                                flight: None,
+                                near,
+                                far,
+                            },
+                            alpha,
+                            sample,
+                            lighting.as_mut(),
+                        );
                         count = 1;
                     } else {
                         let mut moments = Moments::default();
@@ -379,7 +406,18 @@ impl<'s> PreparedScene<'s> {
                             let first = self.bvh.intersect(&ray, near, far, false);
                             let (primary, alpha) =
                                 self.bvh.primary(self.scene, &ray, first, far, sample);
-                            let value = self.path(ray, primary, alpha, sample, lighting.as_mut());
+                            let (value, alpha) = self.path(
+                                CameraSegment {
+                                    ray,
+                                    next: primary,
+                                    flight: None,
+                                    near,
+                                    far,
+                                },
+                                alpha,
+                                sample,
+                                lighting.as_mut(),
+                            );
                             sum += value;
                             if self.transparent {
                                 opacity += alpha;

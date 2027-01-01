@@ -174,6 +174,7 @@ pub(super) fn write(
         let mut node = json!({"translation":translation.to_array(),"rotation":rotation.to_array()});
         if let Some(view) = views.get(i) {
             node["camera"] = json!(i);
+            node["extras"] = json!({"ironshot_camera":i});
             if let Some(name) = &view.name {
                 node["name"] = json!(name);
             }

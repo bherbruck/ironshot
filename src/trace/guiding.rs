@@ -241,8 +241,14 @@ impl Guide {
                         .bvh
                         .primary(scene.scene, &ray, first, camera.far / axial, sample);
                 let mut band = Band::new(i as usize % 3);
-                let total =
-                    scene.trace_band(ray, next, sample, &mut band, Some(&mut records), None);
+                let segment = super::CameraSegment {
+                    ray,
+                    next,
+                    flight: None,
+                    near: camera.near / axial,
+                    far: camera.far / axial,
+                };
+                let total = scene.trace_band(segment, sample, &mut band, Some(&mut records), None);
                 for record in records.drain(..) {
                     // The contribution after this bounce already contains
                     // BRDF, cosine, reciprocal proposal, MIS and roulette.

@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+
+const source = ["timeline", "audio", "plate", "sequence", "film"]
+  .map((file) => readFileSync(new URL("../" + file + ".js", import.meta.url), "utf8"))
+  .join("\n");
+const { PlateAsset, PlateClip, ShotSequence, FilmProject, ViewerProject, PlatePool, filmArchive } =
+  runInNewContext(
+    source +
+      "\n({PlateAsset,PlateClip,ShotSequence,FilmProject,ViewerProject,PlatePool,filmArchive})",
+    {
+      Blob,
+      TextEncoder,
+      TextDecoder,
+      createImageBitmap: async () => ({ width: 2, height: 1, close() {} }),
+    },
+  );
+const output = {
+  backend: "cpu",
+  quality: "0",
+  format: "webm",
+  resolution: "0",
+  frameStep: "1",
+  animationSamples: "0",
+  gifSize: "320",
+  movieSize: "320",
+};
+const video = Object.assign(new PlateAsset("test.webm", Uint8Array.of(5)), {
+  duration: 8,
+  width: 160,
+  height: 90,
+});
+const still = new PlateAsset(
+  "test.png",
+  Buffer.from("89504e470d0a1a0a0000000d494844520000000200000001", "hex"),
+);
+const base = { fps: 24, length: 48 };
+const shot = { first: 0, last: 47, rate: 1, transition: "cut", overlap: 4, name: "Clip" };
+const sample = (entry) =>
+  Array.from({ length: entry.length }, (_, i) => {
+    const layer = entry.sample(i).layers[0];
+    return layer.shot.plate.frameTime(layer.frame);
+  });
+
+test("sampling honors cadence, fractional offsets, freezes, reverse and exclusive-end keys", () => {
+  const plate = new PlateClip(video, { ...base, plate_fps: 12, offset: 0.5 });
+  assert.equal(plate.frameTime(0), 0.5);
+  assert.equal(plate.frameTime(1), 0.5);
+  assert.equal(plate.frameTime(2), 7 / 12);
+  const anim = new PlateClip(video, {
+    ...base,
+    keys: [
+      [0, 1],
+      [12, 1],
+      [24, 0],
+      [48, 0.5],
+    ],
+  });
+  assert.equal(anim.frameTime(0), 47 / 24);
+  assert.equal(anim.frameTime(11), 47 / 24);
+  assert.equal(anim.frameTime(18), 1);
+  assert.equal(anim.frameTime(24), 0);
+  assert.equal(anim.frameTime(36), 0.5);
+  assert.equal(new PlateClip(still, base).frameTime(71999), 0);
+  for (const patch of [
+    { scale: 0 },
+    { fit: "crop" },
+    { position: [0] },
+    { plate_fps: 241 },
+    { offset: -2 },
+    { keys: [[0, 0.5]] },
+  ]) {
+    assert.throws(() => new PlateClip(video, { ...base, ...patch }));
+  }
+  assert.throws(
+    () => new ShotSequence([{ ...shot, plate: new PlateClip(video, { ...base, offset: 7 }) }]),
+  );
+  assert.throws(() => new PlateAsset("invalid.exr", Uint8Array.of(1)), /EXR/);
+  assert.throws(() => new PlateAsset("large.webm", { length: (64 << 20) + 1 }), /64 MiB/);
+});
+
+test("reject malformed and oversized stills before bitmap allocation", async () => {
+  const png = Buffer.from(still.bytes);
+  png.writeUInt32BE(9000, 16);
+  await assert.rejects(PlateAsset.open("huge.png", png), /dimensions/);
+  await assert.rejects(PlateAsset.open("bad.png", png.subarray(0, 23)), /header/);
+  await assert.rejects(PlateAsset.open("bad.jpg", Buffer.from("ffd8ffe00000", "hex")), /header/);
+  await assert.rejects(
+    PlateAsset.open("huge.jpg", Buffer.from("ffd8ffe00004aaaaffc20008081800180001", "hex")),
+    /dimensions/,
+  );
+});
+
+test("the decode budget counts overlapping samples but permits sequential shots", () => {
+  const asset = Object.assign(new PlateAsset("large.webm", Uint8Array.of(1)), {
+    duration: 2,
+    width: 8192,
+    height: 4096,
+  });
+  const scene = { ...shot, plate: new PlateClip(asset, base) };
+  assert.equal(new ShotSequence([scene, scene]).length, 96);
+  assert.throws(() => new ShotSequence([scene, { ...scene, transition: "wipe" }]), /megapixels/);
+  assert.throws(() => new ShotSequence([scene, { ...scene, track: 1, gap: 1 }]), /megapixels/);
+});
+
+test("native timing retains sampled frames after trims and reverse at alternate rates", () => {
+  for (const rate of [1, -1, 0.5, -0.5, 0.25, -0.25]) {
+    const original = new ShotSequence([
+      {
+        ...shot,
+        first: 4,
+        last: 29,
+        rate,
+        plate: new PlateClip(video, { ...base, plate_fps: 24, offset: 1.5 }),
+      },
+    ]);
+    const { bytes, assets } = FilmProject.write(original);
+    const spec = JSON.parse(new TextDecoder().decode(bytes)).tracks[0][0];
+    assert.equal(assets.size, 1);
+    const reimport = new ShotSequence([
+      {
+        ...shot,
+        last: spec.end - 1,
+        plate: new PlateClip(video, { ...spec, fps: 24, length: spec.end }),
+      },
+    ]);
+    assert.deepEqual(sample(original), sample(reimport));
+  }
+  const fast = new ShotSequence([{ ...shot, rate: 2, plate: new PlateClip(video, base) }]);
+  assert.throws(() => FilmProject.write(fast), /Source span/);
+});
+
+test("mixed native and v4 portable projects deduplicate media and preserve placement", async () => {
+  const spec = {
+    plate: "test.png",
+    start: 0,
+    end: 20,
+    fit: "stretch",
+    position: [0.35, 0.45],
+    scale: 0.75,
+  };
+  const doc = {
+    fps: 20,
+    tracks: [[spec], [{ start: 1, end: 18, transparent: true }], [{ ...spec, opacity: 0.3 }]],
+  };
+  const files = [
+    { name: "edit.json", size: 200, text: async () => JSON.stringify(doc) },
+    { name: "test.png", size: still.bytes.length, arrayBuffer: async () => still.bytes },
+  ];
+  const loaded = await FilmProject.read(files, output);
+  assert.equal(loaded.sequence.plateGrade, "clip");
+  assert.equal(loaded.sequence.items[1].project.state.film.grade, "clip");
+  const file = ViewerProject.packSequence(loaded, loaded.sequence, loaded.edit);
+  const bytes = Buffer.from(await file.arrayBuffer());
+  assert.equal(bytes.readUInt32LE(8), 4);
+  assert.equal(bytes.readUInt32LE(28), 0);
+  assert.equal(bytes.readUInt32LE(32), still.bytes.length);
+  const saved = await ViewerProject.unpack(file);
+  assert.equal(saved.sequence.items[0].plate.asset, saved.sequence.items[2].plate.asset);
+  const { bytes: json, assets } = FilmProject.write(saved.sequence);
+  const native = JSON.parse(new TextDecoder().decode(json));
+  assert.equal(native.tone_map, "clip");
+  assert.deepEqual(native.tracks[0][0], { ...spec, plate_fps: 20 });
+  assert.equal(assets.size, 1);
+  bytes[bytes.length - 1] ^= 1;
+  await assert.rejects(ViewerProject.unpack(new Blob([bytes])), /checksum/);
+  bytes.writeUInt32LE(0xffffffff, 32);
+  await assert.rejects(ViewerProject.unpack(new Blob([bytes])), /128 MiB/);
+});
+
+test("portable v4 keeps WAV and plate pools separate", async () => {
+  const wave = Buffer.from(
+    "524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000",
+    "hex",
+  );
+  const doc = {
+    fps: 24,
+    tracks: [[{ plate: "a.png", start: 0, end: 30 }]],
+    sound: [[{ input: "s.wav", start: 0, end: 20 }]],
+  };
+  const loaded = await FilmProject.read(
+    [
+      { name: "edit.json", size: 200, text: async () => JSON.stringify(doc) },
+      { name: "a.png", size: still.bytes.length, arrayBuffer: async () => still.bytes },
+      { name: "s.wav", size: wave.length, arrayBuffer: async () => wave },
+    ],
+    output,
+  );
+  const file = ViewerProject.packSequence(loaded, loaded.sequence, loaded.edit, loaded.soundtrack);
+  const bytes = Buffer.from(await file.arrayBuffer());
+  assert.equal(bytes.readUInt32LE(28), wave.length);
+  assert.equal(bytes.readUInt32LE(32), still.bytes.length);
+  const restored = await ViewerProject.unpack(file);
+  const film = FilmProject.write(restored.sequence, 1, restored.soundtrack);
+  const { assets } = film;
+  assert.deepEqual(Buffer.from(assets.get("s.wav")), wave);
+  assert.deepEqual(Buffer.from(assets.get("a.png")), still.bytes);
+  const zip = Buffer.from(await filmArchive(film).arrayBuffer());
+  assert.equal(zip.readUInt16LE(zip.length - 12), 3);
+  assert.ok(zip.includes(film.bytes) && zip.includes(wave) && zip.includes(still.bytes));
+});
+
+test("superseded decodes are released before they can paint stale pixels", async () => {
+  const pool = new PlatePool();
+  const mock = Object.assign(new PlateAsset("pending.png", Uint8Array.of(1)), {
+    width: 1,
+    height: 1,
+  });
+  let release,
+    closed = 0,
+    current = true;
+  mock.decoder = () =>
+    new Promise((done) => {
+      release = () =>
+        done({
+          close() {
+            closed++;
+          },
+        });
+    });
+  const sequence = new ShotSequence([{ ...shot, plate: new PlateClip(mock, base) }]);
+  const result = pool.prepare(sequence.sample(1), () => current);
+  await Promise.resolve();
+  current = false;
+  release();
+  assert.equal(await result, undefined);
+  assert.equal(closed, 1);
+  pool.clear();
+});

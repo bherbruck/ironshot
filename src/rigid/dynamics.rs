@@ -57,6 +57,15 @@ fn inverse_inertia(world: &World, body: Body) -> Mat3 {
     }
 }
 
+pub(super) fn mobility(world: &World, body: Body, tick: u64) -> (f32, Mat3) {
+    let m = if body.mass > 0. && u128::from(tick) >= world.tick(body.release) {
+        Mobility::new(world, body)
+    } else {
+        Mobility::FIXED
+    };
+    (m.mass_inv, m.inertia_inv)
+}
+
 fn advance(world: &World, body: &mut Body, gravity: Vec3, dt: f32) {
     body.position += (body.velocity + gravity * (0.5 * dt)) * dt;
     body.velocity += gravity * dt;
@@ -188,6 +197,7 @@ impl Constraint {
 
 #[derive(Default)]
 pub(super) struct Scratch {
+    remaining_sweeps: u32,
     mobility: Vec<Mobility>,
     velocity: Vec<Velocity>,
     pseudo: Vec<Velocity>,
@@ -201,6 +211,7 @@ pub(super) struct Scratch {
 impl Scratch {
     fn begin(&mut self, world: &World) -> Result<(), RigidError> {
         self.impacts.clear();
+        self.remaining_sweeps = world.ccd.map_or(0, |c| u32::from(c.max_substeps));
         self.geometry.remaining = world.mesh_test_limit;
         self.geometry.initialize(world)
     }
@@ -234,15 +245,51 @@ impl Scratch {
         options: ccd::CcdOptions,
         fraction: f32,
     ) -> Result<(), RigidError> {
+        self.sweep(world, bodies, tick, options, 0.0..1.0, f64::from(fraction))
+    }
+
+    /// Split a rigid tick at pressure solves while keeping the collision
+    /// budget, event clock and contact times on the original tick grid.
+    pub fn slice(
+        &mut self,
+        world: &World,
+        bodies: &mut [Body],
+        tick: u64,
+        interval: std::ops::Range<f64>,
+    ) -> Result<(), RigidError> {
+        if let Some(options) = world.ccd {
+            let end = interval.end;
+            return self.sweep(world, bodies, tick, options, interval, end);
+        }
+        if interval.start == 0. {
+            self.begin(world)?;
+        }
+        let dt = ((interval.end - interval.start) / f64::from(world.ticks_per_second)) as f32;
+        self.integrate(world, bodies, tick, dt, dt, interval.end)
+    }
+
+    fn sweep(
+        &mut self,
+        world: &World,
+        bodies: &mut [Body],
+        tick: u64,
+        options: ccd::CcdOptions,
+        interval: std::ops::Range<f64>,
+        fraction: f64,
+    ) -> Result<(), RigidError> {
         let step = 1. / f32::from(world.ticks_per_second);
-        let end = f64::from(step);
-        let target = end * f64::from(fraction);
+        let end = f64::from(step) * interval.end;
+        let target = f64::from(step) * fraction;
         // Resolve pre-existing contacts, including touching parts launched
         // by an impulse at this tick's start, before any sweep.
-        self.begin(world)?;
-        self.integrate(world, bodies, tick, 0., step, 0.)?;
-        let mut elapsed = 0.;
-        for _ in 0..options.max_substeps {
+        if interval.start == 0. {
+            self.begin(world)?;
+        }
+        let mut elapsed = f64::from(step) * interval.start;
+        let duration = (end - elapsed) as f32;
+        self.integrate(world, bodies, tick, 0., duration, interval.start)?;
+        while self.remaining_sweeps > 0 {
+            self.remaining_sweeps -= 1;
             // Use the same look-ahead even for a fractional seek. The seek
             // only shortens the final integration, never the sweep itself.
             let horizon = (end - elapsed) as f32;
@@ -269,8 +316,8 @@ impl Scratch {
                 bodies,
                 tick,
                 advance,
-                step,
-                (elapsed + f64::from(advance)) / end,
+                duration,
+                (elapsed + f64::from(advance)) / f64::from(step),
             )?;
             if finish {
                 return Ok(());

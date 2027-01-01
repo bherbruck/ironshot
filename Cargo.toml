@@ -27,6 +27,10 @@ required-features = ["import"]
 name = "cutouts"
 required-features = ["import"]
 
+[[example]]
+name = "coupling"
+required-features = ["cli"]
+
 [features]
 # Use the same math implementation for supported CPU preview paths across systems.
 portable-math = ["dep:libm", "glam/libm"]

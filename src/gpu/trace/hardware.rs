@@ -1,4 +1,4 @@
-//! Native Vulkan traversal. One BLAS per visible immutable mesh and a
+//! Native ray traversal. One BLAS per visible immutable mesh and a
 //! fresh TLAS for scene changes. The path integrator remains shared.
 use super::GpuError;
 use crate::{Mesh, Scene};
@@ -9,21 +9,20 @@ use wgpu::{
 };
 
 pub(super) fn request(adapter: &wgpu::Adapter, desc: &mut wgpu::DeviceDescriptor<'_>) -> bool {
-    if adapter.get_info().backend != wgpu::Backend::Vulkan
-        || !adapter
-            .features()
-            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    if !adapter
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
     {
         return false;
     }
-    desc.required_features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    desc.required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY;
     desc.required_limits = desc
         .required_limits
         .clone()
         .using_acceleration_structure_values(adapter.limits());
     // SAFETY: This explicit opt-in acknowledges wgpu's experimental API
     // risks, including possible soundness bugs. Report any such bugs to
-    // gfx-rs/wgpu. Request only ray queries, on a supporting Vulkan adapter.
+    // gfx-rs/wgpu. Only request ray queries when advertised by the adapter.
     #[allow(unsafe_code)]
     unsafe {
         desc.experimental_features = wgpu::ExperimentalFeatures::enabled();

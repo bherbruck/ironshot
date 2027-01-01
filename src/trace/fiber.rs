@@ -15,24 +15,25 @@ use glam::{Mat3, Vec3};
 #[cfg(test)]
 mod tests;
 
-pub(super) struct Binding {
+pub(crate) struct Binding {
     index: usize,
     model: Fiber,
-    columns: usize,
-    tube: bool,
-    rows: Vec<Section>,
+    pub(crate) columns: usize,
+    pub(crate) tube: bool,
+    pub(crate) rows: Vec<Section>,
 }
 
 #[derive(Default)]
-struct Section {
-    center: Vec3,
-    tangent: Vec3,
-    across: Vec3,
+pub(crate) struct Section {
+    pub(crate) strand: u32,
+    pub(crate) center: Vec3,
+    pub(crate) tangent: Vec3,
+    pub(crate) across: Vec3,
 }
 
 pub(super) struct Event {
     pub kernel: FiberBsdf,
-    instance: usize,
+    binding: usize,
     strand: u32,
     tube: bool,
     offset: Vec3,
@@ -51,12 +52,6 @@ impl PreparedScene<'_> {
             .instances
             .get(index)
             .ok_or(FiberError::Instance)?;
-        if !model.is_valid() {
-            return Err(FiberError::Parameters);
-        }
-        if instance.material.transmission != 0. {
-            return Err(FiberError::Transmission);
-        }
         let binding = Binding::new(instance, index, model)?;
         match self.fibers.binary_search_by_key(&index, |b| b.index) {
             Ok(i) => self.fibers[i] = binding,
@@ -121,8 +116,8 @@ impl PreparedScene<'_> {
         };
         Some(Event {
             kernel: binding.model.prepare(tangent, view, h.clamp(-1., 1.)),
-            instance: hit.instance,
-            strand: mesh.face(hit.face),
+            binding: i,
+            strand: rows[0].strand,
             tube: binding.tube && hit.front_face,
             offset,
         })
@@ -138,20 +133,30 @@ impl Event {
             return Ray::new(position + self.offset, dir);
         }
         let mut ray = Ray::new(position - self.offset, dir);
+        let binding = &scene.fibers[self.binding];
         if self.tube
             && let Some(exit) = scene.bvh.intersect(&ray, 0., f32::INFINITY, false)
-            && exit.instance == self.instance
+            && exit.instance == binding.index
             && !exit.front_face
-            && scene.scene.instances[exit.instance].mesh.face(exit.face) == self.strand
         {
-            ray.origin += exit.distance * dir - self.offset.length() * exit.normal;
+            let mesh = &scene.scene.instances[exit.instance].mesh;
+            let vertex = mesh.indices()[exit.face][0] as usize;
+            if binding.rows[vertex / binding.columns].strand == self.strand {
+                ray.origin += exit.distance * dir - self.offset.length() * exit.normal;
+            }
         }
         ray
     }
 }
 
 impl Binding {
-    fn new(part: &Instance, index: usize, model: Fiber) -> Result<Self, FiberError> {
+    pub(crate) fn new(part: &Instance, index: usize, model: Fiber) -> Result<Self, FiberError> {
+        if !model.is_valid() {
+            return Err(FiberError::Parameters);
+        }
+        if part.material.transmission != 0. {
+            return Err(FiberError::Transmission);
+        }
         let mesh = &part.mesh;
         let uv = mesh.uvs().ok_or(FiberError::Geometry)?;
         let columns = uv
@@ -199,6 +204,9 @@ impl Binding {
                 ..Default::default()
             });
         }
+        // A reset of V identifies the next guide even after an import
+        // that drops CAD face labels or changes the order of triangles.
+        let mut strand = 0;
         for i in 0..rows.len() {
             let v = uv[i * columns].y;
             let start = i == 0 || uv[(i - 1) * columns].y == 1.;
@@ -206,6 +214,8 @@ impl Binding {
             if start != (v == 0.) || end != (v == 1.) || (!start && uv[(i - 1) * columns].y >= v) {
                 return Err(FiberError::Geometry);
             }
+            strand += u32::from(start);
+            rows[i].strand = strand;
             let a = if start { i } else { i - 1 };
             let b = if end { i } else { i + 1 };
             let chord = rows[b].center - rows[a].center;

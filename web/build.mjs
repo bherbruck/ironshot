@@ -53,9 +53,16 @@ run(bindgen, [
 const source = (file) => readFileSync(join(root, "web", file), "utf8");
 const js = [
   readFileSync(join(out, "ironshot.js"), "utf8"),
-  ...["timeline.js", "gestures.js", "audio.js", "movie.js", "sequence.js", "film.js", "app.js"].map(
-    source,
-  ),
+  ...[
+    "timeline.js",
+    "gestures.js",
+    "audio.js",
+    "movie.js",
+    "plate.js",
+    "sequence.js",
+    "film.js",
+    "app.js",
+  ].map(source),
 ].join("\n");
 const wasm = readFileSync(join(out, "ironshot_bg.wasm")).toString("base64");
 const template = source("index.html");
@@ -63,6 +70,7 @@ const html = template
   .replace("/* style */", () => source("style.css"))
   .replace("/* script */", () => js.replace(/<\/script/gi, "<\\/script"))
   .replace("__WASM__", () => wasm)
+  .replace("__COUPLING__", () => readFileSync(join(root, "examples", "coupling.glb")).toString("base64"))
   .replace("__LICENSE__", () => notices(root));
 const output = join(out, "index.html");
 writeFileSync(output, html);

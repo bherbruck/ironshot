@@ -78,9 +78,10 @@
   function speedText(t) {
     return String(t.speed).replace(/^0\./, ".");
   }
-  function sequenceJob(frame, width, height, limit = 0, flatten = false) {
+  let revision = 0;
+  function sequenceJob(frame, width, height, limit = 0, flatten = false, plan) {
     return compositor.job(
-      editor.sequence.sample(frame),
+      plan ?? editor.sequence.sample(frame),
       width,
       height,
       active === "gpu" ? device : null,
@@ -95,6 +96,7 @@
     timer = setTimeout(() => ($("notice").hidden = true), 5400);
   }
   function queueDraw() {
+    revision++;
     trace.cancel();
     if (animation) {
       cancelAnimationFrame(animation.raf);
@@ -106,13 +108,23 @@
     $("selected").hidden = true;
     if (!raf) raf = requestAnimationFrame(render);
   }
-  function render(now) {
+  async function render(now) {
     raf = 0;
+    const ticket = revision;
     if (timeline.playing) timeline.tick(preview.time(now));
     try {
-      draw();
+      const plan =
+        sourceTimeline && editor.sequence.plateGrade
+          ? await compositor.resolveFrame(
+              editor.sequence,
+              timeline.frame,
+              () => ticket === revision,
+            )
+          : undefined;
+      if (ticket !== revision) return;
+      draw(false, plan);
     } catch (error) {
-      failure(error);
+      if (ticket === revision) failure(error);
       return;
     }
     if (timeline.playing) raf = requestAnimationFrame(advance);
@@ -433,7 +445,7 @@
     cpu.getContext("2d", { alpha: false }).putImageData(image, 0, 0);
     return image.data;
   }
-  function draw(exporting = false) {
+  function draw(exporting = false, plan) {
     const w = Math.max(1, viewport.clientWidth),
       h = Math.max(1, viewport.clientHeight);
     // Cap the bitmap, not the logical viewport. Keep orbit math independent of density.
@@ -449,9 +461,14 @@
       height = Math.max(1, Math.round(h * density));
     if (sourceTimeline) {
       try {
-        sequenceJob(timeline.frame, width, height).step();
-        if (limit && !timeline.playing && !exporting) {
-          const job = sequenceJob(timeline.frame, width, height, limit);
+        sequenceJob(timeline.frame, width, height, 0, false, plan).step();
+        if (
+          limit &&
+          !timeline.playing &&
+          !exporting &&
+          (!plan || plan.layers.some((layer) => !layer.shot.plate))
+        ) {
+          const job = sequenceJob(timeline.frame, width, height, limit, false, plan);
           trace.start(limit, job.step, reportSamples, traceFailed);
         }
         showFrame();
@@ -460,7 +477,7 @@
         if (active !== "gpu") throw error;
         disableGpu();
         notify("WebGPU stopped. Switched to CPU rendering.");
-        return draw(exporting);
+        return draw(exporting, plan);
       }
     }
     pose(w / h);
@@ -497,7 +514,7 @@
     $("frame").value = pad(index);
     if (sourceTimeline) {
       if (frame === undefined) editor.frame = index;
-      editor.show(index, timeline.speed);
+      editor.show(index, timeline.speed, timeline.playing);
       return;
     }
     if (frame === undefined) syncKeyActions(index);
@@ -655,13 +672,17 @@
     if (!files.length) return;
     if (film || files.some((file) => /\.json$/i.test(file.name)))
       return openProject(files[0], files);
+    if (files.length === 1 && PlateAsset.accepts(files[0].name)) {
+      $("file").value = "";
+      return editor.addPlate(files[0]);
+    }
     if (files.length === 1 && /\.wav$/i.test(files[0].name)) {
       $("file").value = "";
       if ($("editor").hidden) $("editSequence").click();
       return editor.sound.add(files[0]);
     }
     if (files.length !== 1)
-      return notify("Choose one model or a film JSON together with its models.");
+      return notify("Choose a single file or a film JSON together with its models and media.");
     return openModel(files[0]);
   }
   function loadModel(model, sceneIndex) {
@@ -672,15 +693,25 @@
   }
   function setLocalModel(model) {
     localModel = model ? { ...model, sceneIndex: engine.scene_index() } : null;
-    if (scene.options.length > 2) scene.remove(2);
-    if (model) scene.add(new Option(model.name, "local"));
+    scene.querySelector('[value="local"]')?.remove();
+    scene.querySelector('[value="coupling"]')?.remove();
+    if (!model?.sample) scene.add(new Option("F6 coupling", "coupling"));
+    if (model) scene.add(new Option(model.sample ? "F6 coupling" : model.name, "local"));
+  }
+  function openCoupling() {
+    const bytes = Uint8Array.from(atob("__COUPLING__"), (c) => c.charCodeAt(0));
+    loadModel({ name: "coupling.glb", bytes, sample: true });
+    engine.select_camera(0);
+    $("gltfCamera").value = "0";
+    queueDraw();
   }
   function showProjectAssets() {
     if (editor.sequence.length) {
       $("projectAssets").hidden = false;
-      $("projectAssets").textContent = editor.sound.track.clips.length
-        ? "Saved projects include the complete WAV files, even for trimmed clips, and all scene assets."
-        : "Saved projects include the source, all shots and their local files.";
+      $("projectAssets").textContent =
+        editor.sound.track.clips.length || editor.sequence.plateGrade
+          ? "Saved projects include complete media files, even for trimmed clips, and all scene assets."
+          : "Saved projects include the source, all shots and their local files.";
       return;
     }
     const assets = [];
@@ -802,7 +833,7 @@
       const tip = bundle
         ? "Extract the ZIP before rendering film.json."
         : film.assets.size
-          ? "Place film.json beside its models and WAV files."
+          ? "Place film.json beside its models and media files."
           : "Saved film.json.";
       $("studio").open = false;
       notify([tip, ...film.notices].join(" "));
@@ -909,6 +940,7 @@
       // Check every referenced camera and model before touching the active
       // source. Drop staged players one at a time to bound the live set.
       for (const { index, shot } of project.sequence?.entries ?? []) {
+        if (shot.plate) continue;
         try {
           prepareProject(shot.project).player.free();
         } catch (error) {
@@ -1094,8 +1126,17 @@
           return;
         }
         if (!posed) {
-          if (sourceTimeline) composite = sequenceJob(index * step, width, height, limit, true);
-          else pose(width / height, index * step);
+          if (sourceTimeline) {
+            const plan = editor.sequence.plateGrade
+              ? await compositor.resolveFrame(
+                  editor.sequence,
+                  index * step,
+                  () => animation === job,
+                )
+              : undefined;
+            if (animation !== job) return;
+            composite = sequenceJob(index * step, width, height, limit, true, plan);
+          } else pose(width / height, index * step);
           showFrame(index * step);
           posed = true;
         }
@@ -1152,14 +1193,41 @@
     report(0);
     job.raf = requestAnimationFrame(tick);
   }
-  function renderStill() {
+  async function renderStill() {
     $("notice").hidden = true;
     toggle(false);
     cancelAnimationFrame(raf);
     raf = 0;
-    const [width, height] = stillSize();
+    const [width, height] = Number($("resolution").value)
+      ? stillSize()
+      : outputSize(
+          Math.max(1, viewport.clientWidth),
+          Math.max(1, viewport.clientHeight),
+          Math.max(
+            1,
+            Math.min(
+              2048,
+              Math.max(viewport.clientWidth, viewport.clientHeight) * devicePixelRatio,
+            ),
+          ),
+        );
+    const ticket = revision;
+    let plan;
+    if (sourceTimeline && editor.sequence.plateGrade) {
+      exportState(true);
+      try {
+        plan = await compositor.resolveFrame(
+          editor.sequence,
+          timeline.frame,
+          () => ticket === revision,
+        );
+      } catch (error) {
+        if (ticket === revision) throw error;
+      }
+      if (ticket !== revision) return;
+    }
     const composite = sourceTimeline
-      ? sequenceJob(timeline.frame, width, height, Number(quality.value))
+      ? sequenceJob(timeline.frame, width, height, Number(quality.value), false, plan)
       : null;
     if (!composite) pose(width / height);
     if (active === "gpu" && Number(quality.value)) {
@@ -1195,11 +1263,12 @@
     download();
     queueDraw();
   }
-  function save() {
+  async function save() {
     try {
       if (busy) return queueDraw();
       if ($("format").value !== "png") return renderAnimation();
-      if (Number($("resolution").value)) return renderStill();
+      if (Number($("resolution").value) || (sourceTimeline && editor.sequence.plateGrade))
+        return await renderStill();
       if (sourceTimeline) {
         if (timeline.playing || !trace.samples) {
           toggle(false);
@@ -1244,6 +1313,7 @@
     engine = new wasm_bindgen.Player("bearing");
     orbit = new OrbitControls(viewport, cameraChanged);
     useBackend("cpu");
+    setLocalModel(null);
     setup("bearing");
     backend.disabled = true;
     $("open").onclick = () => $("file").click();
@@ -1474,9 +1544,11 @@
     scene.onchange = () => {
       importId++;
       try {
-        if (scene.value === "local")
+        if (scene.value === "coupling") return openCoupling();
+        if (scene.value === "local") {
           engine.open(localModel.name, localModel.bytes, localModel.sceneIndex);
-        else engine.example(scene.value);
+          if (localModel.sample) engine.select_camera(0);
+        } else engine.example(scene.value);
         setup(scene.value);
       } catch (error) {
         scene.value = current;
@@ -1567,6 +1639,7 @@
       }
     } else disableGpu();
     backend.disabled = false;
+    if (location.hash === "#coupling") openCoupling();
     draw();
     loading.hidden = true;
     document.body.dataset.ready = "true";

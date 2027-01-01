@@ -1141,6 +1141,47 @@ body[data-editor] {
 #program {
   background: black;
 }
+#addPlate,
+#overlayPlate {
+  color: #d0c9ff;
+  background: #34314c;
+}
+#strip [data-plate]:not([aria-pressed="true"]) {
+  background: #33324e;
+  border-color: #5c5581;
+}
+#plateControls {
+  flex-wrap: nowrap;
+  gap: 10px;
+}
+#plateControls:before {
+  content: none;
+}
+#plateSize {
+  color: #d0c9ff;
+  font: 11px var(--mono);
+}
+#plateControls input {
+  width: 68px;
+}
+#plateControls #plateFps {
+  width: 56px;
+}
+#plateControls label {
+  gap: 3px;
+}
+#editor:has(#plateControls:not([hidden])) {
+  max-height: 46vh;
+  overflow: auto;
+}
+@media (max-width: 650px) {
+  #plateControls input {
+    width: 60px;
+  }
+  #editor:has(#plateControls:not([hidden])) {
+    max-height: 48vh;
+  }
+}
 #soundAutomate[aria-expanded="true"],
 #gainKeyAdd,
 #audioToggle[aria-expanded="true"],
@@ -1424,6 +1465,18 @@ body[data-program]
   display: none;
 }
 body[data-program] #viewport {
+  pointer-events: none;
+}
+body[data-program]:not([data-exporting]):has(#editor:not([hidden])) #program[data-place] {
+  pointer-events: auto;
+  cursor: move;
+}
+#plateBounds {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border: 1px dashed white;
+  box-shadow: 0 0 0 1px #0009;
+  background: #bdaaff24;
   pointer-events: none;
 }
 @media (max-width: 960px) {

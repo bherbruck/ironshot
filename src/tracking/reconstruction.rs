@@ -7,6 +7,7 @@
 mod algebra;
 mod bundle;
 mod calibration;
+mod rolling;
 mod seed;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,10 @@ use crate::{Camera, Projection};
 use calibration::Intrinsics;
 pub use calibration::{Calibration, LensFit};
 use glam::{DQuat, DVec2, DVec3, Vec2, Vec3};
+pub use rolling::{
+    RollingCamera, RollingError, RollingReconstruction, RollingShutter, RollingSolution,
+    RollingSurface, ScanDirection,
+};
 use thiserror::Error;
 
 /// Observations of a single static landmark in camera order. Use None for
