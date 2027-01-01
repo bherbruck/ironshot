@@ -50,6 +50,10 @@ Across those same eight frames, Chrome exports from the original MP4 edit differ
 
 Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Static maps are shared across frames. Animated inputs update at the clip time. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
 
+**[Review source events on a coupling](https://bherbruck.github.io/ironshot/#events)** · [Inspect event timing](docs/project-events.md) · [Compare with Bloodshot](scripts/check_samples.py)
+
+The cue list follows the source picture through a speed ramp. Select **Cues** to find a bolt alignment, move between repeated hits or see which picture was skipped.
+
 **[Animate the enamel in Flux](https://bherbruck.github.io/ironshot/#flux)** · [Keyframe tutorial](docs/blender-shaders.md#animate-material-inputs) · [Subframe checks against Cycles](docs/blender-shaders.md#check-animated-frames-against-cycles) · [Compare six lit frames](https://bherbruck.github.io/ironshot/compare/#flux/frame72/web)
 
 [Open the viewer project](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux.ironshot) · [Get the GLB](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux.glb) · [Blender source](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux.blend) · [Comparison files](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux-reference.zip)

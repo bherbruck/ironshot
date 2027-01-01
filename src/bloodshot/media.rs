@@ -1,6 +1,55 @@
 use super::*;
 use std::process::Command;
 
+/// Normalize only the working copy. Editable v1 documents retain their
+/// original choice of a project event map or inline sequence metadata.
+pub(super) fn merge_events(
+    media: &mut BTreeMap<String, Value>,
+    events: &mut BTreeMap<String, Value>,
+) -> Result<()> {
+    for id in events.keys() {
+        identifier(id).context("events")?;
+        ensure!(media.contains_key(id), "events.{id}: unknown media ID");
+    }
+    for (id, spec) in media {
+        let Some(items) = spec.as_object_mut().and_then(|obj| obj.remove("events")) else {
+            continue;
+        };
+        ensure!(
+            matches!(
+                spec["type"].as_str(),
+                Some("image_sequence" | "exr_sequence")
+            ),
+            "media.{id}.events: inline events require an image or EXR sequence"
+        );
+        ensure!(
+            !events.contains_key(id),
+            "events.{id}: events are defined both inline and in the project events map"
+        );
+        events.insert(id.clone(), items);
+    }
+    Ok(())
+}
+
+/// Validate against source picture counts, independently of timeline
+/// duration and frame numbering. A reused source stores its events once.
+pub(super) fn compile_events(
+    events: BTreeMap<String, Value>,
+    sources: &BTreeMap<String, Asset>,
+) -> Result<serde_json::Map<String, Value>> {
+    events
+        .into_iter()
+        .map(|(id, items)| {
+            let source = sources.get(&id);
+            let count = source.and_then(Asset::picture_count);
+            ironshot::events::validate(&items, count).with_context(|| format!("events.{id}"))?;
+            let mut record = json!({"frame_origin":source.map_or(0, |asset| asset.frame_origin)});
+            record["events"] = items;
+            Ok((id, record))
+        })
+        .collect()
+}
+
 /// Resolve a live child once. Conversion embeds its editable timeline
 /// and rebases its media to the parent, preserving the child's own clock.
 pub(super) fn composition(id: &str, spec: Value, base: &Path) -> Result<(Value, Asset, u64)> {
@@ -46,6 +95,8 @@ pub(super) fn composition(id: &str, spec: Value, base: &Path) -> Result<(Value, 
         film,
         Asset {
             span: None,
+            frame_origin: 0,
+            video_frames: None,
             visual: Some(json!({"composition":id,"plate_rate":[n,d]})),
             audio: None,
             sequence: Some((FrameRate::new(n, d)?, end.try_into()?)),
@@ -58,6 +109,8 @@ pub(super) fn composition(id: &str, spec: Value, base: &Path) -> Result<(Value, 
 
 pub(super) struct Asset {
     pub span: Option<span::Span>,
+    frame_origin: i32,
+    video_frames: Option<u32>,
     pub pictures: Option<Vec<u64>>,
     pub visual: Option<Value>,
     pub audio: Option<String>,
@@ -140,9 +193,19 @@ fn color(text: &str) -> Result<Value> {
     Ok(json!({"solid":ironshot::shading::srgb([r,g,b]).extend(f32::from(a)/255.).to_array()}))
 }
 impl Asset {
+    fn picture_count(&self) -> Option<u32> {
+        self.sequence
+            .map(|(_, count)| count)
+            .or_else(|| self.pictures.as_ref().map(Vec::len))
+            .and_then(|count| u32::try_from(count).ok())
+            .or(self.video_frames)
+    }
+
     pub fn read(mut spec: Value, base: &Path) -> Result<Self> {
         let mut asset = Self {
             span: None,
+            frame_origin: 0,
+            video_frames: None,
             pictures: None,
             visual: None,
             audio: None,
@@ -173,7 +236,7 @@ impl Asset {
                             "-protocol_whitelist",
                             "file,pipe",
                             "-show_entries",
-                            "stream=codec_type,duration,duration_ts,time_base:stream_tags=DURATION:stream_disposition=attached_pic:format=duration",
+                            "stream=codec_type,duration,duration_ts,time_base,nb_frames:stream_tags=DURATION:stream_disposition=attached_pic:format=duration",
                             "-of",
                             "json",
                             "-i",
@@ -189,6 +252,12 @@ impl Asset {
                             && stream["disposition"]["attached_pic"] != 1
                         {
                             asset.span = span::Span::probe(stream, &probe["format"]);
+                            // FFprobe usually encodes nb_frames as a decimal
+                            // string. Do not infer missing counts from FPS.
+                            asset.video_frames = match &stream["nb_frames"] {
+                                Value::String(n) => n.parse().ok(),
+                                n => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+                            };
                             asset.visual = Some(json!({"plate":name}));
                             asset.animated = true;
                         }
@@ -238,6 +307,12 @@ impl Asset {
                     (1..=100_000).contains(&names.len()),
                     "invalid sequence length"
                 );
+                let last = i64::from(seq.frame_origin) + names.len() as i64 - 1;
+                ensure!(
+                    seq.frame_origin >= -1_000_000_000 && last <= 1_000_000_000,
+                    "sequence frame numbers must lie within ±1000000000"
+                );
+                asset.frame_origin = seq.frame_origin;
                 for name in &names {
                     let path = local(base, name)?;
                     let ext = path

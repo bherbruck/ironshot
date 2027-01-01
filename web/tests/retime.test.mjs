@@ -50,6 +50,10 @@ const { SequenceEditor, ShotSequence, PlateAsset, PlateClip, Soundtrack, WaveAss
     {
       document: { body: element(), createElement: element },
       Option: class {},
+      CuePanel: class {
+        bind() {}
+        show() {}
+      },
       ResizeObserver: class {
         observe() {}
       },

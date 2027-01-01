@@ -140,7 +140,7 @@ impl Curve {
 
     // Curves are validated once at clip construction. Keys outside the
     // visible interval are meaningful when trimming or splitting an edit.
-    pub(super) fn sample(&self, frame: f64) -> f32 {
+    pub(crate) fn sample(&self, frame: f64) -> f32 {
         let keys = match self {
             Self::Constant(value) => return *value as f32,
             Self::Keys(keys) => keys,

@@ -55,7 +55,7 @@
       <p id="projectAssets" hidden></p>
       <button type="button" id="filmToggle" aria-controls="filmIO" aria-expanded="false">Film JSON · Bloodshot v1<svg><use href="#down"/></svg></button>
       <div id="filmIO" hidden>
-        <p>Open a film with its media or try <button id="sampleFilm" type="button">titles</button>, <button id="sampleMotion" type="button">linked clips</button>, <button id="sampleShutter" type="button">motion blur</button> or <button id="sampleRetime" type="button">speed ramps</button>.</p>
+        <p>Open a film with its media or try <button id="sampleFilm" type="button">titles</button>, <button id="sampleMotion" type="button">linked clips</button>, <button id="sampleShutter" type="button">motion blur</button>, <button id="sampleRetime" type="button">speed ramps</button> or <button id="sampleEvents" type="button">source events</button>.</p>
         <div id="filmShutter" hidden>
           <label title="One sample disables motion blur. More samples take longer to render.">Shutter samples<input type="number" min="1" max="16" step="1" value="1" id="shutterSamples"></label>
           <label title="Exposure duration as a fraction of one frame. 180° covers half a frame.">Angle °<input type="number" min="0" max="360" step="1" value="180" id="shutterAngle"></label>
@@ -255,6 +255,7 @@
     <output id="sequenceTime"></output>
   </div>
   <div id="strip" aria-label="Choose a shot"></div>
+  <div id="cuePanel" hidden></div>
   <div id="plateControls" class="shot-options" hidden>
     <button id="editChild" hidden title="Edit this composition in all of its shots">Edit composition</button>
     <output id="plateSize"></output>

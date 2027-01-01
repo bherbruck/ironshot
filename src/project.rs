@@ -21,6 +21,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Project {
     #[serde(default)]
+    events: std::collections::BTreeMap<String, EventList>,
+    #[serde(default)]
     groups: std::collections::BTreeMap<String, plate::groups::Group>,
     group_canvas: Option<[u32; 2]>,
     #[serde(default)]
@@ -36,6 +38,20 @@ struct Project {
     mix: Option<super::sound::Mix>,
     tracks: Vec<Vec<Spec>>,
     tone_map: Option<Grade>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventList {
+    frame_origin: i32,
+    events: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventSource {
+    media: String,
+    clip: String,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +72,7 @@ struct Landmark {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
+    event_source: Option<EventSource>,
     matte_source: Option<String>,
     #[serde(default)]
     matte_visible: bool,
@@ -166,6 +183,12 @@ impl Edit {
     ) -> Result<Self> {
         let file: Project = serde_json::from_value(film)
             .with_context(|| format!("parsing project {}", path.display()))?;
+        for (name, list) in &file.events {
+            crate::bloodshot::identifier(name)?;
+            ironshot::events::validate(&list.events, None).with_context(|| {
+                format!("events for {name} at source origin {}", list.frame_origin)
+            })?;
+        }
         ensure!(
             file.fps.is_none() || file.rate.is_none(),
             "choose either fps or rate"
@@ -193,6 +216,14 @@ impl Edit {
             let mut track = Track::default();
             let mut previous_end = 0;
             for mut s in clips {
+                if let Some(source) = &s.event_source {
+                    crate::bloodshot::identifier(&source.clip)?;
+                    ensure!(
+                        file.events.contains_key(&source.media),
+                        "unknown event source {}",
+                        source.media
+                    );
+                }
                 ensure!(
                     s.start < s.end && s.end <= 1_000_000,
                     "invalid start or end at shot {}",

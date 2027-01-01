@@ -364,6 +364,7 @@ class FilmProject {
         "rate",
         "tone_map",
         "markers",
+        "events",
         "size",
         "frame_locked",
         "groups",
@@ -425,7 +426,7 @@ class FilmProject {
           if (names?.has(spec)) item.name = names.get(spec).slice(0, 80);
           items.push({ ...item, track });
           previousEnd = spec.end;
-          if (new ShotSequence(items, clock, children).entries.at(-1).end !== previousEnd)
+          if (new ShotSequence(items, clock, { ...children, events: film.events }).entries.at(-1).end !== previousEnd)
             throw Error(
               "Shots cannot nest or overlap twice. Leave one clean frame between transitions.",
             );
@@ -467,6 +468,7 @@ class FilmProject {
             "plate_fps",
             "plate_rate",
             "plate_clock",
+            "event_source",
             "plate_ramp",
             "plate_keys",
             "plate_exposure",
@@ -533,6 +535,7 @@ class FilmProject {
       throw Error("Use a cut for adjacent shots and overlap frames for a transition.");
     if (overlap > 240) throw Error("Transitions can overlap up to 240 frames.");
     const timing = {
+      ...(spec.event_source !== undefined ? { eventSource: spec.event_source } : {}),
       first: 0,
       last: end - start - 1,
       rate: 1,
@@ -830,6 +833,7 @@ class FilmProject {
       try {
         const { shot, start, length, mix } = entry;
         const spec = { start, end: start + length };
+        if (shot.eventSource) spec.event_source = shot.eventSource;
         if (shot.opacity !== 1) spec.opacity = shot.opacity;
         if (shot.transparent) spec.transparent = true;
         if (shot.fadeIn) spec.fade_in = shot.fadeIn;

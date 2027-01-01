@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
-const source = ["timeline", "audio", "plate", "sequence", "bloodshot", "film"]
+const source = ["timeline", "audio", "plate", "sequence", "events", "bloodshot", "film"]
   .map((name) => readFileSync(new URL("../" + name + ".js", import.meta.url), "utf8"))
   .join("\n");
 // Mirror the fixed rational test vector in tests/v1_ramp.rs. The native

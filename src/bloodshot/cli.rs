@@ -3,6 +3,7 @@ mod captions;
 mod init;
 mod ops;
 mod package;
+mod sample;
 mod svg;
 use super::{Prepared, prepare};
 use anyhow::{Context, Result, ensure};
@@ -31,6 +32,8 @@ pub(crate) enum Command {
     Init(init::Options),
     /// Check the project and prepare its shots without rendering.
     Validate(Input),
+    /// Map a clip to source pictures, projected positions and timed events.
+    Sample(sample::Options),
     /// Show resolved tracks, markers or the layers active at a frame.
     Inspect {
         #[command(flatten)]
@@ -186,6 +189,7 @@ impl Command {
             Self::Svg(options) => options.run(),
             Self::Apply(batch) => batch.run(),
             Self::Validate(input) => input.report(None, true),
+            Self::Sample(options) => options.run(),
             Self::Inspect { input, at, markers } => input.report(at, markers),
             Self::Render { job, limit } => job.render(limit),
             Self::Still(job) => {
@@ -259,6 +263,9 @@ impl Input {
             "sound_clips": edit.sound.iter().map(Vec::len).sum::<usize>(),
             "markers": markers,
         });
+        if let Some(events) = film.get("events") {
+            report["events"] = events.clone();
+        }
         if let Some(position) = at {
             let frame = position.resolve(rate, &markers)?;
             ensure!(

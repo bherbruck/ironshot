@@ -38,7 +38,7 @@ class Bloodshot {
     if (["image_sequence", "exr_sequence"].includes(value?.type)) {
       this.#fields(
         value,
-        ["type", "files", "pattern", "frame_origin", "count", "rate"],
+        ["type", "files", "pattern", "frame_origin", "count", "rate", "events"],
         "image sequence",
       );
       let { files, pattern, frame_origin = 0, count } = value;
@@ -439,16 +439,15 @@ class Bloodshot {
       "Bloodshot project",
     );
     if (input.version !== 1) throw Error("Expected a Bloodshot version 1 project.");
-    const { size, media, clips, groups = {}, events = [], markers = {} } = input;
+    const { size, media, clips, groups = {}, markers = {} } = input;
     this.#canvas(size);
-    if (!Array.isArray(events) || events.length)
-      throw Error("Bloodshot events cannot be imported in the browser.");
     const owners = this.#groups(groups, size);
     const shutter = ShotSequence.shutter(input);
     if (!media || typeof media !== "object" || Array.isArray(media))
       throw Error("Expected a named media table.");
     if (Object.keys(media).length > 256)
       throw Error("Use up to 256 media entries in a browser edit.");
+    const events = BloodshotEvents.fromProject(input);
     if (markers && Object.keys(markers).length > 1024)
       throw Error("Use up to 1,024 markers in a browser edit.");
     if (!Array.isArray(clips) || !clips.length || clips.length > 64)
@@ -461,6 +460,7 @@ class Bloodshot {
       child,
     );
     const mix = { pool, child, warnings };
+    const checked = new Set();
     const ids = new Map(),
       tracks = new Map(),
       sound = new Map();
@@ -639,6 +639,13 @@ class Bloodshot {
           fit: asset.solid || asset.generator ? "stretch" : fit,
           plate_canvas: size,
         };
+        if (Object.hasOwn(events, src)) {
+          if (plate?.video && !checked.has(src)) {
+            BloodshotEvents.checkPictures(events[src], plate);
+            checked.add(src);
+          }
+          shot.event_source = { media: src, clip: id };
+        }
         this.#picture(shot, c, owners, luts);
         if (c.rect != null) {
           if (
@@ -689,6 +696,7 @@ class Bloodshot {
       markers: this.#markers(markers, ids),
     };
     if (!child) film.sound = [...sound.values()];
+    if (Object.keys(events).length) film.events = events;
     if (compositions.size) film.compositions = Object.fromEntries(compositions);
     if (owners.size) {
       film.groups = Object.fromEntries(

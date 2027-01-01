@@ -59,9 +59,18 @@ Use up to four children at one nesting level with a total of 8,294,400 child can
 - [Speed ramps](ramps.md) and [clip gain automation and offsets](v1-audio.md). Check each guide for the supported combinations.
 - Fixed markers and clip anchors with a signed frame offset relative to start or end.
 
+## Sample source pictures and events
+
+Use the [event study](project-events.md) to inspect source pictures, projected UV coordinates, visible margins and exact 48 kHz event positions. An event map can travel with a converted film, a native package or a portable browser edit.
+
+```sh
+ironshot project sample examples/bloodshot/events.json --clip assembly --events
+ironshot project sample examples/bloodshot/motion.json --clip card1 --inside assembly --uv 0.2 0.7
+```
+
 ## Limits
 
-Unknown fields, nonempty events, unsupported generators, nested isolation and deeper compositions fail import. Ironshot uses its own sampling, filtering, linear-light blending, text rasterization and audio mixer. Validation prepares the timeline without decoding every image or sound sample. Video and audio can still fail during rendering.
+Unknown fields, unsupported generators, nested isolation and deeper compositions fail import. External track pins are available to the sampler only. Rendered overlays and full track-file validation remain open. Ironshot uses its own sampling, filtering, linear-light blending, text rasterization and audio mixer. Validation prepares the timeline without decoding every image or sound sample. Video and audio can still fail during rendering.
 
 The [composition tests](../tests/compositions.rs) check frame mapping, direct seeks, reverse, hold, layering, relocation and cache invalidation. The [CLI tests](../tests/bloodshot.rs) exercise conversion, anchored markers, negative sequence origins, reverse and hold, rejected edits, a direct seek against a sequential decode, MP4 rate and a sample-counted WAV excerpt.
 

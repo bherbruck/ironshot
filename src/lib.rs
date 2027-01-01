@@ -41,6 +41,8 @@ pub mod cycles;
 pub mod demo;
 pub mod denoise;
 pub mod edit;
+#[cfg(feature = "import")]
+pub mod events;
 mod exposure;
 mod film;
 pub use film::FilmError;

@@ -107,6 +107,7 @@ class ShotSequence {
   constructor(items = [], fps = 24, film = {}) {
     const { size, markers, frame_locked, groups, group_canvas, luts, resources } = film;
     this.meta = ShotSequence.shutter(film);
+    if (film.events !== undefined) this.meta.events = BloodshotEvents.validate(film.events);
     for (const [key, map] of Object.entries({ groups, luts })) {
       if (map == null) continue;
       if (typeof map !== "object" || Array.isArray(map))
@@ -172,6 +173,10 @@ class ShotSequence {
       ...shot,
     }));
     for (const [index, shot] of this.items.entries()) {
+      if (shot.eventSource !== undefined) {
+        if (!shot.plate) throw Error("A source event needs a media layer.");
+        BloodshotEvents.source(shot.eventSource, this.meta.events);
+      }
       const { track, gap, opacity, transparent, fadeIn, fadeOut } = shot;
       if (
         !Number.isInteger(track) ||
@@ -569,6 +574,7 @@ class SequenceEditor {
     this.switchView = switchView;
     this.notify = notify;
     this.sound = new SoundEditor($, this);
+    this.cues = new CuePanel($, (frame) => this.jumpTo(frame));
     const ramp = new RampEditor($);
     $("editRamp").onclick = () => {
       try {
@@ -1284,6 +1290,7 @@ class SequenceEditor {
       ? (this.sequence.clock.seconds(this.sequence.length) / Number(this.speed)).toFixed(2) + " s"
       : "";
     const strip = $("strip");
+    this.cues.bind(this.sequence);
     strip.replaceChildren();
     this.#buttons = [];
     this.#cursor = undefined;
@@ -1385,6 +1392,7 @@ class SequenceEditor {
 
   show(frame, speed, playing) {
     this.sound.show(frame);
+    this.cues.show(frame);
     const layers = this.sequence.sample(frame).layers;
     const $ = this.$;
     const shutter = $("blurSettings");

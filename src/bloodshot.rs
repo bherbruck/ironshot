@@ -22,7 +22,9 @@ pub(super) fn prepare(path: &Path, overrides: &[String]) -> Result<Prepared> {
     prepare_inner(path, overrides, false)
 }
 fn prepare_inner(path: &Path, overrides: &[String], child: bool) -> Result<Prepared> {
-    let mut film = super::batch::project(path, overrides)?;
+    prepare_value(super::batch::project(path, overrides)?, path, child)
+}
+pub(super) fn prepare_value(mut film: Value, path: &Path, child: bool) -> Result<Prepared> {
     let imported = ["version", "clips", "media"]
         .iter()
         .any(|&key| film.get(key).is_some());
@@ -56,6 +58,10 @@ fn prepare_inner(path: &Path, overrides: &[String], child: bool) -> Result<Prepa
         );
     }
     if imported {
+        ensure!(
+            film.get("events").is_none_or(Value::is_object),
+            "events: expected a map of media IDs to event arrays"
+        );
         let doc: Document =
             serde_json::from_value(film).context("unsupported or invalid Bloodshot v1 project")?;
         film = doc.compile(path, size.context("missing size")?, child)?;
@@ -74,7 +80,7 @@ fn prepare_inner(path: &Path, overrides: &[String], child: bool) -> Result<Prepa
         markers,
     })
 }
-fn identifier(name: &str) -> Result<()> {
+pub(crate) fn identifier(name: &str) -> Result<()> {
     ensure!(
         (1..=128).contains(&name.len())
             && name
@@ -111,7 +117,7 @@ struct Document {
     #[serde(default)]
     groups: BTreeMap<String, Value>,
     #[serde(default)]
-    events: Vec<Value>,
+    events: BTreeMap<String, Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,7 +172,7 @@ impl Document {
             "expected even dimensions in 16..7680"
         );
         ensure!(!child || !self.clips.is_empty(), "empty child composition");
-        ensure!(self.events.is_empty(), "events are unsupported");
+        media::merge_events(&mut self.media, &mut self.events)?;
         for name in self.groups.keys() {
             identifier(name)?;
         }
@@ -236,6 +242,7 @@ impl Document {
             }
             sources.insert(name, asset);
         }
+        let events = media::compile_events(self.events, &sources)?;
         self.clips.sort_by_key(|c| (c.track, c.at));
         let mut ids = BTreeSet::new();
         let mut picture: BTreeMap<u16, Vec<Value>> = BTreeMap::new();
@@ -274,6 +281,9 @@ impl Document {
                 .layers(src, fps, size, end)
                 .with_context(|| format!("clip {}", c.id))?;
             if let Some(mut layer) = image {
+                if events.contains_key(&c.src) {
+                    layer["event_source"] = json!({"media":c.src,"clip":c.id});
+                }
                 if producers.contains(c.id.as_str()) {
                     layer["matte_source"] = json!(c.id);
                     layer["matte_visible"] = json!(c.matte_visible);
@@ -329,6 +339,9 @@ impl Document {
             ]);
         }
         let mut film = json!({"rate":[fps.numerator(),fps.denominator()],"tracks":tracks,"sound":sound.into_values().collect::<Vec<_>>(),"tone_map":"clip","markers":markers,"frame_locked":true});
+        if !events.is_empty() {
+            film["events"] = Value::Object(events);
+        }
         if !self.groups.is_empty() {
             film["groups"] = json!(self.groups);
             film["group_canvas"] = json!(size);
@@ -570,5 +583,100 @@ impl Clip {
             s
         });
         Ok((image, strip))
+    }
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    fn project() -> Value {
+        json!({
+            "version":1,"size":[16,16],"rate":24,
+            "media":{"dial":{
+                "type":"image_sequence","rate":24,"files":["openpbr.png"],
+                "frame_origin":-7,
+                "events":[{"id":"tick","kind":"contact","picture":0,"meta":{"ok":true}}]
+            }},
+            "clips":[
+                {"id":"a","src":"dial","track":0,"at":0,"in":0,"duration":1},
+                {"id":"b","src":"dial","track":0,"at":1,"in":0,"duration":1}
+            ]
+        })
+    }
+
+    fn compile(doc: Value) -> Result<Value> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bloodshot/project.json");
+        Ok(prepare_value(doc, &path, false)?.film)
+    }
+
+    #[test]
+    fn inline_and_mapped_events_share_one_source_across_clips() -> Result<()> {
+        let mut doc = project();
+        let film = compile(doc.clone())?;
+        let items = doc["media"]["dial"]
+            .as_object_mut()
+            .unwrap()
+            .remove("events")
+            .unwrap();
+        doc["events"] = json!({"dial":items});
+        assert_eq!(compile(doc)?, film);
+        assert_eq!(
+            film["events"],
+            json!({"dial":{"frame_origin":-7,"events":items}})
+        );
+        for (i, id) in ["a", "b"].into_iter().enumerate() {
+            let layer = &film["tracks"][0][i];
+            assert_eq!(layer["event_source"], json!({"media":"dial","clip":id}));
+            assert!(layer.get("events").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_bindings_are_checked_even_for_unused_media() {
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({"unknown":[]}),
+            json!({"dial":[]}),
+        ] {
+            let mut doc = project();
+            doc["events"] = bad;
+            assert!(compile(doc).is_err());
+        }
+        for bad in [json!(1), json!(0.0), json!("0"), json!(false)] {
+            let mut doc = project();
+            doc["clips"] = json!([]);
+            doc["media"]["dial"]["events"][0]["picture"] = bad;
+            assert!(compile(doc).is_err());
+        }
+        let mut doc = project();
+        doc["media"]["dial"] = json!({"type":"solid","events":[]});
+        assert!(compile(doc).is_err());
+    }
+
+    #[test]
+    fn linked_composition_events_have_independent_namespaces_and_bounds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("root.json");
+        let mut doc = json!({
+            "version":1,"size":[16,16],"rate":24,
+            "media":{"part":{"type":"solid"}},
+            "events":{"part":[{"id":"contact","kind":"hit","picture":0}]},
+            "clips":[{"id":"inner","src":"part","track":0,"at":0,"in":0,"duration":2}]
+        });
+        std::fs::write(dir.path().join("child.json"), serde_json::to_vec(&doc)?)?;
+        doc["media"]["part"] = json!({"type":"comp","path":"child.json"});
+        doc["events"]["part"][0]["picture"] = json!(1);
+        doc["clips"][0]["id"] = json!("outer");
+        let film = prepare_value(doc.clone(), &path, false)?.film;
+        let child = &film["compositions"]["part"];
+        assert_eq!(film["events"]["part"]["events"][0]["picture"], 1);
+        assert_eq!(child["events"]["part"]["events"][0]["picture"], 0);
+        assert_eq!(child["tracks"][0][0]["event_source"]["clip"], "inner");
+        doc["events"]["part"][0]["picture"] = json!(2);
+        assert!(prepare_value(doc, &path, false).is_err());
+        Ok(())
     }
 }
