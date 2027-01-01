@@ -182,7 +182,7 @@ test("unsupported native features fail with actionable errors", async () => {
     [{ clip: 0 }, /glTF/],
   ])
     await assert.rejects(read({ tracks: [[{ ...spec, ...partial }]] }), pattern);
-  await assert.rejects(read({ tracks: Array(9).fill([spec]) }), /picture track/);
+  await assert.rejects(read({ tracks: Array(33).fill([spec]) }), /picture track/);
   await assert.rejects(read({ tracks: [[spec, { start: 8, end: 18, transition: "cut" }]] }), /cut/);
   await assert.rejects(
     read({ tracks: [[spec]], sound: [[{ input: "tone.wav" }]] }),

@@ -6,8 +6,8 @@ import { runInNewContext } from "node:vm";
 const source = ["timeline", "audio", "plate", "sequence", "bloodshot", "film"]
   .map((name) => readFileSync(new URL("../" + name + ".js", import.meta.url), "utf8"))
   .join("\n");
-const { FilmProject, ViewerProject, PlateAsset } = runInNewContext(
-  source + "\n({FilmProject,ViewerProject,PlateAsset})",
+const { Bloodshot, FilmProject, ViewerProject, PlateAsset } = runInNewContext(
+  source + "\n({Bloodshot,FilmProject,ViewerProject,PlateAsset})",
   { Blob, TextEncoder, TextDecoder },
 );
 // The browser integration test exercises real decoders. Node uses the
@@ -55,6 +55,212 @@ const pack = async (project) =>
     ViewerProject.packSequence(project, project.sequence, project.edit, project.soundtrack),
   );
 const plain = (obj) => JSON.parse(JSON.stringify(obj));
+
+test("coating.json retains all 16 stacked tracks, isolated typography and generator clocks", async () => {
+  const input = JSON.parse(example("coating.json"));
+  const original = structuredClone(input);
+  const opened = [];
+  const { film, names } = await Bloodshot.read(input, {
+    async plate(name) {
+      opened.push(name);
+      return PlateAsset.open(name, example(name));
+    },
+  });
+  assert.deepEqual(opened, ["coated.mp4"]);
+  assert.deepEqual(input, original);
+  assert.deepEqual(plain(film.rate), [24, 1]);
+  assert.equal(film.tracks.length, 16);
+  assert.deepEqual(plain(film.groups), input.groups);
+  assert.deepEqual(plain(film.group_canvas), [960, 540]);
+  assert.deepEqual(plain(film.markers), { explode: 26, seated: 72 });
+  for (const clip of input.clips) {
+    const [shot] = film.tracks[clip.track];
+    assert.equal(names.get(shot), clip.id);
+    assert.deepEqual(plain(shot.plate_canvas), input.size);
+    assert.equal(shot.parent, clip.parent);
+    assert.equal(shot.start, 0);
+    assert.equal(shot.end, 144);
+    if (clip.rect)
+      assert.deepEqual(
+        plain(shot.plate_rect),
+        clip.rect.map((x, i) => x / input.size[i % 2]),
+      );
+    const media = input.media[clip.src];
+    if (typeof media === "string") {
+      assert.equal(shot.plate, media);
+    } else if (media.type === "solid" && !media.radius) {
+      assert.equal(shot.solid.length, 4);
+      assert.equal(shot.plate_clock, undefined);
+    } else {
+      assert.deepEqual(plain(shot.generator), media);
+      assert.equal(shot.fit, "stretch");
+      assert.deepEqual(plain(shot.plate_clock), { first: 0, speed: [1, 1], rate: [24, 1] });
+    }
+  }
+});
+
+const clip = (id, src, track, patch = {}) => ({
+  id,
+  src,
+  track,
+  at: 0,
+  in: 0,
+  duration: 12,
+  ...patch,
+});
+const layered = () => ({
+  version: 1,
+  size: [960, 540],
+  rate: "30000/1001",
+  groups: {
+    root: { isolate: true, blend: "screen", transform: { opacity: 0.8 } },
+    child: { parent: "root", transform: { rotation: 5 } },
+  },
+  media: {
+    guide: {
+      type: "path",
+      viewbox: [200, 80],
+      commands: [
+        ["M", 0, 40],
+        ["L", 200, 40],
+      ],
+      stroke: "#ffffff",
+      stroke_width: 3,
+    },
+    title: { type: "text", text: "Edge", size: 20, text_path: "guide" },
+    matte: { type: "solid", alpha: 0.5 },
+    sky: { type: "gradient", from: "#000000", to: "#ffffff" },
+    image: "openpbr.png",
+    grade: "looks/Neutral.CUBE",
+  },
+  clips: [
+    clip("subject", "title", 2, {
+      parent: "child",
+      in: 18,
+      speed: "-3/2",
+      audio: false,
+      matte: { clip: "mask", mode: "luma", invert: true },
+      transform: {
+        scale_x: 0.8,
+        tx: [
+          { at: 0, value: 20 },
+          { at: 10, value: 60 },
+        ],
+      },
+      effects: [
+        { type: "grade", stops: 1 },
+        { type: "lut", src: "grade", space: "srgb", strength: 0.75 },
+      ],
+      blend: "soft_light",
+    }),
+    clip("mask", "matte", 3, { parent: "root", matte_visible: true }),
+    clip("ground", "image", 0, {
+      fit: "cover",
+      fit_align: [
+        0.25,
+        [
+          { at: 0, value: 0 },
+          { at: 8, value: 1 },
+        ],
+      ],
+      blend: "multiply",
+    }),
+    clip("falloff", "sky", 1, { parent: "root", matte: { clip: "mask" } }),
+  ],
+});
+const lower = (doc) =>
+  Bloodshot.read(doc, {
+    async plate(name) {
+      assert.equal(name, "openpbr.png");
+      return { video: false };
+    },
+  });
+
+test("embedded text guide, matte references and effect media survive v1 conversion", async () => {
+  const input = layered();
+  const { film } = await lower(input);
+  const [background, falloff, subject, mask] = film.tracks.flat();
+  assert.deepEqual(plain(film.luts), { grade: "looks/Neutral.CUBE" });
+  assert.deepEqual(plain(subject.generator.text_path), input.media.guide);
+  assert.equal(input.media.title.text_path, "guide");
+  assert.deepEqual(plain(subject.plate_clock), { first: 18, speed: [-3, 2], rate: [30000, 1001] });
+  assert.equal(subject.parent, "child");
+  assert.equal(subject.blend, "soft_light");
+  assert.deepEqual(plain(subject.transform), input.clips[0].transform);
+  assert.deepEqual(plain(subject.effects), input.clips[0].effects);
+  assert.equal(mask.matte_source, "mask");
+  assert.equal(mask.matte_visible, true);
+  assert.deepEqual(plain(subject.track_matte), input.clips[0].matte);
+  assert.deepEqual(plain(falloff.track_matte), { clip: "mask", mode: "alpha", invert: false });
+  assert.deepEqual(plain(background.fit_align), input.clips[2].fit_align);
+  assert.equal(background.blend, "multiply");
+});
+
+test("hidden matte producers can sit between isolated layers while a visible interruption fails", async () => {
+  const doc = layered();
+  doc.clips[1].matte_visible = false;
+  const { film } = await lower(doc);
+  assert.equal(film.tracks[3][0].matte_source, "mask");
+  assert.equal(film.tracks[3][0].matte_visible, false);
+  doc.clips[0].track = 4;
+  doc.clips.push(clip("unrelated", "guide", 2, { at: 12 }));
+  await lower(doc);
+  doc.clips.at(-1).at = 11;
+  await assert.rejects(lower(doc), /interrupts isolated group/);
+});
+
+test("all native blend modes and ordered effect stacks transfer into film fields", async () => {
+  const modes = [
+    "normal",
+    "screen",
+    "multiply",
+    "difference",
+    "add",
+    "darken",
+    "lighten",
+    "overlay",
+    "soft_light",
+    "matte",
+  ];
+  const effects = [
+    { type: "invert" },
+    { type: "blur", radius: 2 },
+    { type: "drop_shadow", radius: 4 },
+  ];
+  const doc = layered();
+  doc.clips = modes.map((blend, i) => clip("layer" + i, "sky", i, { blend, effects }));
+  const { film } = await lower(doc);
+  for (const [i, [shot]] of film.tracks.entries()) {
+    assert.equal(shot.blend, modes[i]);
+    assert.deepEqual(plain(shot.effects), effects);
+  }
+});
+
+test("reject missing guides, unknown LUTs, invalid matte or isolation graphs and oversized edits", async () => {
+  for (const [change, reason] of [
+    [(p) => (p.media.title.text_path = "image"), /text_path/],
+    [(p) => delete p.media.grade, /LUT grade/],
+    [(p) => (p.groups.root.parent = "child"), /cycle/],
+    [(p) => (p.groups.child.isolate = true), /Nested/],
+    [(p) => (p.clips[0].parent = "absent"), /Unknown parent/],
+    [(p) => (p.clips[0].matte.clip = "absent"), /matte source/],
+    [(p) => (p.clips[0].matte.clip = "ground"), /isolation boundary/],
+    [(p) => (p.clips[1].matte = { clip: "subject" }), /itself be masked/],
+    [(p) => (p.clips[0].matte.mode = "green"), /alpha or luma/],
+    [(p) => (p.clips[0].in = 0), /before frame zero/],
+    [(p) => (p.clips[2].fit = "stretch"), /fit_align/],
+    [(p) => (p.clips[0].effects = Array(17).fill({ type: "invert" })), /16 typed effects/],
+  ]) {
+    const doc = layered();
+    change(doc);
+    await assert.rejects(lower(doc), reason);
+  }
+  const doc = layered();
+  doc.clips = Array.from({ length: 32 }, (_, i) => clip("line" + i, "guide", i));
+  assert.equal((await lower(doc)).film.tracks.length, 32);
+  doc.clips.push(clip("extra", "guide", 32));
+  await assert.rejects(lower(doc), /32 picture shots/);
+});
 
 test("the shipped Bloodshot edit resolves real media, markers and fractional source clocks", async () => {
   const project = await read(edit);
@@ -199,10 +405,10 @@ test("unsupported v1 fields, unresolved files and invalid source spans fail befo
     [{ duration: 200 }, /source range/],
     [{ speed: -1, audio: false }, /source range/],
     [{ track: 0 }, /Overlapping/],
-    [{ effects: [{ type: "blur" }] }, /effects/],
+    [{ effects: [null] }, /effects/],
     [{ clock: "pictures" }, /Picture-index/],
     [{ transform: { scale: 2 } }, /transform/],
-    [{ blend: "multiply" }, /Blend mode/],
+    [{ blend: "unsupported" }, /Blend mode/],
     [{ rect: [0, 0, 0, 2] }, /rectangle/],
     [{ src: "missing" }, /Unknown media/],
   ]) {

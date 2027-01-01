@@ -14,6 +14,28 @@ pub struct Player {
     cpu: Rasterizer,
     frame: Option<Frame>,
 }
+impl Player {
+    pub(crate) fn composite_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        transparent: bool,
+    ) -> anyhow::Result<Frame> {
+        let scene = &self.shot.scene;
+        let mut frame = Frame::new(width, height)?;
+        frame.enable_linear();
+        if transparent {
+            self.cpu.render_transparent(scene, &self.camera, &mut frame);
+        } else {
+            self.cpu.render(scene, &self.camera, &mut frame);
+        }
+        let gain = scene.lighting.exposure.exp2();
+        for c in frame.planes_mut().linear.unwrap() {
+            *c *= gain;
+        }
+        Ok(frame)
+    }
+}
 #[wasm_bindgen]
 impl Player {
     #[wasm_bindgen(constructor)]
@@ -254,6 +276,11 @@ pub struct WebGpu(SurfaceRenderer);
 #[wasm_bindgen]
 pub struct LinearPlate {
     image: super::montage::linear::Image,
+}
+impl LinearPlate {
+    pub(crate) fn pixels(&self) -> (usize, &[[f32; 4]]) {
+        (self.image.width, &self.image.pixels)
+    }
 }
 
 #[wasm_bindgen]

@@ -52,7 +52,7 @@ impl Wrap {
         let strength = self.strength * radius.min(1.);
         if strength == 0. || edge == 0. || image.data.iter().all(|v| v.w >= 1.) {
             if self.matte {
-                image.data.par_iter_mut().for_each(|v| *v = Vec4::W * v.w);
+                pixels::write(&mut image.data).for_each(|v| *v = Vec4::W * v.w);
             }
             return Ok(());
         }
@@ -70,41 +70,38 @@ impl Wrap {
             let end = (bottom + reach).min(height);
             rows.copy_within((first - start) * width..(ready - start) * width, 0);
             start = first;
-            rows[(ready - first) * width..(end - first) * width]
-                .par_chunks_mut(width)
-                .enumerate()
-                .for_each_init(
-                    || vec![Cell::default(); width],
-                    |donors, (offset, line)| {
-                        let y = ready + offset;
-                        for (x, sample) in donors.iter_mut().enumerate() {
-                            let a = image.data[y * width + x].w.clamp(0., 1.);
-                            let light = if a < 1. {
-                                // The clip has not been posed yet. Follow the forward
-                                // transform into the existing output-space backdrop.
-                                let back = if inverse == Affine2::IDENTITY {
-                                    src.pixel(y * width + x)
-                                } else {
-                                    let q = vec2(x as f32, y as f32) + 0.5;
-                                    src.sample(forward.transform_point2(q / scale) * scale)
-                                };
-                                back * (1. - a)
+            pixels::rows_with_scratch(
+                &mut rows[(ready - first) * width..(end - first) * width],
+                width,
+                |donors, offset, line| {
+                    let y = ready + offset;
+                    for (x, sample) in donors.iter_mut().enumerate() {
+                        let a = image.data[y * width + x].w.clamp(0., 1.);
+                        let light = if a < 1. {
+                            // The clip has not been posed yet. Follow the forward
+                            // transform into the existing output-space backdrop.
+                            let back = if inverse == Affine2::IDENTITY {
+                                src.pixel(y * width + x)
                             } else {
-                                Vec4::ZERO
+                                let q = vec2(x as f32, y as f32) + 0.5;
+                                src.sample(forward.transform_point2(q / scale) * scale)
                             };
-                            *sample = Cell {
-                                light,
-                                mass: vec2(1. - a, a),
-                            };
-                        }
-                        for (x, value) in line.iter_mut().enumerate() {
-                            *value = filter(&kernel, x, width, |i| donors[i]);
-                        }
-                    },
-                );
+                            back * (1. - a)
+                        } else {
+                            Vec4::ZERO
+                        };
+                        *sample = Cell {
+                            light,
+                            mass: vec2(1. - a, a),
+                        };
+                    }
+                    for (x, value) in line.iter_mut().enumerate() {
+                        *value = filter(&kernel, x, width, |i| donors[i]);
+                    }
+                },
+            );
             ready = end;
-            image.data[top * width..bottom * width]
-                .par_chunks_mut(width)
+            pixels::rows(&mut image.data[top * width..bottom * width], width)
                 .enumerate()
                 .for_each(|(y, line)| {
                     for (x, c) in line.iter_mut().enumerate() {

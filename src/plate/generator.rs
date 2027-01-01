@@ -1,12 +1,13 @@
 //! Bloodshot v1 generated media in premultiplied linear light.
 mod path;
 mod stroke;
-use super::{Pixels, check_size, transform::Curve};
+use super::{Pixels, check_size, effects::pixels, transform::Curve};
 use anyhow::{Context, Result, bail, ensure};
 use ironshot::{
     glam::{Vec2, Vec4, vec2},
     shading::srgb,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde_json::Value;
 
@@ -99,9 +100,7 @@ impl Surface {
         let w = self.pixels.width;
         let origin = self.origin;
         let extent = self.rect * self.scale;
-        self.pixels
-            .data
-            .par_iter_mut()
+        pixels::write(&mut self.pixels.data)
             .enumerate()
             .for_each(|(i, p)| {
                 let q = vec2((i % w) as f32 + 0.5, (i / w) as f32 + 0.5) - origin;

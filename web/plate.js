@@ -327,9 +327,70 @@ class PlateClock {
     const index = ((ns + 1n) * BigInt(rate.n) - 1n) / (1000000000n * BigInt(rate.d));
     return rate.seconds(Number(index));
   }
+
+  // Generators evaluate a source frame directly. Movie offsets and sampled
+  // plate_keys cannot represent a new origin for a text or path animation.
+  retimeGenerator({ first, last, rate }, length, original) {
+    const shift = BigInt(rate < 0 ? last : first) * this.step;
+    if (shift % this.divisor !== 0n)
+      throw Error("Trim the generator to a whole source frame before exporting.");
+    if (this.step !== 0n && Math.abs(rate) * (length - 1) > last - first)
+      throw Error("A generator clock cannot encode a hold at the end of a slow trim.");
+    // Editor rates are signed multiples of a quarter frame.
+    const n = this.step * BigInt(rate * 4);
+    const d = this.divisor * 4n;
+    let a = n < 0n ? -n : n,
+      b = d;
+    while (b) [a, b] = [b, a % b];
+    const clock = {
+      ...original,
+      first: Number(this.first + shift / this.divisor),
+      speed: [Number(n / a), Number(d / a)],
+      rate: original?.rate ?? [this.clock.n, this.clock.d],
+    };
+    new PlateClock(clock, length);
+    return clock;
+  }
 }
 
 class PlateClip {
+  // Keep authored layer controls independent of the asset and of the
+  // editor's timing fields. The native renderer validates individual effects,
+  // generator kinds, curve ranges, group references and matte routing.
+  static #layerFields(settings) {
+    const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+    const name = (v) => typeof v === "string" && v.trim().length > 0;
+    const typed = (v) => object(v) && name(v.type);
+    const curve = (v) =>
+      Number.isFinite(v) ||
+      (Array.isArray(v) &&
+        v.length > 0 &&
+        v.every((k) => object(k) && Number.isSafeInteger(k.at) && Number.isFinite(k.value)));
+    const checks = {
+      generator: typed,
+      effects: (v) => Array.isArray(v) && v.every(typed),
+      transform: (v) => object(v) && Object.values(v).every(curve),
+      blend: name,
+      fit_align: (v) => Array.isArray(v) && v.length === 2 && v.every(curve),
+      parent: name,
+      matte_source: name,
+      matte_visible: (v) => typeof v === "boolean",
+      track_matte: (v) =>
+        object(v) &&
+        name(v.clip) &&
+        (v.mode === undefined || name(v.mode)) &&
+        (v.invert === undefined || typeof v.invert === "boolean"),
+    };
+    const fields = {};
+    for (const [key, check] of Object.entries(checks)) {
+      const value = settings[key];
+      if (value === undefined) continue;
+      if (!check(value)) throw Error("Invalid plate " + key + ".");
+      fields[key] = value;
+    }
+    return fields;
+  }
+
   constructor(asset, settings) {
     if (!(asset instanceof PlateAsset)) throw Error("Missing plate asset.");
     const {
@@ -377,6 +438,7 @@ class PlateClip {
       asset = PlateAsset.series(asset.frames, this.plateClock);
     this.asset = asset;
     this.settings = {
+      ...PlateClip.#layerFields(settings),
       ...this.clock.fields(),
       length,
       grade,
@@ -388,6 +450,8 @@ class PlateClip {
       position,
       plate_exposure,
     };
+    if (this.settings.generator && (!asset.solid || asset.solid.some((v) => v !== 0)))
+      throw Error("A generator cannot share a clip with a plate file or solid color.");
     if (settings.plate_rect != null) {
       const r = settings.plate_rect;
       if (
@@ -426,7 +490,8 @@ class PlateClip {
       plate_keys != null,
     );
     if (plate_clock != null) {
-      if (this.timeline.keys.length) throw Error("plate_clock replaces remap keys.");
+      if (this.timeline.keys.length || (this.settings.generator && offset))
+        throw Error("plate_clock replaces remap keys and generator offsets.");
       this.settings.plate_clock = plate_clock;
     }
     if (!this.timeline.keys.length)
@@ -475,27 +540,35 @@ class PlateClip {
   }
 
   // A direct native import keeps its original key timing. For trimmed or
-  // reversed clips sample the source clock and bake local times in seconds.
+  // reversed clips compose the generator clock or bake movie times in seconds.
   film(entry, outputClock, reference) {
     const { shot, length } = entry;
     const { first, last, rate } = shot;
     const { fit, scale, position, offset, keys, plate_keys, plate_clock } = this.settings;
     const spec = {
-      ...(this.asset.solid
-        ? { solid: this.asset.solid }
-        : this.asset.frames
-          ? { plate_files: this.asset.frames.map((f) => reference(f.name, f.bytes)) }
-          : { plate: reference(this.asset.name, this.asset.bytes) }),
+      ...PlateClip.#layerFields(this.settings),
       fit,
       scale,
       position,
       ...this.plateClock.fields("plate_"),
     };
+    // Portable viewer projects use an empty transparent solid as storage for
+    // generated layers. Native JSON requires exactly one picture source.
+    if (!spec.generator) {
+      if (this.asset.solid) spec.solid = this.asset.solid;
+      else if (this.asset.frames)
+        spec.plate_files = this.asset.frames.map((f) => reference(f.name, f.bytes));
+      else spec.plate = reference(this.asset.name, this.asset.bytes);
+    }
     if (this.settings.plate_exposure) spec.plate_exposure = this.settings.plate_exposure;
     if (this.settings.plate_rect) spec.plate_rect = this.settings.plate_rect;
     if (this.settings.plate_canvas) spec.plate_canvas = this.settings.plate_canvas;
     if (this.settings.exr_pass) spec.exr_pass = this.settings.exr_pass;
     if (plate_clock && !offset && !first && rate === 1) return { ...spec, plate_clock };
+    if (spec.generator && this.sampler && (first || rate !== 1)) {
+      spec.plate_clock = this.sampler.retimeGenerator(shot, length, plate_clock);
+      return spec;
+    }
     if (
       !this.asset.video ||
       (!plate_clock &&

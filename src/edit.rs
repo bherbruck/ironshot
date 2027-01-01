@@ -27,7 +27,7 @@ use thiserror::Error;
 
 use crate::{FilmError, Frame, Lighting};
 
-mod blend;
+pub(crate) mod blend;
 pub use blend::BlendMode;
 
 const NS: u128 = 1_000_000_000;
@@ -233,7 +233,7 @@ pub struct Sample {
     pub opacity: f32,
     pub blend: BlendMode,
     pub gain: f32,
-    sub_ns: f64,
+    pub(crate) sub_ns: f64,
 }
 
 /// Picture transition on the incoming clip. Audio continues to use the

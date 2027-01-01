@@ -59,6 +59,8 @@ const js = [
     "audio.js",
     "movie.js",
     "plate.js",
+    "fonts.js",
+    "graphics.js",
     "sequence.js",
     "bloodshot.js",
     "film.js",
@@ -68,6 +70,8 @@ const js = [
 ].join("\n");
 const wasm = readFileSync(join(out, "ironshot_bg.wasm")).toString("base64");
 const template = source("index.html");
+const titles = JSON.parse(readFileSync(join(root, "examples/bloodshot/coating.json"), "utf8"));
+titles.media.hub = "coated.webm";
 // The two exported material studies share all geometry and animation bytes.
 function splitAssembly(name) {
   const glb = readFileSync(join(root, "examples", name + ".glb"));
@@ -81,6 +85,20 @@ const html = template
   .replace("/* style */", () => source("style.css"))
   .replace("/* script */", () => js.replace(/<\/script/gi, "<\\/script"))
   .replace("__WASM__", () => wasm)
+  .replace("__TITLE_EDIT__", () => Buffer.from(JSON.stringify(titles)).toString("base64"))
+  .replace("__TITLE_PLATE__", () => readFileSync(join(root, "web/coated.webm")).toString("base64"))
+  .replace("__FONT_LICENSE__", () =>
+    readFileSync(join(root, "web/fonts/LICENSE.txt")).toString("base64"),
+  )
+  .replace("__FONT_REGULAR__", () =>
+    readFileSync(join(root, "web/fonts/DejaVuSans.ttf")).toString("base64"),
+  )
+  .replace("__FONT_BOLD__", () =>
+    readFileSync(join(root, "web/fonts/DejaVuSans-Bold.ttf")).toString("base64"),
+  )
+  .replace("__FONT_MONO__", () =>
+    readFileSync(join(root, "web/fonts/DejaVuSansMono.ttf")).toString("base64"),
+  )
   .replace("__COUPLING__", () => plain.header.toString("base64"))
   .replace("__COATED__", () => coated.header.toString("base64"))
   .replace("__ASSEMBLY__", () => plain.data.toString("base64"))

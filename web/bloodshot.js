@@ -80,10 +80,201 @@ class Bloodshot {
       FrameRate.read({ rate });
       return { plate_files: files, plate_rate: rate };
     }
+    if (
+      ["gradient", "path", "text"].includes(value?.type) ||
+      (value?.type === "solid" && ("radius" in value || "alpha" in value))
+    )
+      return { generator: value };
     if (value?.type !== "solid")
       throw Error("Generator “" + (value?.type ?? "unknown") + "” requires the native renderer.");
     this.#fields(value, ["type", "color"], "solid");
     return { solid: PlateAsset.color(value.color ?? "#ffffff") };
+  }
+
+  static #sources(media) {
+    const sources = new Map(),
+      luts = new Map();
+    const sizes = new Map();
+    let embedded = 0;
+    for (const [id, spec] of Object.entries(media)) {
+      this.#id(id);
+      if (typeof spec === "string" && /\.cube$/i.test(spec)) {
+        luts.set(id, spec);
+        continue;
+      }
+      try {
+        let value = spec;
+        if (spec?.type === "text" && Object.hasOwn(spec, "text_path")) {
+          const name = spec.text_path;
+          if (
+            typeof name !== "string" ||
+            !Object.hasOwn(media, name) ||
+            media[name]?.type !== "path"
+          )
+            throw Error("text_path must name a path in the media table.");
+          const guide = media[name];
+          if (!sizes.has(name))
+            sizes.set(name, new TextEncoder().encode(JSON.stringify(guide)).length);
+          embedded += sizes.get(name);
+          if (embedded > 16 << 20) throw Error("Embedded text paths exceed 16 MiB.");
+          // Store the guide geometry so the native film is self-contained.
+          value = { ...spec, text_path: guide };
+        }
+        sources.set(id, this.#media(value));
+      } catch (e) {
+        throw Error("Media " + id + ". " + e.message);
+      }
+    }
+    return { sources, luts };
+  }
+
+  static #blend(mode) {
+    if (mode === "over") return "normal";
+    if (
+      ![
+        "normal",
+        "multiply",
+        "screen",
+        "overlay",
+        "add",
+        "difference",
+        "soft_light",
+        "darken",
+        "lighten",
+        "matte",
+      ].includes(mode)
+    )
+      throw Error("Blend mode “" + mode + "” is unsupported.");
+    return mode;
+  }
+
+  static #transform(value) {
+    this.#fields(
+      value,
+      ["tx", "ty", "rotation", "scale_x", "scale_y", "anchor_x", "anchor_y", "opacity"],
+      "transform",
+    );
+  }
+
+  // Each group belongs to its nearest isolated ancestor, including itself.
+  // Resolve ownership before checking forward matte references.
+  static #groups(groups, size) {
+    if (!groups || typeof groups !== "object" || (Array.isArray(groups) && groups.length))
+      throw Error("Use a named groups object.");
+    const ids = Object.keys(groups),
+      owners = new Map();
+    if (ids.length > 4096) throw Error("Use up to 4,096 groups.");
+    for (const id of ids) {
+      this.#id(id);
+      const group = groups[id];
+      this.#fields(group, ["parent", "transform", "isolate", "blend", "shutter"], "group " + id);
+      if (![group.isolate, group.shutter].every((v) => v == null || typeof v === "boolean"))
+        throw Error("Group " + id + " needs boolean isolate and shutter flags.");
+      if (group.transform != null) this.#transform(group.transform);
+      if (!group.isolate && (group.blend != null || group.transform?.opacity != null))
+        throw Error("Group " + id + " needs isolate:true for opacity or blending.");
+      if (group.isolate && size[0] * size[1] > 3840 * 2160)
+        throw Error("An isolated group needs a canvas of at most 4K.");
+      if (group.blend != null) this.#blend(group.blend);
+    }
+    for (const id of ids) {
+      const seen = new Set();
+      let owner;
+      for (let next = id; next != null; next = groups[next].parent) {
+        if (typeof next !== "string" || !Object.hasOwn(groups, next))
+          throw Error("Unknown parent group " + next + ".");
+        if (seen.has(next) || seen.size >= 64)
+          throw Error("Group cycle or more than 64 ancestors at " + id + ".");
+        seen.add(next);
+        if (groups[next].isolate) {
+          if (owner != null) throw Error("Nested isolation is unsupported.");
+          owner = next;
+        }
+      }
+      owners.set(id, owner);
+    }
+    return owners;
+  }
+
+  static #picture(shot, c, owners, luts) {
+    if (c.parent != null) {
+      if (!owners.has(c.parent)) throw Error("Unknown parent group " + c.parent + ".");
+      shot.parent = c.parent;
+    }
+    if (c.blend != null) shot.blend = this.#blend(c.blend);
+    if (c.transform != null) {
+      this.#transform(c.transform);
+      shot.transform = c.transform;
+    }
+    if (c.fit_align != null) {
+      if (
+        !Array.isArray(c.fit_align) ||
+        c.fit_align.length !== 2 ||
+        shot.fit === "stretch" ||
+        (shot.fit !== "cover" && c.fit_align.some(Array.isArray))
+      )
+        throw Error(
+          "Use two fit_align axes with contain or cover. Animated alignment requires cover.",
+        );
+      shot.fit_align = c.fit_align;
+    }
+    if (c.effects !== undefined) {
+      if (
+        !Array.isArray(c.effects) ||
+        c.effects.length > 16 ||
+        !c.effects.every((fx) => typeof fx?.type === "string")
+      )
+        throw Error("Use an effects array of up to 16 typed effects.");
+      for (const fx of c.effects)
+        if (fx.type === "lut" && !luts.has(fx.src))
+          throw Error("LUT " + fx.src + " must name a .cube file in media.");
+      if (c.effects.length) shot.effects = c.effects;
+    }
+    if (c.matte_visible !== undefined && typeof c.matte_visible !== "boolean")
+      throw Error("Use a boolean matte_visible value.");
+    if (c.matte != null) {
+      this.#fields(c.matte, ["clip", "mode", "invert"], "matte");
+      const { clip, mode = "alpha", invert = false } = c.matte;
+      this.#id(clip);
+      if (!["alpha", "luma"].includes(mode) || typeof invert !== "boolean")
+        throw Error("Use alpha or luma for matte mode and a boolean invert flag.");
+      shot.track_matte = { clip, mode, invert };
+    }
+  }
+
+  static #layers(tracks, names, ids, owners) {
+    const shots = [...tracks.values()].flat();
+    if (shots.length > 32) throw Error("Use up to 32 picture shots on 32 tracks.");
+    const byId = new Map(shots.map((s) => [names.get(s), s]));
+    const scope = (shot) => owners.get(shot.parent);
+    for (const shot of shots) {
+      if (!shot.track_matte) continue;
+      const id = shot.track_matte.clip;
+      const source = byId.get(id);
+      if (!source) throw Error("Unknown picture matte source " + id + ".");
+      if (source.track_matte) throw Error("A matte source cannot itself be masked.");
+      if (scope(source) !== scope(shot))
+        throw Error("Matte " + id + " crosses an isolation boundary.");
+      source.matte_source = id;
+      source.matte_visible = ids.get(id).matte_visible ?? false;
+    }
+    if (!owners.size) return;
+    // Only a new layer entering the stack can split a visible run.
+    for (const { start } of shots) {
+      let previous;
+      const seen = new Set();
+      for (const shot of shots) {
+        if (start < shot.start || start >= shot.end || (shot.matte_source && !shot.matte_visible))
+          continue;
+        const owner = scope(shot);
+        if (owner != null && owner !== previous) {
+          if (seen.has(owner))
+            throw Error("Another layer interrupts isolated group " + owner + ".");
+          seen.add(owner);
+        }
+        previous = owner;
+      }
+    }
   }
 
   static #markers(values, clips) {
@@ -126,7 +317,7 @@ class Bloodshot {
       "Bloodshot project",
     );
     if (input.version !== 1) throw Error("Expected a Bloodshot version 1 project.");
-    const { size, media, clips, groups = [], events = [], markers = {} } = input;
+    const { size, media, clips, groups = {}, events = [], markers = {} } = input;
     if (
       !Array.isArray(size) ||
       size.length !== 2 ||
@@ -134,8 +325,9 @@ class Bloodshot {
       size[0] * size[1] > 33554432
     )
       throw Error("Use even Bloodshot canvas dimensions from 16 to 7680, up to 32 megapixels.");
-    if (!Array.isArray(groups) || groups.length || !Array.isArray(events) || events.length)
-      throw Error("Groups and events cannot be imported in the browser.");
+    if (!Array.isArray(events) || events.length)
+      throw Error("Bloodshot events cannot be imported in the browser.");
+    const owners = this.#groups(groups, size);
     if (input.shutter_deg != null || input.shutter_samples != null) {
       if (
         input.shutter_samples !== 1 ||
@@ -153,10 +345,10 @@ class Bloodshot {
       throw Error("Use up to 1,024 markers in a browser edit.");
     if (!Array.isArray(clips) || !clips.length || clips.length > 64)
       throw Error("Choose a Bloodshot edit with 1 to 64 clips.");
-    const rate = this.fraction(input.rate);
-    const clock = FrameRate.read({ rate });
-    const sources = new Map(),
-      ids = new Map(),
+    const clock = FrameRate.read({ rate: this.fraction(input.rate) });
+    const rate = [clock.n, clock.d];
+    const { sources, luts } = this.#sources(media);
+    const ids = new Map(),
       tracks = new Map(),
       sound = new Map(),
       names = new Map(),
@@ -165,14 +357,6 @@ class Bloodshot {
       length = 0,
       pictureEnd = 0,
       muted = false;
-    for (const [id, spec] of Object.entries(media)) {
-      this.#id(id);
-      try {
-        sources.set(id, this.#media(spec));
-      } catch (e) {
-        throw Error("Media " + id + ". " + e.message);
-      }
-    }
     const append = (rows, track, shot) => {
       if (!rows.has(track)) rows.set(track, []);
       rows.get(track).push(shot);
@@ -200,6 +384,12 @@ class Bloodshot {
             "rect",
             "blend",
             "effects",
+            "parent",
+            "matte",
+            "matte_visible",
+            "transform",
+            "fit_align",
+            "curve_handles",
           ],
           "clip",
         );
@@ -247,16 +437,28 @@ class Bloodshot {
         const byPicture = c.clock === "pictures" && asset.plate_files && n === d;
         if (c.clock != null && c.clock !== "time" && !byPicture)
           throw Error("Picture-index clocks require native rendering. Use time-based media.");
-        if (c.effects != null && (!Array.isArray(c.effects) || c.effects.length))
-          throw Error("Clip effects require native rendering.");
-        if (c.blend != null && !["normal", "over"].includes(c.blend))
-          throw Error("Blend mode " + c.blend + " requires native rendering.");
+        if (
+          c.curve_handles != null &&
+          (!Array.isArray(c.curve_handles) ||
+            c.curve_handles.length !== 2 ||
+            !c.curve_handles.every((x) => Number.isInteger(x) && x >= 0 && x <= 1e6))
+        )
+          throw Error("Invalid curve_handles.");
         if (!Number.isFinite(gain_db) || gain_db < -120 || gain_db > 36)
           throw Error("Use gain_db between −120 and +36.");
         const common = { start, end, fade_in, fade_out };
         const from = clock.seconds(first),
           to = clock.seconds(first + (duration * n) / d);
         if (asset.input) {
+          if (
+            c.parent != null ||
+            c.matte != null ||
+            c.effects?.length ||
+            c.transform != null ||
+            c.blend != null ||
+            c.fit_align != null
+          )
+            throw Error("Picture controls require video.");
           if (c.audio === false || n <= 0)
             throw Error("WAV clips require audio and a positive speed.");
           if (!waves.has(asset.input)) {
@@ -286,9 +488,10 @@ class Bloodshot {
           ...asset,
           ...common,
           opacity,
-          fit: asset.solid ? "stretch" : fit,
+          fit: asset.solid || asset.generator ? "stretch" : fit,
           plate_canvas: size,
         };
+        this.#picture(shot, c, owners, luts);
         if (c.rect != null) {
           if (
             !Array.isArray(c.rect) ||
@@ -301,8 +504,10 @@ class Bloodshot {
           shot.plate_rect = c.rect.map((x, i) => x / size[i % 2]);
         }
         const plate = asset.plate ? await pool.plate(asset.plate) : null;
-        if (asset.plate_files) {
+        if (asset.plate_files || asset.generator) {
           if (n <= 0 && c.audio !== false) throw Error("Reverse or freeze requires audio:false.");
+          if (n < 0 && BigInt(first) * BigInt(d) + BigInt(duration - 1) * BigInt(n) < 0n)
+            throw Error("The reverse source range reaches before frame zero.");
           shot.plate_clock = { first, speed: [n, d], rate: byPicture ? asset.plate_rate : rate };
         } else if (n <= 0 && (!plate?.video || c.audio !== false))
           throw Error("Reverse or freeze needs moving pictures with audio:false.");
@@ -339,6 +544,7 @@ class Bloodshot {
         end: length,
         fit: "stretch",
       });
+    this.#layers(tracks, names, ids, owners);
     const film = {
       size,
       rate,
@@ -348,6 +554,16 @@ class Bloodshot {
       sound: [...sound.values()],
       markers: this.#markers(markers, ids),
     };
+    if (owners.size) {
+      film.groups = Object.fromEntries(
+        Object.entries(groups).map(([id, group]) => [
+          id,
+          group.blend === "over" ? { ...group, blend: "normal" } : group,
+        ]),
+      );
+      film.group_canvas = size;
+    }
+    if (luts.size) film.luts = Object.fromEntries(luts);
     return {
       film,
       names,

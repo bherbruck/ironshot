@@ -7,12 +7,13 @@ use super::{Pixels, transform::Curve};
 use animator::Animator;
 use anyhow::{Context, Result, ensure};
 use ironshot::{
-    glam::{Affine2, Vec2, Vec4, vec2},
+    glam::{Affine2, Vec4, vec2},
     shading::srgb,
 };
-use layout::{Fonts, Line};
+use layout::{FontSource, Fonts, Line};
 use serde::Deserialize;
 use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use tiny_skia::{FillRule, Paint, Pixmap, Transform};
 
@@ -99,7 +100,19 @@ fn paint(hex: &str, alpha: f32) -> Result<Vec4> {
 }
 
 impl TextPlate {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new(spec: Value, base: &Path) -> Result<Self> {
+        Self::prepare(spec, FontSource::Files(base))
+    }
+
+    /// Shape the supplied face without filesystem access. For symbolic font
+    /// names the caller provides the bytes for the requested family and weight.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn from_bytes(spec: Value, bytes: &[u8]) -> Result<Self> {
+        Self::prepare(spec, FontSource::Memory(bytes))
+    }
+
+    fn prepare(spec: Value, source: FontSource<'_>) -> Result<Self> {
         for object in [
             Some(&spec),
             spec.get("animator"),
@@ -165,7 +178,7 @@ impl TextPlate {
             .map(Animator::validate)
             .transpose()?
             .unwrap_or(false);
-        let fonts = Fonts::load(&spec, base, size, glyphs)?;
+        let fonts = Fonts::load(&spec, source, size, glyphs)?;
         let lines = fonts.shape(&spec.text)?;
         let guide = if let Some(path) = &spec.text_path {
             let gaps = spec
@@ -205,12 +218,14 @@ impl TextPlate {
         self.animated
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn line_height(&self) -> f32 {
         self.leading
     }
 
     /// Advance width and alignment row height of a label in this style.
-    pub(crate) fn measure(&self, text: &str) -> Result<Vec2> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn measure(&self, text: &str) -> Result<ironshot::glam::Vec2> {
         ensure!(text.len() <= 65536, "label exceeds the measurement limit");
         let lines = self.fonts.shape(text)?;
         let gap = self.gap(0.);
@@ -305,7 +320,7 @@ impl TextPlate {
         })
     }
 }
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use serde_json::json;

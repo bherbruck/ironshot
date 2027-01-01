@@ -55,7 +55,7 @@
       <p id="projectAssets" hidden></p>
       <button type="button" id="filmToggle" aria-controls="filmIO" aria-expanded="false">Film JSON · Bloodshot v1<svg><use href="#down"/></svg></button>
       <div id="filmIO" hidden>
-        <p>Select an Ironshot or Bloodshot v1 JSON with its local media. Save as an Ironshot film or a portable project.</p>
+        <p>Open a film with its local media or try the <button id="sampleFilm" type="button" title="Open an editable six-second film">title demo</button>.</p>
         <label id="filmRate" hidden title="Enter a rate from 1–240 fps, such as 24 or 30000/1001">Sequence fps<input type="text" id="filmFps" spellcheck="false" list="frameRates" value="24"></label>
         <datalist id="frameRates">
           <option value="24000/1001" label="23.976"></option>
@@ -181,7 +181,7 @@
   <input type="file" id="hdrFile" accept=".hdr" hidden>
   <input id="projectFile" type="file" hidden accept=".ironshot">
   <input id="file" type="file" hidden multiple accept=".stl,.obj,.glb,.gltf,.ironshot,.json,.wav,.png,.jpg,.jpeg,.hdr,.exr,.webm,.mp4,.m4v,.mov">
-  <input id="filmFiles" type="file" hidden multiple accept=".json,.glb,.gltf,.obj,.stl,.wav,.png,.jpg,.jpeg,.hdr,.exr,.webm,.mp4,.m4v,.mov">
+  <input id="filmFiles" type="file" hidden multiple accept=".json,.glb,.gltf,.obj,.stl,.wav,.png,.jpg,.jpeg,.hdr,.exr,.webm,.mp4,.m4v,.mov,.otf,.ttf,.cube">
   <input id="plateFile" type="file" hidden accept=".png,.jpg,.jpeg,.hdr,.exr,.webm,.mp4,.m4v,.mov">
   <input id="wavFile" type="file" hidden accept=".wav,audio/wav">
   <input id="filmFolder" type="file" hidden webkitdirectory multiple>
@@ -230,6 +230,7 @@
     <button id="addShot" title="Append a snapshot of this scene and camera animation"><svg><use href="#plus"/></svg>Add shot</button>
     <button id="addPlate" title="Append a local still image or movie to this picture track"><svg><use href="#plus"/></svg>Plate</button>
     <button id="addSolid" title="Append a solid color to this picture track"><svg><use href="#plus"/></svg>Solid</button>
+    <button id="addTitle" title="Add a text layer at the playhead"><svg><use href="#plus"/></svg>Text</button>
     <select id="markers" aria-label="Seek to marker" hidden></select>
     <button id="updateShot" title="Replace the selected shot with the current source">Replace</button>
     <button id="loadShot" title="Load selected shot into Source to edit its clip, camera or studio">Edit source</button>
@@ -243,6 +244,9 @@
   <div id="strip" aria-label="Choose a shot"></div>
   <div id="plateControls" class="shot-options" hidden>
     <output id="plateSize"></output>
+    <label hidden>Text <textarea id="titleText" aria-label="Title text" maxlength="2048" rows="1" spellcheck="false"></textarea></label>
+    <label hidden>Size <input id="titleSize" aria-label="Type size" type="number" min="6" max="1024" step="any">px</label>
+    <label hidden>Ink <input id="titleColor" aria-label="Text color" type="color"></label>
     <label hidden>Color <input id="solidColor" aria-label="Solid color" type="color"></label>
     <label hidden>Alpha <input id="solidAlpha" aria-label="Solid alpha" type="number" min="0" max="100" step="any">%</label>
     <label hidden title="First frame on the original source clock">Source in <input id="sourceFirst" type="number" min="0" step="1"></label>

@@ -79,6 +79,9 @@
     return String(t.speed).replace(/^0\./, ".");
   }
   let revision = 0;
+  // A heavy layered film can take longer to composite than a video frame.
+  // Adapt only the live program monitor. Pausing or exporting restores full resolution.
+  let playbackEdge = 768;
   function sequenceJob(frame, width, height, limit = 0, flatten = false, plan) {
     return compositor.job(
       plan ?? editor.sequence.sample(frame),
@@ -87,6 +90,7 @@
       active === "gpu" ? device : null,
       limit,
       flatten,
+      editor.sequence,
     );
   }
   function notify(message) {
@@ -461,9 +465,11 @@
     // GPU tracing also needs linear color, ray accumulation and picking buffers.
     const cap =
       active === "gpu" ? (limit ? 1800 : 3200) : exporting ? 2048 : timeline.playing ? 850 : 1350;
+    const moving =
+      sourceTimeline && timeline.playing && !exporting && FilmGraphics.required(editor.sequence);
     const density = Math.min(
       devicePixelRatio * (active === "gpu" ? 1.35 : 1),
-      cap / Math.max(w, h),
+      (moving ? Math.min(cap, playbackEdge) : cap) / Math.max(w, h),
     );
     const width = Math.max(1, Math.round(w * density)),
       height = Math.max(1, Math.round(h * density));
@@ -471,7 +477,16 @@
       $("program").style.width = w + "px";
       $("program").style.height = h + "px";
       try {
+        const start = performance.now();
         sequenceJob(timeline.frame, width, height, 0, false, plan).step();
+        if (moving) {
+          const budget = 780 / Math.min(60, editor.sequence.fps * timeline.speed);
+          const elapsed = Math.max(1, performance.now() - start);
+          if (elapsed > budget * 1.12 || elapsed < budget * 0.65) {
+            const edge = Math.max(width, height) * Math.sqrt(budget / elapsed);
+            playbackEdge = Math.max(448, Math.min(1280, Math.round(edge / 64) * 64));
+          }
+        }
         if (
           limit &&
           !timeline.playing &&
@@ -704,7 +719,10 @@
   function setLocalModel(model) {
     localModel = model ? { ...model, sceneIndex: engine.scene_index() } : null;
     scene.querySelector('[value="local"]')?.remove();
-    for (const [key, label] of [["coupling", "F6 coupling"], ["coated", "F6 thin film"]]) {
+    for (const [key, label] of [
+      ["coupling", "F6 coupling"],
+      ["coated", "F6 thin film"],
+    ]) {
       scene.querySelector(`[value="${key}"]`)?.remove();
       scene.add(new Option(label, model?.sample === key ? "local" : key));
     }
@@ -838,7 +856,7 @@
         );
         speed = timeline.speed;
       }
-      const film = FilmProject.write(sequence, speed, editor.sound.track);
+      const film = FilmProject.write(sequence, speed, editor.sound.track, bundle);
       const blob = bundle
         ? filmArchive(film)
         : new Blob([film.bytes], { type: "application/json" });
@@ -940,7 +958,13 @@
       throw error;
     }
   }
-  async function openProject(file, filmFiles) {
+  function openTitles() {
+    const asset = (name, data, type) =>
+      new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], name, { type });
+    const film = asset("coating.json", "__TITLE_EDIT__", "application/json");
+    return openProject(film, [film, asset("coated.webm", "__TITLE_PLATE__", "video/webm")], true);
+  }
+  async function openProject(file, filmFiles, showcase = false) {
     if (!file) return;
     const id = ++importId;
     $("studio").open = false;
@@ -950,6 +974,13 @@
         ? await FilmProject.read(filmFiles, snapshot().state.output)
         : await ViewerProject.unpack(file);
       if (id !== importId) return;
+      if (FilmGraphics.required(project.sequence)) new FilmGraphics(project.sequence).free();
+      if (showcase) {
+        project.edit.frame = project.sequence.meta.markers.explode;
+        project.edit.selected = project.sequence.items.findIndex(
+          (shot) => shot.name === "titlecard",
+        );
+      }
       // Check every referenced camera and model before touching the active
       // source. Drop staged players one at a time to bound the live set.
       for (const { index, shot } of project.sequence?.entries ?? []) {
@@ -966,7 +997,7 @@
       editor.sourceMode();
       activateProject(project, ready);
       editor.restore(project);
-      if (filmFiles)
+      if (filmFiles && !showcase)
         notify(
           "Opened " +
             project.sequence.items.length +
@@ -1248,11 +1279,16 @@
     try {
       pose(width / height);
       const job = device.light_passes(engine, width, height, samples, $("passAlpha").checked);
-      const blob = await lightPassFile(job, height, () => ticket === revision, (row) => {
-        progress.hidden = false;
-        progress.value = `EXR · ${samples} spp · ${row} / ${height} rows`;
-        progress.style.setProperty("--ratio", row / height);
-      });
+      const blob = await lightPassFile(
+        job,
+        height,
+        () => ticket === revision,
+        (row) => {
+          progress.hidden = false;
+          progress.value = `EXR · ${samples} spp · ${row} / ${height} rows`;
+          progress.style.setProperty("--ratio", row / height);
+        },
+      );
       if (blob && ticket === revision)
         downloadBlob(blob, basename() + "-" + pad(timeline.frame) + ".exr");
     } catch (error) {
@@ -1389,6 +1425,7 @@
     setup("bearing");
     backend.disabled = true;
     $("open").onclick = () => $("file").click();
+    $("sampleFilm").onclick = openTitles;
     $("file").onchange = (event) => openFiles(event.target.files);
     for (const [button, input] of [
       ["openFilm", "filmFiles"],
@@ -1642,7 +1679,7 @@
       }
     };
     window.addEventListener("keydown", (e) => {
-      if (e.target.closest("#editor input,#editor select,#filmFps")) return;
+      if (e.target.closest("#editor input,#editor textarea,#editor select,#filmFps")) return;
       if (
         !sourceTimeline &&
         e.code === "KeyK" &&
@@ -1718,6 +1755,7 @@
     backend.disabled = false;
     if (["#coupling", "#coated"].includes(location.hash)) openCoupling(location.hash.slice(1));
     draw();
+    if (location.hash === "#titles") await openTitles();
     loading.hidden = true;
     document.body.dataset.ready = "true";
   } catch (error) {

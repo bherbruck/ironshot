@@ -42,7 +42,7 @@ import = ["dep:gltf", "dep:base64", "dep:image", "dep:serde_json"]
 
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
 
-browser = ["dep:gif", "dep:exr", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+browser = ["graphics", "dep:anyhow", "dep:serde", "dep:sha2", "dep:gif", "dep:exr", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { version = "=0.2.129", optional = true }

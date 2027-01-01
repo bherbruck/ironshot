@@ -87,3 +87,9 @@ pub use trace::PathTracer;
 
 #[cfg(all(feature = "browser", any(target_arch = "wasm32", test)))]
 mod browser;
+
+// The CLI and WASM binding use the same plate renderer.
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+extern crate self as ironshot;
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+mod plate;

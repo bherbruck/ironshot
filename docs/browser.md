@@ -78,7 +78,7 @@ Sequences with file-backed plates use version 4. A little-endian 32-bit plate by
 
 Choose **Edit source** to load the selected shot into the source editor. This replaces the current source. Change its camera keys, clip or look and press **Replace** to update the shot. Switching to **Source** alone returns to the previous source without loading the selected shot. Closing the panel also returns to Source.
 
-Sequences support up to eight picture tracks, 32 shots in total and 72,000 frames. The default is 24 fps. Change **Studio → Film JSON · Bloodshot v1 → Sequence fps** to set the sequence clock without changing frame numbers. Preview and export evaluate the same absolute frame plan.
+Sequences support up to 32 picture tracks, 32 shots in total and 72,000 frames. The default is 24 fps. Change **Studio → Film JSON · Bloodshot v1 → Sequence fps** to set the sequence clock without changing frame numbers. Preview and export evaluate the same absolute frame plan.
 
 Enter a whole number, a fraction such as `30000/1001`, or a decimal. Both **Sequence fps** and **Plate fps** accept rates from 1 to 240 fps. The shortcuts `23.976`, `29.97`, `47.952`, `59.94` and `119.88` select the exact NTSC ratios with denominator 1001. The field shows the reduced fraction after you press Enter. To specify exactly 29.97 instead, enter `2997/100`. A 30,000-frame sequence at `30000/1001` lasts 1,001 seconds at normal speed.
 
@@ -123,6 +123,12 @@ To automate a clip, click **Keys** in its audio row. Seek inside the clip, enter
 
 The viewer supports eight audio tracks, 32 sound clips, up to 32 MiB per file and 64 MiB of WAV data per sequence. Use mono or stereo PCM at 8–192 kHz with 8, 16, 24 or 32 bits per sample, or 32-bit floating-point WAV. For an audio movie over ten minutes use the native renderer.
 
+## Add or edit a title
+
+[Open the editable coating study](https://bherbruck.github.io/ironshot/#titles) or choose **Studio → Film JSON · Bloodshot v1 → title demo**. Select a text layer in the timeline and change **Text**, **Size** or **Ink**. Click away from the field to render. **+ Text** adds a new layer from the current playhead to the end. In an empty sequence it creates a four-second title. Drag the selected layer in the paused preview to change its placement.
+
+The [graphics guide](browser-graphics.md) includes a native reference and steps to load the original H.264 movie. The built-in project uses an embedded VP9 version for broad browser playback. During playback the monitor adapts its internal resolution to rendering speed. Pause to inspect the full preview. This does not affect export resolution.
+
 ## Open a Bloodshot v1 edit
 
 1. Choose **Studio → Film JSON · Bloodshot v1 → Open film**. In [examples/bloodshot](../examples/bloodshot), select [edit.json](../examples/bloodshot/edit.json), `coupling.mp4`, `openpbr.png` and `airflow.mp4` together. You can also drop the four files on the page. This example requires a browser with H.264 playback. The example directory contains several projects, so select the four files individually.
@@ -133,7 +139,9 @@ The viewer supports eight audio tracks, 32 sound clips, up to 32 MiB per file an
 
 The browser accepts local PNG, JPEG, Radiance HDR, flat EXR, browser-decodable WebM, MP4, M4V and MOV, solid colors and WAV tracks. It can also open `image_sequence` and `exr_sequence` media with a `files` list or a `pattern` and `count`. Patterns accept `####`, `%d` and `%04d`, with an optional signed `frame_origin`. Supply up to 256 plate files in total. Frames in a sequence must share dimensions and color format. The `pictures` clock counts sequence frames at unit speed. Movie clips use the project time base. Set `audio` to false for a hold or reverse.
 
-Embedded movie sound stays muted. Add a separate WAV track for preview and Opus export. Explicit embedded audio, picture-indexed movies, linked compositions, transform curves, effects, alternate blend modes and multiple shutter samples require the [native importer](bloodshot.md). The browser reports the affected field or clip and keeps the current edit open if loading fails.
+Import [generated media](bloodshot-generators.md), [text and paths](bloodshot-text.md), [isolated groups and mattes](groups.md), [transform curves](plate-transform.md), [blend modes](blend-modes.md) and [effects](bloodshot-effects.md) including light wrap and Cube LUTs. Select any referenced TTF, OTF and Cube files with the film. The viewer embeds [DejaVu fonts](browser-fonts.md) for symbolic font names. The saved project carries external font and LUT bytes in its version 5 resource section. For the native CLI, **Film + assets ZIP** includes these files.
+
+Embedded movie sound stays muted. Add a separate WAV track for preview and Opus export. Explicit embedded audio, picture-indexed movies, linked compositions, speed ramps, gain curves and multiple shutter samples require the [native importer](bloodshot.md). The browser reports unsupported fields during import.
 
 ## Exchange films with the native CLI
 
@@ -160,7 +168,7 @@ WebM accepts output rates from 1 to 240 fps, subject to browser encoder support.
 - The viewer supports image-relative and world-relative camera angles, orthographic projection, zoom from 0.35 to 4.5, shifts up to 75% of the frame, roll up to 180°, aperture ratios through 0.12 and focus ratios from 0.1 to 2. Each shot supports 2,048 camera keys and 8,192 motion keys. A film can have up to 4 MiB of JSON and 64 MiB of model data.
 - Assembly finishes, ground planes, clip or AgX tone mapping and native strip, softbox and catalog studios transfer. Choose the **Native film** group in the lighting menu for the CLI rigs. Viewer strip lights map to the native strip rig. Viewer softbox and warm presets map to native softbox. Differences in lighting, display transforms and the stage at which layers are blended can change pixel values.
 
-Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots use one of `plate`, `plate_files` or `solid`. Solid values are straight linear RGBA. Placement uses `fit`, `scale`, `position` and an optional `plate_rect` in normalized coordinates. Optional `plate_exposure` is in stops. Optional `exr_pass` selects a group or single channel by name. The film's `tone_map` can be `clip` or `agx`. EXR relighting and matte selection, and tracking pins require native rendering.
+Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots use one of `plate`, `plate_files`, `generator` or `solid`. Solid values are straight linear RGBA. Placement uses `fit`, `scale`, `position` and an optional `plate_rect` in normalized coordinates. Optional `plate_exposure` is in stops. Optional `exr_pass` selects a group or single channel by name. The film's `tone_map` can be `clip` or `agx`. EXR relighting and matte selection, and tracking pins require native rendering.
 
 Video sampling uses `plate_fps` or a separate `plate_rate` pair. An `offset` in seconds can precede normalized `keys` or `plate_keys` in source seconds. Alternatively, `"plate_clock": {"first": 117, "speed": [-2, 1], "rate": [30000, 1001]}` starts at source frame 117 and backs up two frames per output frame. This clock replaces the offset and keys. The viewer preserves unedited mappings, exports simple retimes as a rational clock and bakes more complex edits to source seconds. If a mapping requires more than 8,192 keys, split the shot or save a portable project.
 

@@ -876,6 +876,16 @@ body[data-bright] :is(#stats, .hint, #fullscreen) {
 #filmRate {
   margin-bottom: 10px;
 }
+#filmIO #sampleFilm {
+  display:inline;
+  height:auto;
+  padding:0;
+  color:#ffa18d;
+  font:inherit;
+  text-decoration:underline;
+  background:none;
+  border:none;
+}
 #filmFps {
   width: 100%;
   height: 30px;
@@ -1152,6 +1162,19 @@ body[data-editor] {
   flex: none;
   font: 12px var(--mono);
 }
+#plateControls #titleText {
+  width: clamp(130px, 16vw, 240px);
+  resize: vertical;
+  min-height: 30px;
+  max-height: 80px;
+  font: inherit;
+  color: var(--text);
+  background: #0b111b;
+  border: 1px solid #414b5b;
+  border-radius: 5px;
+  padding: 6px 8px;
+}
+#plateControls #titleColor,
 #plateControls #solidColor {
   width: 38px;
   padding: 1px 3px;
@@ -1486,6 +1509,10 @@ body[data-program]
 }
 body[data-program] #viewport {
   pointer-events: none;
+  background: #090e16;
+}
+body[data-program] :is(#gpu,#cpu,.scene) {
+  visibility: hidden;
 }
 /* The studio vignette changes the apparent exposure at the edges of plates. */
 body[data-program] #viewport::after {

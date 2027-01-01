@@ -313,6 +313,109 @@ test("mixed native and v4 portable projects deduplicate media and preserve place
   await assert.rejects(ViewerProject.unpack(new Blob([bytes])), /128 MiB/);
 });
 
+test("generated mattes and fitted plates retain layer controls across portable and native writes", async () => {
+  const curve = [
+    { at: -1, value: 0, ease: "hold" },
+    { at: 18, value: 1 },
+  ];
+  const source = {
+    generator: { type: "text", text: "Bore Ø8", size: 32, color: "#ffbb66" },
+    plate_clock: { first: 60, speed: [-1, 2], rate: [30000, 1001], pictures: false },
+    plate_canvas: [640, 360],
+    plate_rect: [0.25, 0.5, 0.5, 0.25],
+    effects: [{ type: "grade", stops: 1 }],
+    transform: { tx: 12, opacity: curve },
+    blend: "soft_light",
+    parent: "assembly",
+    matte_source: "outline",
+    matte_visible: false,
+  };
+  const target = {
+    fit: "cover",
+    fit_align: [curve, 0.75],
+    effects: [],
+    transform: {},
+    track_matte: { clip: "outline", mode: "luma", invert: false },
+  };
+  const doc = {
+    fps: 24,
+    groups: { assembly: {} },
+    group_canvas: [640, 360],
+    tracks: [
+      [{ start: 0, end: 48, ...source }],
+      [{ start: 0, end: 48, plate: "test.png", ...target }],
+      [{ start: 0, end: 48, solid: [0, 0, 0, 0] }],
+    ],
+  };
+  const loaded = await FilmProject.read(
+    [
+      { name: "edit.json", size: 1000, text: async () => JSON.stringify(doc) },
+      { name: "test.png", size: still.bytes.length, arrayBuffer: async () => still.bytes },
+    ],
+    output,
+  );
+  const saved = await ViewerProject.unpack(
+    ViewerProject.packSequence(loaded, loaded.sequence, loaded.edit),
+  );
+  const { bytes, assets } = FilmProject.write(saved.sequence);
+  const [mask, plate, solid] = JSON.parse(new TextDecoder().decode(bytes)).tracks.flat();
+  assert.deepEqual([...assets.keys()], ["test.png"]);
+  for (const key of ["solid", "plate", "plate_files", "offset", "plate_keys"])
+    assert.ok(!(key in mask), key);
+  for (const [key, value] of Object.entries(source)) assert.deepEqual(mask[key], value, key);
+  for (const [key, value] of Object.entries(target)) assert.deepEqual(plate[key], value, key);
+  assert.deepEqual(solid.solid, [0, 0, 0, 0]);
+  assert.ok(!("generator" in solid));
+});
+
+test("trim and reverse compose the generator clock without rounding or baking movie keys", () => {
+  const generator = { type: "text", text: "Datum" };
+  const plate_clock = { first: 60, speed: [-1, 2], rate: [30000, 1001], pictures: false };
+  const exportClock = (edit, clock = plate_clock) => {
+    const plate = new PlateClip(PlateAsset.solid([0, 0, 0, 0]), {
+      ...base,
+      generator,
+      plate_clock: clock,
+    });
+    const seq = new ShotSequence([{ ...shot, ...edit, plate }]);
+    const spec = JSON.parse(new TextDecoder().decode(FilmProject.write(seq).bytes)).tracks[0][0];
+    assert.deepEqual(spec.generator, generator);
+    assert.ok(!("offset" in spec || "plate_keys" in spec || "solid" in spec));
+    return spec.plate_clock;
+  };
+  assert.deepEqual(exportClock({ first: 4 }), { ...plate_clock, first: 58 });
+  assert.deepEqual(exportClock({ first: 4, last: 28, rate: -2 }), {
+    ...plate_clock,
+    first: 46,
+    speed: [1, 1],
+  });
+  assert.equal(exportClock({}, null), undefined);
+  assert.deepEqual(exportClock({ first: 4 }, null), { first: 4, speed: [1, 1], rate: [24, 1] });
+  const freeze = { ...plate_clock, speed: [0, 1] };
+  assert.deepEqual(exportClock({ first: 3, rate: 0.5 }, freeze), freeze);
+  assert.throws(() => exportClock({ first: 3 }), /whole source frame/);
+  assert.throws(() => exportClock({ rate: 0.5 }), /hold/);
+});
+
+test("plate layer settings reject malformed controls and competing generator sources", () => {
+  const blank = PlateAsset.solid([0, 0, 0, 0]);
+  for (const [key, value] of Object.entries({
+    generator: { text: "No type" },
+    effects: [null],
+    transform: { tx: [{ at: 0 }] },
+    blend: 1,
+    fit_align: [0],
+    parent: 3,
+    matte_source: "",
+    matte_visible: 1,
+    track_matte: { clip: "mask", invert: 1 },
+  }))
+    assert.throws(() => new PlateClip(blank, { ...base, [key]: value }), new RegExp(key));
+  const generator = { type: "gradient", from: "#ffffff", to: "#000000" };
+  for (const asset of [still, video, PlateAsset.solid([0, 0, 0, 1])])
+    assert.throws(() => new PlateClip(asset, { ...base, generator }), /generator/);
+});
+
 test("portable v4 keeps WAV and plate pools separate", async () => {
   const wave = Buffer.from(
     "524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000",

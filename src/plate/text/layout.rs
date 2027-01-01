@@ -5,28 +5,56 @@ use rustybuzz::{
     ttf_parser::{GlyphId, OutlineBuilder},
 };
 use sha2::{Digest, Sha256};
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, Weak},
+    path::PathBuf,
+    sync::{LazyLock, Mutex, Weak},
     time::SystemTime,
 };
+use std::{path::Path, sync::Arc};
 use tiny_skia::PathBuilder;
 use unicode_bidi::ParagraphBidiInfo;
 use unicode_script::{Script, UnicodeScript};
 
+const MAX_FONT_BYTES: usize = 128 * 1024 * 1024;
+
+pub(super) enum FontSource<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
+    Files(&'a Path),
+    #[cfg(any(target_arch = "wasm32", test))]
+    Memory(&'a [u8]),
+}
+
+fn local_font(path: &Path) -> Result<()> {
+    let name = path.to_string_lossy();
+    let disk = matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)));
+    ensure!(
+        !name.trim().is_empty()
+            && !name.contains('\0')
+            && !name.contains("://")
+            && !name.starts_with("//")
+            && (disk || !name.starts_with(r"\\")),
+        "expected a local font file"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 type FontCache = HashMap<PathBuf, (SystemTime, Weak<[u8]>)>;
 
 // Consecutive captions generally use the same font. Keep font data alive
 // only as long as a clip needs it, keyed by local file and modification time.
+#[cfg(not(target_arch = "wasm32"))]
 fn read_font(path: &Path) -> Result<Arc<[u8]>> {
     static CACHE: LazyLock<Mutex<FontCache>> = LazyLock::new(Mutex::default);
     let meta = path
         .metadata()
         .with_context(|| format!("opening font {}", path.display()))?;
     ensure!(
-        meta.is_file() && meta.len() <= 128 * 1024 * 1024,
+        meta.is_file() && meta.len() <= MAX_FONT_BYTES as u64,
         "expected an outline font up to 128 MiB"
     );
     let modified = meta.modified()?;
@@ -48,6 +76,7 @@ fn read_font(path: &Path) -> Result<Arc<[u8]>> {
     Ok(data)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn builtin(mono: bool, weight: Weight) -> Result<PathBuf> {
     let bold = matches!(weight, Weight::Bold | Weight::Semibold);
     let windows = if mono {
@@ -117,39 +146,62 @@ pub(super) struct Fonts {
 }
 
 impl Fonts {
-    pub fn load(spec: &Spec, base: &Path, size: f32, glyphs: bool) -> Result<Self> {
+    pub fn load(spec: &Spec, source: FontSource<'_>, size: f32, glyphs: bool) -> Result<Self> {
         let name = spec.font.as_deref().unwrap_or("system");
         let built_in = matches!(name, "system" | "mono" | "tabular");
-        let path = if built_in {
+        let weight = spec.weight.unwrap_or_default();
+        if built_in {
             ensure!(
                 spec.font_sha256.is_none(),
                 "font_sha256 requires a custom font"
             );
-            let weight = spec.weight.unwrap_or_default();
             ensure!(
                 name == "system" || matches!(weight, Weight::Regular),
                 "mono and tabular require regular weight"
             );
-            builtin(name == "mono", weight)?
         } else {
             ensure!(
                 spec.weight.is_none(),
                 "custom fonts define their own weight"
             );
-            ensure!(!name.trim().is_empty(), "expected a local font file");
-            let path = base.join(name);
-            super::super::check_file(&path)?;
-            path
+            local_font(Path::new(name))?;
+        }
+        let data = match source {
+            #[cfg(not(target_arch = "wasm32"))]
+            FontSource::Files(base) => {
+                let path = if built_in {
+                    builtin(name == "mono", weight)?
+                } else {
+                    let path = base.join(name);
+                    local_font(&path)?;
+                    path
+                };
+                let mut data = vec![read_font(&path)?];
+                if built_in
+                    && let Ok(fallback) = builtin(false, Weight::Regular)
+                    && fallback != path
+                {
+                    data.push(read_font(&fallback)?);
+                }
+                data
+            }
+            #[cfg(any(target_arch = "wasm32", test))]
+            FontSource::Memory(bytes) => {
+                ensure!(
+                    bytes.len() <= MAX_FONT_BYTES,
+                    "expected an outline font up to 128 MiB"
+                );
+                vec![Arc::<[u8]>::from(bytes)]
+            }
         };
-        let primary = read_font(&path)?;
+        let primary = &data[0];
         if let Some(digest) = &spec.font_sha256 {
             ensure!(
-                *digest == format!("{:x}", Sha256::digest(&primary)),
-                "font_sha256 mismatch for {}",
-                path.display()
+                *digest == format!("{:x}", Sha256::digest(primary.as_ref())),
+                "font_sha256 mismatch for {name}"
             );
         }
-        let face = Face::from_slice(&primary, 0).context("invalid font")?;
+        let face = Face::from_slice(primary, 0).context("invalid font")?;
         let scale = size / face.units_per_em() as f32;
         let metric = |units: f32| {
             let px = units * scale;
@@ -157,13 +209,6 @@ impl Fonts {
         };
         let ascent = metric(f32::from(face.ascender()));
         let descent = metric(-f32::from(face.descender()));
-        let mut data = vec![primary];
-        if built_in
-            && let Ok(fallback) = builtin(false, Weight::Regular)
-            && fallback != path
-        {
-            data.push(read_font(&fallback)?);
-        }
         let mut features = Vec::new();
         if name == "tabular" {
             features.extend(["tnum", "-kern"].map(|tag| tag.parse::<Feature>().unwrap()));
@@ -363,5 +408,60 @@ impl OutlineBuilder for Outline<'_> {
     }
     fn close(&mut self) {
         self.path.close();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::super::TextPlate;
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn supplied_font_data_matches_native_layout_and_animated_coverage() -> Result<()> {
+        let path = builtin(false, Weight::Regular)?;
+        let bytes = fs::read(&path)?;
+        let mut spec = json!({
+            "type": "text", "text": "AXIS 24", "size": 28,
+            "font": path, "font_sha256": format!("{:x}", Sha256::digest(&bytes)),
+            "tracking_em": 0.12,
+            "animator":{"rotation":[{"at":0,"value":0},{"at":8,"value":30}]}
+        });
+        let native = TextPlate::new(spec.clone(), Path::new("."))?;
+        spec["font"] = json!("uploaded/axis.ttf");
+        let memory = TextPlate::from_bytes(spec.clone(), &bytes)?;
+        assert_eq!(native.measure("AXIS 24")?, memory.measure("AXIS 24")?);
+        assert!(memory.animated());
+        for time in [8., 0., 3.5] {
+            let pixels = memory.render([300, 96], time)?.data;
+            assert!(pixels.iter().any(|p| p.w > 0.));
+            assert_eq!(pixels, native.render([300, 96], time)?.data);
+        }
+        spec["font_sha256"] = json!("0".repeat(64));
+        assert!(TextPlate::from_bytes(spec, &bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn supplied_faces_keep_symbolic_font_rules() -> Result<()> {
+        let bytes = fs::read(builtin(false, Weight::Regular)?)?;
+        for name in ["system", "mono", "tabular"] {
+            let spec = json!({"text":"24","font":name,"weight":"regular"});
+            let face = TextPlate::from_bytes(spec, &bytes)?;
+            assert!(face.measure("24")?.x > 0.);
+        }
+        TextPlate::from_bytes(json!({"text":"24","weight":"semibold"}), &bytes)?;
+        for bad in [
+            json!({"text":"24","font":"mono","weight":"bold"}),
+            json!({"text":"24","font":"system","font_sha256":"0".repeat(64)}),
+            json!({"text":"24","font":"custom.ttf","weight":"regular"}),
+            json!({"text":"24","font":"https://example.com/font.ttf"}),
+            json!({"text":"24","font":" "}),
+            json!({"text":"24","size":-1}),
+        ] {
+            assert!(TextPlate::from_bytes(bad, &bytes).is_err());
+        }
+        assert!(TextPlate::from_bytes(json!({"text":"24"}), b"invalid").is_err());
+        Ok(())
     }
 }

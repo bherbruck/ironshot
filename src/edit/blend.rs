@@ -152,7 +152,7 @@ fn contribution(
     }
 }
 
-pub(super) fn composite(
+pub(crate) fn composite(
     out: &mut Frame,
     first: (Frame, Sample),
     second: Option<(Frame, Sample)>,

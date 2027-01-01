@@ -6,8 +6,58 @@ class ShotSequence {
   tracks = [];
   plateGrade;
 
-  constructor(items = [], fps = 24, { size, markers, frame_locked } = {}) {
+  static checkResources(resources) {
+    if (!Array.isArray(resources) || resources.length > 256)
+      throw Error("Use up to 256 local film resources.");
+    const names = new Set();
+    let total = 0;
+    for (const file of resources) {
+      const { name, bytes } = file ?? {};
+      if (
+        typeof name !== "string" ||
+        !name.trim() ||
+        name.length > 240 ||
+        name === "." ||
+        name === ".." ||
+        /[\\/:#\x00-\x1f]/.test(name)
+      )
+        throw Error("Use local filenames for film resources.");
+      const key = name.normalize().toLowerCase();
+      if (names.has(key)) throw Error("Duplicate film resource " + name + ".");
+      names.add(key);
+      if (
+        !ArrayBuffer.isView(bytes) ||
+        Object.prototype.toString.call(bytes) !== "[object Uint8Array]" ||
+        !bytes.length
+      )
+        throw Error("Expected nonempty bytes for film resource " + name + ".");
+      total += bytes.length;
+      if (total > 64 << 20) throw Error("Film resources exceed 64 MiB in total.");
+    }
+  }
+
+  constructor(items = [], fps = 24, film = {}) {
+    const { size, markers, frame_locked, groups, group_canvas, luts, resources } = film;
     this.meta = {};
+    for (const [key, map] of Object.entries({ groups, luts })) {
+      if (map == null) continue;
+      if (typeof map !== "object" || Array.isArray(map))
+        throw Error("Expected a named map for " + key + ".");
+      this.meta[key] = map;
+    }
+    if (group_canvas != null) {
+      if (
+        !Array.isArray(group_canvas) ||
+        group_canvas.length !== 2 ||
+        !group_canvas.every((n) => Number.isInteger(n) && n >= 1 && n <= 8192)
+      )
+        throw Error("Use a group canvas up to 8192 pixels per side.");
+      this.meta.group_canvas = group_canvas;
+    }
+    if (resources != null) {
+      ShotSequence.checkResources(resources);
+      this.meta.resources = resources;
+    }
     if (size != null) {
       if (
         !Array.isArray(size) ||
@@ -58,10 +108,10 @@ class ShotSequence {
         !Number.isInteger(track) ||
         track < 0 ||
         track > this.tracks.length ||
-        track > 7 ||
+        track >= 32 ||
         track < this.tracks.length - 1
       )
-        throw RangeError("Group shots in up to eight picture tracks, background first.");
+        throw RangeError("Group shots in up to 32 picture tracks, background first.");
       if (
         typeof transparent !== "boolean" ||
         !Number.isFinite(opacity) ||
@@ -148,6 +198,7 @@ class ShotSequence {
       return {
         index,
         shot,
+        elapsed,
         frame: shot.rate < 0 ? shot.last - offset : shot.first + offset,
         opacity: shot.opacity * fadeIn * fadeOut,
         operation,
@@ -170,7 +221,7 @@ class ShotSequence {
         layers.push(layer(this.entries[last.index - 1], "hold"), layer(last, transition, mix));
       }
     }
-    return { layers, transition, mix, grade: this.plateGrade };
+    return { frame, meta: this.meta, layers, transition, mix, grade: this.plateGrade };
   }
 }
 
@@ -180,6 +231,7 @@ class SequenceRenderer {
   #players = new Map();
   #reader;
   #mixer;
+  #graphics;
   #plates = new PlatePool();
   #grade;
 
@@ -196,6 +248,8 @@ class SequenceRenderer {
     this.#reader = null;
     this.#mixer?.free();
     this.#mixer = null;
+    this.#graphics?.free();
+    this.#graphics = null;
     this.output.width = 1;
     this.output.height = 1;
   }
@@ -235,7 +289,13 @@ class SequenceRenderer {
     return player;
   }
 
-  job({ layers, grade }, width, height, device, limit, flatten = false) {
+  job({ layers, grade, frame }, width, height, device, limit, flatten = false, sequence) {
+    if (this.#graphics?.sequence !== sequence) {
+      this.#graphics?.free();
+      this.#graphics = null;
+      if (FilmGraphics.required(sequence)) this.#graphics = new FilmGraphics(sequence);
+    }
+    const graphics = this.#graphics;
     if (this.#grade !== grade) {
       if (!grade) this.#plates.clear();
       for (const { player } of this.#players.values()) player.free();
@@ -253,9 +313,12 @@ class SequenceRenderer {
     const direct =
       !grade && layers.length === 1 && layers[0].opacity === 1 && !layers[0].shot.transparent;
     if (!direct) {
-      this.#mixer ??= new wasm_bindgen.FrameMixer();
-      this.#mixer.begin(width, height);
-      if (grade) this.#mixer.grade(grade);
+      if (graphics) layers = graphics.begin(width, height, frame, grade, layers);
+      else {
+        this.#mixer ??= new wasm_bindgen.FrameMixer();
+        this.#mixer.begin(width, height);
+        if (grade) this.#mixer.grade(grade);
+      }
       if (device) {
         this.#reader ??= document
           .createElement("canvas")
@@ -272,6 +335,10 @@ class SequenceRenderer {
     const step = () => {
       while (layer < layers.length) {
         const { shot, operation, amount, opacity } = layers[layer];
+        if (graphics && shot.plate) {
+          graphics.push(layers[layer++]);
+          continue;
+        }
         if (shot.plate) {
           const { position, scale, fit, plate_exposure, plate_rect = [] } = shot.plate.settings;
           const placement = Float32Array.of(
@@ -308,17 +375,20 @@ class SequenceRenderer {
             rendered.data.byteOffset,
             rendered.data.byteLength,
           );
-          this.#mixer.capture(bytes, operation, amount, opacity);
+          if (graphics) graphics.mixer.capture(bytes, FilmGraphics.info(layers[layer]));
+          else this.#mixer.capture(bytes, operation, amount, opacity);
         } else if (direct) {
           image = player.pixels(width, height);
         } else {
-          this.#mixer.render(player, shot.transparent, operation, amount, opacity);
+          if (graphics)
+            graphics.mixer.render(player, shot.transparent, FilmGraphics.info(layers[layer]));
+          else this.#mixer.render(player, shot.transparent, operation, amount, opacity);
         }
         player = null;
         layer++;
         if (limit && layer < layers.length) return Math.floor((layer * limit) / layers.length);
       }
-      if (!direct) image = this.#mixer.finish(flatten);
+      if (!direct) image = (graphics?.mixer ?? this.#mixer).finish(flatten);
       output.putImageData(image, 0, 0);
       return limit;
     };
@@ -370,6 +440,17 @@ class SequenceEditor {
     };
     $("addPlate").onclick = () => picker("append");
     $("addSolid").onclick = () => this.addPlate(PlateAsset.solid(PlateAsset.color("#091225")));
+    $("addTitle").onclick = async () => {
+      const before = this.sequence;
+      await this.addPlate(PlateAsset.solid([0, 0, 0, 0]), before.length ? "overlay" : "append", {
+        type: "text",
+        text: "Title",
+        size: 64,
+        color: "#FFFFFF",
+        weight: "bold",
+      });
+      if (before !== this.sequence) $("titleText").select();
+    };
     $("markers").onchange = () => {
       if ($("markers").value !== "") this.jumpTo(Number($("markers").value));
     };
@@ -391,6 +472,9 @@ class SequenceEditor {
       "plateExposure",
       "solidColor",
       "solidAlpha",
+      "titleText",
+      "titleSize",
+      "titleColor",
       "sourceFirst",
       "sourceSpeed",
     ]) {
@@ -542,7 +626,7 @@ class SequenceEditor {
     }
   }
 
-  async addPlate(file, mode = "append") {
+  async addPlate(file, mode = "append", generator) {
     const version = ++this.#plateVersion;
     const source = this.sequence;
     try {
@@ -574,6 +658,19 @@ class SequenceEditor {
         position: old.position,
         scale: old.scale,
         plate_exposure: old.plate_exposure,
+        // Keep the compositing stack when replacing the underlying media.
+        // Clocks, EXR channels and generator specifications belong to the old source.
+        generator,
+        plate_rect: old.plate_rect,
+        plate_canvas: old.plate_canvas,
+        effects: old.effects,
+        transform: old.transform,
+        blend: old.blend,
+        fit_align: old.fit_align,
+        parent: old.parent,
+        matte_source: old.matte_source,
+        matte_visible: old.matte_visible,
+        track_matte: old.track_matte,
       });
       const shot = {
         rate: 1,
@@ -581,7 +678,7 @@ class SequenceEditor {
         overlap: 12,
         gap: overlay ? this.frame : 0,
         ...(replace ? selected : {}),
-        name: asset.name.slice(0, 80),
+        name: generator ? "Text" : asset.name.slice(0, 80),
         track,
         plate,
         first: 0,
@@ -618,8 +715,11 @@ class SequenceEditor {
       const rect = program.getBoundingClientRect();
       const [left, top, w, h] = settings.plate_rect ?? [0, 0, 1, 1];
       const parent = program.parentElement.getBoundingClientRect();
-      const rx = (rect.width * w) / asset.width,
-        ry = (rect.height * h) / asset.height;
+      const [width, height] = settings.generator
+        ? (settings.plate_canvas ?? this.sequence.meta.size ?? [rect.width, rect.height])
+        : [asset.width, asset.height];
+      const rx = (rect.width * w) / width,
+        ry = (rect.height * h) / height;
       const factor = fit === "contain" ? Math.min(rx, ry) : Math.max(rx, ry);
       outline.style.width = rect.width * w * scale * (fit === "stretch" ? 1 : factor / rx) + "px";
       outline.style.height = rect.height * h * scale * (fit === "stretch" ? 1 : factor / ry) + "px";
@@ -667,29 +767,42 @@ class SequenceEditor {
         color[3] = field === "solidAlpha" ? $("solidAlpha").valueAsNumber / 100 : asset.solid[3];
         asset = PlateAsset.solid(color);
       }
-      const plate_clock = prev.settings.plate_clock;
-      const plate = new PlateClip(asset, {
-        ...prev.settings,
-        plate_clock: plate_clock
-          ? {
-              ...plate_clock,
-              first: $("sourceFirst").valueAsNumber,
-              speed: Bloodshot.fraction($("sourceSpeed").value.trim()),
-            }
-          : undefined,
-        plate_rect: reset ? undefined : prev.settings.plate_rect,
-        exr_pass: $("platePass").value || undefined,
-        plate_exposure: $("plateExposure").valueAsNumber,
-        fit: reset ? (asset.solid ? "stretch" : "contain") : $("plateFit").value,
-        position: reset
-          ? [0.5, 0.5]
-          : [$("plateX").valueAsNumber / 100, $("plateY").valueAsNumber / 100],
-        scale: reset ? 1 : $("plateScale").valueAsNumber / 100,
-        offset: $("plateOffset").valueAsNumber,
-        plate_fps: undefined,
-        plate_rate: undefined,
-        ...FrameRate.parse($("plateFps").value).fields("plate_"),
-      });
+      // Only write the changed control. Hidden fields and rounded UI values
+      // must not alter an imported clock, placement or animation curve.
+      const settings = { ...prev.settings };
+      if (reset) {
+        delete settings.plate_rect;
+        settings.fit = asset.solid && !settings.generator ? "stretch" : "contain";
+        settings.position = [0.5, 0.5];
+        settings.scale = 1;
+      } else if (["titleText", "titleSize", "titleColor"].includes(field)) {
+        const title = { ...settings.generator };
+        if (field === "titleText") title.text = $("titleText").value;
+        if (field === "titleSize") title.size = $("titleSize").valueAsNumber;
+        if (field === "titleColor")
+          title.color = $("titleColor").value + (title.color?.slice(7) ?? "");
+        settings.generator = title;
+      } else if (field === "sourceFirst" || field === "sourceSpeed") {
+        const clock = { ...settings.plate_clock };
+        if (field === "sourceFirst") clock.first = $("sourceFirst").valueAsNumber;
+        else clock.speed = Bloodshot.fraction($("sourceSpeed").value.trim());
+        settings.plate_clock = clock;
+      } else if (field === "plateFps") {
+        delete settings.plate_rate;
+        delete settings.plate_fps;
+        Object.assign(settings, FrameRate.parse($("plateFps").value).fields("plate_"));
+      } else if (field === "platePass") settings.exr_pass = $("platePass").value || undefined;
+      else if (field === "plateExposure")
+        settings.plate_exposure = $("plateExposure").valueAsNumber;
+      else if (field === "plateOffset") settings.offset = $("plateOffset").valueAsNumber;
+      else if (field === "plateScale") settings.scale = $("plateScale").valueAsNumber / 100;
+      else if (field === "plateFit") settings.fit = $("plateFit").value;
+      else if (field === "plateX" || field === "plateY" || !field) {
+        settings.position = [...settings.position];
+        if (field !== "plateY") settings.position[0] = $("plateX").valueAsNumber / 100;
+        if (field !== "plateX") settings.position[1] = $("plateY").valueAsNumber / 100;
+      }
+      const plate = new PlateClip(asset, settings);
       const limit = plate.maxFrame;
       this.#change({ plate, last: Math.min(shot.last, limit) });
     } catch (error) {
@@ -796,6 +909,8 @@ class SequenceEditor {
         typeof clock === "string" ? FrameRate.parse(clock) : clock,
         items.length ? this.sequence.meta : undefined,
       );
+      // Validate the new revision before replacing the currently playable cut.
+      if (FilmGraphics.required(next)) new FilmGraphics(next).free();
       this.#previous = { sequence: this.sequence, selected: this.selected, frame: this.frame };
       this.sequence = next;
       this.selected = selected;
@@ -834,8 +949,7 @@ class SequenceEditor {
     $("loadShot").hidden = !entry || Boolean(plate) || !this.preview;
     $("plateControls").hidden = !plate;
     $("transparent").parentElement.hidden = Boolean(plate);
-    $("overlayPlate").disabled =
-      this.sequence.tracks.length >= 8 || this.sequence.items.length >= 32;
+    $("overlayPlate").disabled = this.sequence.items.length >= 32;
     if (plate) {
       const { fit, position, scale, offset } = plate.settings;
       const source = plate.settings.plate_clock;
@@ -844,9 +958,18 @@ class SequenceEditor {
         $("sourceFirst").value = source.first;
         $("sourceSpeed").value = source.speed[1] === 1 ? source.speed[0] : source.speed.join("/");
       }
-      $("solidColor").parentElement.hidden = $("solidAlpha").parentElement.hidden =
-        !plate.asset.solid;
-      if (plate.asset.solid) {
+      const solid = plate.asset.solid && !plate.settings.generator;
+      const g = plate.settings.generator;
+      const title = g?.type === "text";
+      for (const key of ["titleText", "titleSize", "titleColor"])
+        $(key).parentElement.hidden = !title;
+      if (title) {
+        $("titleText").value = g.text;
+        $("titleSize").value = g.size ?? 64;
+        $("titleColor").value = (g.color ?? "#ffffff").slice(0, 7);
+      }
+      $("solidColor").parentElement.hidden = $("solidAlpha").parentElement.hidden = !solid;
+      if (solid) {
         $("solidColor").value = plate.asset.hex;
         $("solidAlpha").value = Number((100 * plate.asset.solid[3]).toFixed(5));
       }
@@ -877,15 +1000,17 @@ class SequenceEditor {
       $("plateOffset").value = offset;
       $("plateFps").parentElement.hidden = $("plateOffset").parentElement.hidden =
         !plate.asset.video;
-      $("plateSize").textContent = plate.asset.solid
-        ? "Solid"
-        : plate.asset.frames
-          ? plate.asset.frames.length + " images"
-          : plate.asset.width +
-            "×" +
-            plate.asset.height +
-            (plate.asset.linear ? " · " + plate.asset.linear.toUpperCase() : "") +
-            (plate.asset.video ? " · " + plate.asset.duration.toFixed(2) + " s" : "");
+      $("plateSize").textContent = plate.settings.generator
+        ? "Generated"
+        : solid
+          ? "Solid"
+          : plate.asset.frames
+            ? plate.asset.frames.length + " images"
+            : plate.asset.width +
+              "×" +
+              plate.asset.height +
+              (plate.asset.linear ? " · " + plate.asset.linear.toUpperCase() : "") +
+              (plate.asset.video ? " · " + plate.asset.duration.toFixed(2) + " s" : "");
     }
     $("undoShot").disabled =
       !this.#previous || Boolean(this.sound.track.clips.length && !this.#previous.sequence.length);
@@ -911,7 +1036,7 @@ class SequenceEditor {
       else
         $(id).value = field === "opacity" ? Number((shot.opacity * 100).toFixed(6)) : shot[field];
     }
-    $("overlayShot").disabled = tracks.length >= 8 || this.sequence.items.length >= 32;
+    $("overlayShot").disabled = this.sequence.items.length >= 32;
     $("overlayShot").title = this.preview
       ? "Copy selected shot to a transparent track at the playhead"
       : "Place the source on a new transparent track at the sequence playhead";
@@ -1009,7 +1134,7 @@ class SequenceEditor {
     $("programName").value =
       (this.sequence.clock.seconds(frame) / speed).toFixed(2) +
       " s   ·   " +
-      (labels.join("") || "Empty frame");
+      (layers.length > 3 ? layers.length + " layers" : labels.join("") || "Empty frame");
     $("sequenceTime").value =
       (this.sequence.clock.seconds(this.sequence.length) / speed).toFixed(2) + " s";
     for (const { index, start, length } of this.sequence.entries) {

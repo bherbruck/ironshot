@@ -94,13 +94,13 @@ class FilmFiles {
     for (const file of files) frames.push(await this.plate(file));
     return PlateAsset.series(frames, clock);
   }
-  async model(input, audio = false, plate = false) {
+  async model(input, audio = false, plate = false, resource = false) {
     if (input == null) return {};
     if (typeof input !== "string" || input.length > 1024 || /^[\\/]|[:\x00-\x1f]/.test(input))
       throw Error("Use a relative file path within the selected files.");
     if (audio && !/\.wav$/i.test(input))
       throw Error("Audio in browser films requires local WAV files.");
-    if (!plate && !audio && !/\.(glb|gltf|obj|stl)$/i.test(input))
+    if (!plate && !audio && !resource && !/\.(glb|gltf|obj|stl)$/i.test(input))
       throw Error("Only GLB, embedded glTF, OBJ and STL models can be opened in a browser film.");
     const path = this.directory.slice();
     for (const part of input.split(/[\\/]/)) {
@@ -161,25 +161,62 @@ class FilmProject {
         : { film: raw };
     this.#fields(
       film,
-      ["tracks", "sound", "fps", "rate", "tone_map", "markers", "size", "frame_locked"],
+      [
+        "tracks",
+        "sound",
+        "fps",
+        "rate",
+        "tone_map",
+        "markers",
+        "size",
+        "frame_locked",
+        "groups",
+        "group_canvas",
+        "luts",
+      ],
       "film",
     );
     const soundtrack =
       film.sound == null
         ? undefined
         : await Soundtrack.fromFilm(film.sound, (input) => pool.model(input, true));
-    if (!Array.isArray(film.tracks) || film.tracks.length > 8 || !film.tracks.every(Array.isArray))
-      throw Error("Choose a film with up to eight picture tracks.");
+    if (!Array.isArray(film.tracks) || film.tracks.length > 32 || !film.tracks.every(Array.isArray))
+      throw Error("Choose a film with up to 32 picture tracks.");
     const count = film.tracks.reduce((total, row) => total + row.length, 0);
     if (!count || count > 32) throw Error("Choose a film with 1 to 32 shots.");
     const clock = FrameRate.read(film, "", 24);
     const grade =
       film.tone_map ??
       (film.tracks.some((row) =>
-        row.some((shot) => shot?.plate != null || shot?.solid != null || shot?.plate_files != null),
+        row.some(
+          (shot) =>
+            shot?.plate != null ||
+            shot?.solid != null ||
+            shot?.plate_files != null ||
+            shot?.generator != null,
+        ),
       )
         ? "clip"
         : "");
+    const resources = new Map();
+    const resolveResource = async (path, type) => {
+      if (typeof path !== "string" || !(type === "font" ? /\.(ttf|otf)$/i : /\.cube$/i).test(path))
+        throw Error("Select a local " + type + " file for " + path + ".");
+      const { name, bytes } = await pool.model(path, false, false, true);
+      const key = name.normalize().toLowerCase();
+      const existing = resources.get(key);
+      if (existing && existing.bytes !== bytes) throw Error("Duplicate resource name " + name);
+      resources.set(key, { name, bytes });
+      return name;
+    };
+    for (const [id, path] of Object.entries(film.luts ?? {}))
+      film.luts[id] = await resolveResource(path, "LUT");
+    for (const shot of film.tracks.flat()) {
+      const g = shot?.generator;
+      if (g?.type === "text" && g.font != null && !["system", "mono", "tabular"].includes(g.font))
+        g.font = await resolveResource(g.font, "font");
+    }
+    if (resources.size) film.resources = [...resources.values()];
     const items = [];
     for (const [track, shots] of film.tracks.filter((row) => row.length).entries()) {
       let previousEnd = 0;
@@ -214,7 +251,11 @@ class FilmProject {
   }
 
   static async #shot(spec, pool, previousEnd, clock, grade, output) {
-    const media = spec?.plate != null || spec?.solid != null || spec?.plate_files != null;
+    const media =
+      spec?.plate != null ||
+      spec?.solid != null ||
+      spec?.plate_files != null ||
+      spec?.generator != null;
     if (spec?.pins !== undefined && (!Array.isArray(spec.pins) || spec.pins.length))
       throw Error("Tracked camera pins require the native renderer.");
     this.#fields(
@@ -226,6 +267,15 @@ class FilmProject {
             "plate",
             "solid",
             "plate_files",
+            "generator",
+            "transform",
+            "fit_align",
+            "blend",
+            "effects",
+            "parent",
+            "track_matte",
+            "matte_source",
+            "matte_visible",
             "plate_rect",
             "plate_canvas",
             "offset",
@@ -320,14 +370,19 @@ class FilmProject {
         throw Error("plate_clock replaces offset and remap keys.");
       if (spec.first)
         throw Error("The first field applies to numbered images in the native renderer.");
-      if ([spec.solid, spec.plate, spec.plate_files].filter((x) => x != null).length !== 1)
-        throw Error("Choose one of plate, plate_files and solid.");
+      if (
+        [spec.solid, spec.plate, spec.plate_files, spec.generator].filter((x) => x != null)
+          .length !== 1
+      )
+        throw Error("Choose one of plate, plate_files, generator and solid.");
       const asset =
-        spec.solid != null
-          ? PlateAsset.solid(spec.solid)
-          : spec.plate_files != null
-            ? await pool.sequence(spec.plate_files, FrameRate.read(spec, "plate_", clock))
-            : await pool.plate(spec.plate);
+        spec.generator != null
+          ? PlateAsset.solid([0, 0, 0, 0])
+          : spec.solid != null
+            ? PlateAsset.solid(spec.solid)
+            : spec.plate_files != null
+              ? await pool.sequence(spec.plate_files, FrameRate.read(spec, "plate_", clock))
+              : await pool.plate(spec.plate);
       return {
         ...timing,
         name: asset.name.slice(0, 80),
@@ -512,7 +567,7 @@ class FilmProject {
     return track;
   }
 
-  static write(sequence, speed = 1, soundtrack) {
+  static write(sequence, speed = 1, soundtrack, bundle = false) {
     if (!sequence.length) throw Error("Add a shot first.");
     const clock = sequence.clock.scaled(speed).checked();
     const assets = new Map(),
@@ -535,6 +590,10 @@ class FilmProject {
       byBytes.set(bytes, chosen);
       return chosen;
     };
+    // Reserve these names before flattening the asset directory so references
+    // inside text specs and LUT tables stay valid.
+    const { resources, ...meta } = sequence.meta;
+    for (const { name, bytes } of resources ?? []) input(name, bytes);
     const grades = new Set();
     const shots = sequence.entries.map((entry) => {
       try {
@@ -548,7 +607,10 @@ class FilmProject {
           spec.transition = shot.transition;
         if (shot.plate) {
           grades.add(shot.plate.settings.grade);
-          return Object.assign(spec, shot.plate.film(entry, clock, input));
+          Object.assign(spec, shot.plate.film(entry, clock, input));
+          if (bundle && spec.generator?.type === "text")
+            spec.generator = FilmFonts.embed(spec.generator, input);
+          return spec;
         }
         const { state, model } = shot.project;
         const { studio, film } = state;
@@ -599,7 +661,7 @@ class FilmProject {
     )
       throw Error("Film models exceed 64 MiB in total.");
     const document = {
-      ...sequence.meta,
+      ...meta,
       ...clock.fields(),
       tracks: sequence.tracks.map((row) => row.map((entry) => shots[entry.index])),
     };

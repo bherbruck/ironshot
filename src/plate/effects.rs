@@ -6,6 +6,7 @@ mod geometry;
 mod light_wrap;
 mod lut;
 mod params;
+pub(super) mod pixels;
 mod spatial;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ use ironshot::{
     post::Lut,
 };
 use params::Params;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -109,9 +111,8 @@ pub(crate) fn apply(
         h,
         scale: vec2(w as f32 / authored[0] as f32, h as f32 / authored[1] as f32),
         fitted: Vec4::from_array(fitted),
-        data: rgb
-            .par_iter()
-            .zip(alpha.par_iter())
+        data: pixels::read(rgb)
+            .zip(pixels::read(alpha))
             .map(|(&c, p)| premul(c, p[3] as f32 / 255.))
             .collect(),
     };
@@ -121,8 +122,8 @@ pub(crate) fn apply(
             Effect::Wrap(wrap) => wrap.apply(&mut image, inverse, backdrop)?,
         }
     }
-    rgb.par_iter_mut()
-        .zip(alpha.par_iter_mut())
+    pixels::write(rgb)
+        .zip(pixels::write(alpha))
         .enumerate()
         .for_each(|(i, (c, p))| {
             // Transform the finished layer, so masks, frames and shadows
@@ -161,7 +162,7 @@ fn straight(c: Vec4) -> Vec3 {
     }
 }
 fn point(f: impl Fn(Vec4) -> Vec4 + Send + Sync + 'static) -> Op {
-    Box::new(move |im| im.data.par_iter_mut().for_each(|v| *v = f(*v)))
+    Box::new(move |im| pixels::write(&mut im.data).for_each(|v| *v = f(*v)))
 }
 
 // Keep subpixel coverage and premultiplied, linear color in f32 throughout
@@ -179,15 +180,15 @@ impl Image {
     }
     fn map(&mut self, f: impl Fn(Vec2, Vec4) -> Vec4 + Send + Sync) {
         let w = self.w;
-        self.data.par_iter_mut().enumerate().for_each(|(i, c)| {
-            let p = vec2((i % w) as f32, (i / w) as f32) + 0.5;
-            *c = f(p, *c);
-        });
+        pixels::write(&mut self.data)
+            .enumerate()
+            .for_each(|(i, c)| {
+                let p = vec2((i % w) as f32, (i / w) as f32) + 0.5;
+                *c = f(p, *c);
+            });
     }
     fn filter(&mut self, f: impl Fn(&Image, Vec2, Vec4) -> Vec4 + Send + Sync) {
-        let next = self
-            .data
-            .par_iter()
+        let next = pixels::read(&self.data)
             .enumerate()
             .map(|(i, &c)| {
                 let p = vec2((i % self.w) as f32, (i / self.w) as f32) + 0.5;

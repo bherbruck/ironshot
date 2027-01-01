@@ -21,7 +21,7 @@ Start with [project init](project-init.md) to build a cut from files, then use [
 
 ## Thin film
 
-The [six-second coating study](../examples/bloodshot/coating.json) combines a [GPU render](gpu-iridescence.md) with an animated title, two material labels, a gradient and a path that tracks elapsed time. Open the [interactive model](https://bherbruck.github.io/ironshot/#coated) to inspect the assembly. Use the native CLI for the graphic layers.
+The [six-second coating study](../examples/bloodshot/coating.json) combines a [GPU render](gpu-iridescence.md) with an animated title, two material labels, a gradient and a path that tracks elapsed time. Open the [interactive model](https://bherbruck.github.io/ironshot/#coated) to inspect the assembly. [Edit the graphic layers in your browser](https://bherbruck.github.io/ironshot/#titles) or use the commands below.
 
 ```sh
 ironshot project still examples/bloodshot/coating.json --at @explode -o detail.png

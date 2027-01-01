@@ -1,0 +1,131 @@
+// A sequence revision is immutable. Compile its controls, glyph outlines
+// and LUTs once, then stream decoded video planes to the Rust renderer.
+class FilmGraphics {
+  static required(sequence) {
+    return (
+      !!sequence &&
+      (!!sequence.meta.groups ||
+        !!sequence.meta.luts ||
+        sequence.items.some(({ plate }) => {
+          const s = plate?.settings;
+          return (
+            s &&
+            (s.generator ||
+              s.transform ||
+              s.fit_align ||
+              s.effects?.length ||
+              s.blend ||
+              s.parent ||
+              s.track_matte ||
+              s.matte_source)
+          );
+        }))
+    );
+  }
+
+  #indices = new Map();
+  constructor(sequence) {
+    this.sequence = sequence;
+    const { groups, group_canvas, luts, resources } = sequence.meta;
+    const files = new Map(resources?.map(({ name, bytes }) => [name, bytes]));
+    const resource = (name) => {
+      if (!files.has(name)) throw Error("Missing local resource " + name);
+      return files.get(name);
+    };
+    const spans = [],
+      producers = new Map(),
+      consumers = [];
+    const scope = (group) => {
+      for (let n = 0; group != null; n++) {
+        if (n >= 64 || !groups || !Object.hasOwn(groups, group))
+          throw Error("Invalid group " + group);
+        if (groups[group]?.isolate) return group;
+        group = groups[group]?.parent;
+      }
+    };
+    for (const { shot, start, end } of sequence.entries) {
+      const s = shot.plate?.settings;
+      if (!s?.matte_source || s.matte_visible) spans.push([start, end, shot.track, s?.parent]);
+      if (s?.matte_source) {
+        if (producers.has(s.matte_source) || s.track_matte)
+          throw Error("Invalid matte source " + s.matte_source);
+        producers.set(s.matte_source, scope(s.parent));
+      }
+      if (s?.track_matte) consumers.push(s);
+    }
+    for (const {
+      track_matte: { clip },
+      parent,
+    } of consumers) {
+      if (!producers.has(clip)) throw Error("Missing matte source " + clip);
+      if (scope(parent) !== producers.get(clip))
+        throw Error("Matte crosses an isolation boundary.");
+    }
+    this.mixer = new wasm_bindgen.MotionMixer(JSON.stringify({ groups, group_canvas, spans }));
+    try {
+      for (const [id, path] of Object.entries(luts ?? {})) this.mixer.lut(id, resource(path));
+      for (const { shot, index } of sequence.entries) {
+        if (!shot.plate) continue;
+        const s = shot.plate.settings;
+        let font = new Uint8Array();
+        if (s.generator?.type === "text") {
+          const { font: name = "system", weight = "regular" } = s.generator;
+          font = ["system", "tabular", "mono"].includes(name)
+            ? FilmFonts.bundled(name, weight)
+            : resource(name);
+        }
+        try {
+          this.#indices.set(index, this.mixer.add(JSON.stringify(s), font));
+        } catch (e) {
+          throw Error("Clip " + shot.name + ". " + (e.message ?? e));
+        }
+      }
+    } catch (e) {
+      this.free();
+      throw e;
+    }
+  }
+  free() {
+    this.mixer.free();
+  }
+  begin(width, height, frame, grade, layers) {
+    this.mixer.begin(width, height, frame, grade ?? "clip");
+    // Resolve matte sources before consumers regardless of track order.
+    const sources = [],
+      visible = [];
+    for (const layer of layers) {
+      const s = layer.shot.plate?.settings;
+      if (s?.matte_source) {
+        sources.push({ ...layer, producer: s.matte_source, operation: "over", amount: 0 });
+        if (!s.matte_visible) continue;
+      }
+      visible.push(layer);
+    }
+    return [...sources, ...visible];
+  }
+  static info({ shot, opacity, amount, operation, producer, frame, elapsed }) {
+    const { parent, blend, track_matte, plate_clock } = shot.plate?.settings ?? {};
+    const source = plate_clock
+      ? plate_clock.first + (frame * plate_clock.speed[0]) / plate_clock.speed[1]
+      : frame;
+    return JSON.stringify({
+      parent,
+      blend,
+      track_matte,
+      matte_source: producer,
+      local: elapsed,
+      source,
+      opacity,
+      amount,
+      operation,
+    });
+  }
+  push(layer) {
+    const { index, shot, media, decode } = layer;
+    const clip = this.#indices.get(index);
+    const info = FilmGraphics.info(layer);
+    if (shot.plate.settings.generator) this.mixer.generate(clip, info);
+    else if (decode) this.mixer.linear_plate(clip, info, media);
+    else this.mixer.plate(clip, info, media, shot.plate.asset.width);
+  }
+}

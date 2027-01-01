@@ -2,11 +2,14 @@
 //! shutter belongs to its own clock, independently of the parent's taps.
 use super::*;
 use crate::{Args, Backend, project::Edit};
+use anyhow::{Context, bail};
+use ironshot::animation::FrameRate;
 use ironshot::{
     Exposure,
     animation::{Shutter, ShutterKernel},
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{path::Path, time::Duration};
 
 pub(crate) type Children = BTreeMap<String, Rc<RefCell<Child>>>;
 

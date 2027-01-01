@@ -371,8 +371,10 @@ class ViewerProject {
     if (!sizes[0]) throw Error("Missing project settings.");
     if ((version === 3 && !sizes[3]) || sizes[3] > 64 << 20)
       throw Error("Expected 1 byte to 64 MiB of audio.");
-    if (version === 4 && (!sizes[4] || sizes[4] > 128 << 20))
+    if ((version === 4 && !sizes[4]) || sizes[4] > 128 << 20)
       throw Error("Expected 1 byte to 128 MiB of plates.");
+    if (version === 5 && (!sizes[5] || sizes[5] > 64 << 20))
+      throw Error("Expected 1 byte to 64 MiB of film resources.");
   }
 
   static pack(state, model, hdr) {
@@ -401,6 +403,13 @@ class ViewerProject {
       names[id] = file.name;
       return id;
     };
+    // Keep resource bytes out of the JSON. Version 5 adds a length and a
+    // checksummed section after the optional WAV and plate sections.
+    const film = { ...sequence.meta };
+    const resources = film.resources ?? [];
+    ShotSequence.checkResources(resources);
+    if (resources.length)
+      film.resources = resources.map(({ name, bytes }) => ({ name, size: bytes.length }));
     const manifest = {
       source: reference(source),
       edit: {
@@ -408,7 +417,7 @@ class ViewerProject {
         fps: undefined,
         rate: undefined,
         ...sequence.clock.fields(),
-        film: sequence.meta,
+        film,
       },
       shots: sequence.items.map(({ project, plate, ...shot }) => {
         if (!plate) return { ...shot, project: reference(project) };
@@ -425,23 +434,25 @@ class ViewerProject {
     if (plates.length)
       manifest.plates = plates.map((data, i) => ({ size: data.length, name: names[i] }));
     return this.#write(
-      plates.length ? 4 : wavs.length ? 3 : 2,
+      resources.length ? 5 : plates.length ? 4 : wavs.length ? 3 : 2,
       manifest,
       models,
       hdrs,
       wavs,
       plates,
+      resources.map(({ bytes }) => bytes),
     );
   }
 
-  static #write(version, state, models, hdrs, wavs = [], plates = []) {
+  static #write(version, state, models, hdrs, wavs = [], plates = [], resources = []) {
     const manifest = new TextEncoder().encode(JSON.stringify(state));
     const length = (assets) => assets.reduce((n, bytes) => n + bytes.length, 0);
     const sizes = [manifest.length, length(models), length(hdrs)];
     if (version >= 3) sizes.push(length(wavs));
     if (version >= 4) sizes.push(length(plates));
+    if (version >= 5) sizes.push(length(resources));
     this.#checkSizes(sizes, version);
-    const sections = [manifest, ...models, ...hdrs, ...wavs, ...plates];
+    const sections = [manifest, ...models, ...hdrs, ...wavs, ...plates, ...resources];
     const header = new Uint8Array(this.#headerSize + 4 * (sizes.length - 3));
     header.set(new TextEncoder().encode(this.#magic));
     const words = new DataView(header.buffer);
@@ -453,18 +464,19 @@ class ViewerProject {
 
   static async unpack(file) {
     if (file.size < this.#headerSize) throw Error("Incomplete Ironshot project header.");
-    const header = await file.slice(0, 36).arrayBuffer();
+    const header = await file.slice(0, 40).arrayBuffer();
     if (new TextDecoder().decode(header.slice(0, 8)) !== this.#magic)
       throw Error("Choose a viewer project saved as .ironshot.");
     const words = new DataView(header);
     const version = words.getUint32(8, true);
-    if (![1, 2, 3, 4].includes(version))
+    if (![1, 2, 3, 4, 5].includes(version))
       throw Error(`Unsupported viewer project version ${version}.`);
     const sizes = this.#limits.map((_, i) => words.getUint32(12 + i * 4, true));
     const headerSize = this.#headerSize + 4 * Math.max(0, version - 2);
     if (header.byteLength < headerSize) throw Error("Incomplete Ironshot project header.");
     if (version >= 3) sizes.push(words.getUint32(28, true));
     if (version >= 4) sizes.push(words.getUint32(32, true));
+    if (version >= 5) sizes.push(words.getUint32(36, true));
     this.#checkSizes(sizes, version);
     if (file.size !== sizes.reduce((sum, n) => sum + n, headerSize))
       throw Error("The project is truncated or contains extra data.");
@@ -484,7 +496,25 @@ class ViewerProject {
       throw Error("Invalid project settings. Expected UTF-8 JSON.");
     }
     if (version >= 2) {
-      const plates = version === 4 ? await PlateAsset.unpack(state.plates, sections[4]) : [];
+      if (version === 5) {
+        const film = state.edit?.film;
+        if (!Array.isArray(film?.resources) || film.resources.length > 256)
+          throw Error("Missing or oversized film resource table.");
+        let offset = 0;
+        const data = sections[5];
+        film.resources = film.resources.map((file) => {
+          const { name, size } = file ?? {};
+          if (!Number.isInteger(size) || size < 1 || size > data.length - offset)
+            throw Error("Invalid film resource size.");
+          const bytes = data.subarray(offset, offset + size);
+          offset += size;
+          return { name, bytes };
+        });
+        if (offset !== data.length) throw Error("Incomplete film resource table.");
+        ShotSequence.checkResources(film.resources);
+      }
+      const plates = sizes[4] ? await PlateAsset.unpack(state.plates, sections[4]) : [];
+      if (!sizes[4] && state.plates) throw Error("Missing project plate section.");
       const project = this.#sequence(state, model, hdr, plates);
       if (sizes[3]) project.soundtrack = Soundtrack.unpack(state.sound, sections[3]);
       else if (state.sound) throw Error("Missing project WAV section.");

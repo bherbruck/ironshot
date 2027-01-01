@@ -86,8 +86,7 @@ fn directional(p: &mut Params<'_>) -> Result<Op> {
 fn half(im: &Image, clear: bool) -> Image {
     let w = im.w.div_ceil(2);
     let h = im.h.div_ceil(2);
-    let data = (0..w * h)
-        .into_par_iter()
+    let data = pixels::indices(w * h)
         .map(|i| {
             let q = 2. * vec2((i % w) as f32, (i / w) as f32) + 1.;
             im.sample(q, clear)
@@ -253,8 +252,7 @@ impl Bloom {
     fn reduce(&self) -> Self {
         const FILTER: [f32; 7] = [1., 6., 15., 20., 15., 6., 1.];
         let (w, h) = (self.w.div_ceil(2), self.h.div_ceil(2));
-        let data = (0..(w + 6) * (h + 6))
-            .into_par_iter()
+        let data = pixels::indices((w + 6) * (h + 6))
             .map(|i| {
                 let x = (i % (w + 6)) as i32 * 2 - 9;
                 let y = (i / (w + 6)) as i32 * 2 - 9;
@@ -303,11 +301,13 @@ impl Bloom {
             .sum::<f32>();
         let blend = tail / (1. + tail);
         let pitch = fine.w + 6;
-        fine.data.par_iter_mut().enumerate().for_each(|(i, value)| {
-            let x = (i % pitch) as i32 - 3;
-            let y = (i / pitch) as i32 - 3;
-            *value += blend * (wide.expand(x, y) - *value);
-        });
+        pixels::write(&mut fine.data)
+            .enumerate()
+            .for_each(|(i, value)| {
+                let x = (i % pitch) as i32 - 3;
+                let y = (i / pitch) as i32 - 3;
+                *value += blend * (wide.expand(x, y) - *value);
+            });
         fine
     }
 }
@@ -330,9 +330,7 @@ fn glow(p: &mut Params<'_>) -> Result<Op> {
         if levels <= 0. {
             return;
         }
-        let data = im
-            .data
-            .par_iter()
+        let data = pixels::read(&im.data)
             .map(|c| {
                 let d = c.w.min(c.truncate().max_element()) - c.w * threshold;
                 let k = c.w * knee;
@@ -347,7 +345,7 @@ fn glow(p: &mut Params<'_>) -> Result<Op> {
             pad: 0,
         };
         let halo = bright.pyramid(levels, ratio);
-        im.data.par_iter_mut().enumerate().for_each(|(i, v)| {
+        pixels::write(&mut im.data).enumerate().for_each(|(i, v)| {
             let light = gain * levels.min(1.) * halo.expand((i % w) as i32, (i / w) as i32);
             let bloom = color * (light / (1. + light)).powf(power);
             let c = v.clamp(Vec4::ZERO, Vec4::splat(v.w));

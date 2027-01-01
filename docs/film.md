@@ -8,7 +8,7 @@ ironshot --project examples/showreel.json --width 640 --height 360 -o proof.gif
 ironshot --project examples/showreel.json --gpu --trace 96 --bounces 6 --denoise --vignette 0.23 --width 1280 --height 720 -o film.mp4
 ```
 
-Omit `--gpu` for CPU tracing. Add `--cycles` to use the [Blender bridge](cycles.md). The [browser viewer](browser.md) can open, edit and export up to eight picture tracks. Keep audio, plates and tracking in the native edit.
+Omit `--gpu` for CPU tracing. Add `--cycles` to use the [Blender bridge](cycles.md). The [browser viewer](browser.md) can open, edit and export up to 32 picture tracks, including [generated layers](browser-graphics.md). See [browser interchange](browser.md) for supported audio and tracking fields.
 
 ## Try the fan assembly
 

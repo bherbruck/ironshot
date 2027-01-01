@@ -29,6 +29,7 @@ export function notices(root) {
     texts.get(key).push(label);
   };
   const read = (path) => readFileSync(path, "utf8");
+  add("DejaVu Sans and DejaVu Sans Mono · 2.37", read(join(root, "web/fonts/LICENSE.txt")));
   add("OpenPBR sheen · LTC data", read(join(root, "src/trace/openpbr/LTC-LICENSE.txt")));
   const apache = packages.find((p) => p.name === "wgpu");
   for (const pkg of packages) {
