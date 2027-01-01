@@ -48,7 +48,11 @@ Across those same eight frames, Chrome exports from the original MP4 edit differ
 
 **[Edit a Blender material in your browser](https://bherbruck.github.io/ironshot/#patina)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#patina/query) · [Export a material](docs/blender-shaders.md)
 
-Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Rust evaluates the connected inputs on import and shares the texture maps across frames. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
+Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Static maps are shared across frames. Animated inputs update at the clip time. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
+
+**[Animate the enamel in Flux](https://bherbruck.github.io/ironshot/#flux)** · [Keyframe tutorial](docs/blender-shaders.md#animate-material-inputs) · [Subframe checks against Cycles](docs/blender-shaders.md#check-animated-frames-against-cycles)
+
+![Six poses of Flux with animated Blender shader inputs](docs/compare/flux.png)
 
 [Watch the six-second turntable](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina.mp4) · [Download the GLB](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina.glb) · [Blender source](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina.blend) · [Reproduce the EXR comparison](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina-reference.zip)
 

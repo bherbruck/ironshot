@@ -1,3 +1,40 @@
+// Compare on the Rust evaluator's f32 clock so a rounded playhead cannot
+// introduce duplicate keys. Locate the next key without scanning a long clip.
+class ShaderCurve {
+  static locate(track, time) {
+    const { keys } = track;
+    const t = Math.fround(time);
+    let lo = 0,
+      hi = keys.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (Math.fround(keys[mid][0]) < t) lo = mid + 1;
+      else hi = mid;
+    }
+    return { index: lo, exact: lo < keys.length && Math.fround(keys[lo][0]) === t };
+  }
+
+  static sample(track, time) {
+    const { index, exact } = this.locate(track, time);
+    const left = track.keys[index - 1],
+      right = track.keys[index];
+    if (!left || exact) return right[1];
+    if (!right || track.interpolation === "STEP") return left[1];
+    const f = (time - left[0]) / (right[0] - left[0]);
+    const lerp = (a, b) => a + (b - a) * f;
+    return Array.isArray(left[1])
+      ? left[1].map((a, i) => lerp(a, right[1][i]))
+      : lerp(left[1], right[1]);
+  }
+
+  static put(track, time, value) {
+    const { index, exact } = this.locate(track, time);
+    const copy = Array.isArray(value) ? [...value] : value;
+    if (exact) track.keys[index][1] = copy;
+    else track.keys.splice(index, 0, [time, copy]);
+  }
+}
+
 // The browser editor works on a private JSON draft. Rust remains the authority
 // for node semantics and validates the replacement before it becomes current.
 class ShaderPanel {
@@ -93,9 +130,11 @@ class ShaderPanel {
     return graph.nodes.findIndex((node) => node.op === "ramp");
   }
 
-  constructor($, onApply) {
+  constructor($, onApply, getPlayback = () => ({}), onSeek = () => {}) {
     this.$ = $;
     this.onApply = onApply;
+    this.getPlayback = getPlayback;
+    this.onSeek = onSeek;
     const dialog = (this.dialog = $("shaderDialog"));
     dialog.setAttribute("aria-labelledby", "shaderHeading");
     dialog.innerHTML = `
@@ -108,6 +147,22 @@ class ShaderPanel {
           <label>Material<select id="shaderMaterial"></select></label>
           <label>Node<select id="shaderNode" autofocus></select></label>
         </div>
+        <details id="shaderMotion">
+          <summary>Keyframes <span id="shaderClip"></span><span id="shaderDuration"></span></summary>
+          <div class="shaderTimeRow">
+            <label>Time (s)<input id="shaderTime" type="number" step="any" min="0" required></label>
+            <input id="shaderScrub" type="range" min="0" step="any" aria-label="Shader playhead">
+            <label>Jump to key<select id="shaderKeys"></select></label>
+          </div>
+          <div class="shaderKeyRow">
+            <label>Input<select id="shaderSocket"></select></label>
+            <label>Interpolation<select id="shaderInterpolation">
+              <option value="LINEAR">Linear</option><option value="STEP">Step</option>
+            </select></label>
+            <button id="shaderKeyAdd" type="button">Add key</button>
+            <button id="shaderKeyRemove" type="button">Remove key</button>
+          </div>
+        </details>
         <div id="shaderBody">
           <div class="shaderHeading"><h3 id="shaderName" aria-live="polite"></h3><span id="shaderInfo"></span></div>
           <div id="shaderRamp"></div>
@@ -125,13 +180,29 @@ class ShaderPanel {
     dialog.onkeydown = (event) => event.stopPropagation();
     dialog.onclose = () => {
       if (dialog.open) return;
-      this.draft = this.graph = null;
+      this.draft = this.graph = this.inputs = this.tracks = null;
       for (const id of ["shaderRamp", "shaderSockets", "shaderFeeds"]) $(id).replaceChildren();
     };
     $("shaderEdit").onclick = () => this.open();
     $("shaderCancel").onclick = () => dialog.close();
     $("shaderMaterial").onchange = () => this.#select(Number($("shaderMaterial").value));
     $("shaderNode").onchange = () => this.#select(this.material, Number($("shaderNode").value));
+    $("shaderTime").onchange = () => this.#seek($("shaderTime").valueAsNumber);
+    $("shaderScrub").oninput = () => this.#seek($("shaderScrub").valueAsNumber);
+    $("shaderKeys").onchange = () => {
+      if ($("shaderKeys").value !== "") this.#seek(Number($("shaderKeys").value));
+    };
+    $("shaderSocket").onchange = () => this.#showKeys($("shaderSocket").value);
+    $("shaderInterpolation").onchange = () => {
+      const track = this.tracks.get(this.path);
+      if (track) {
+        track.interpolation = $("shaderInterpolation").value;
+        this.#changed();
+        this.#paint();
+      }
+    };
+    $("shaderKeyAdd").onclick = () => this.#editKey(true);
+    $("shaderKeyRemove").onclick = () => this.#editKey(false);
     $("shaderForm").onsubmit = (event) => {
       event.preventDefault();
       this.#commit("apply");
@@ -163,6 +234,7 @@ class ShaderPanel {
         materials.find((m) => ShaderPanel.preferred(m.graph) >= 0) ?? materials[0]
       ).index;
       this.node = undefined;
+      this.path = undefined;
       this.model = model;
       this.original = model.bytes;
       this.$("shaderEdit").hidden = false;
@@ -183,7 +255,11 @@ class ShaderPanel {
     $("shaderUndo").disabled = !this.previous;
     $("shaderReset").disabled = this.model.bytes === this.original;
     this.#select(this.material, this.node, true);
-    this.#status("Edit a value, then apply to rebuild the material.");
+    this.#status(
+      this.graph.animation
+        ? "Editing a tracked input sets a key at the playhead."
+        : "Use Keyframes to animate an input, or edit a constant and apply.",
+    );
     this.dialog.showModal();
   }
 
@@ -248,9 +324,11 @@ class ShaderPanel {
       $("shaderNode").value = this.node;
       return;
     }
+    const changed = this.material !== material;
     this.material = material;
     this.graph = this.draft.materials.find((m) => m.index === material).graph;
-    const { nodes, size } = this.graph;
+    if (opening || changed) this.#setClock();
+    const { nodes } = this.graph;
     this.node = node ?? ShaderPanel.preferred(this.graph);
     $("shaderMaterial").value = material;
     const menu = $("shaderNode");
@@ -259,14 +337,199 @@ class ShaderPanel {
       ...nodes.map((_, i) => new Option(this.#nodeName(i), i)),
     );
     menu.value = this.node;
-    const selected = nodes[this.node] ?? this.graph.outputs ?? {};
+    this.#paint();
+    $("shaderBody").scrollTop = 0;
+  }
+
+  #setClock() {
+    const live = this.getPlayback();
+    this.clip = this.graph.animation?.clip ?? live.clip ?? 0;
+    this.duration = this.graph.animation?.duration ?? (live.duration > 0 ? live.duration : 8);
+    this.observed = live.time;
+    this.time =
+      (live.clip ?? 0) === this.clip ? Math.max(0, Math.min(this.duration, live.time || 0)) : 0;
+    this.$("shaderClip").textContent = "Clip " + (this.clip + 1);
+    this.$("shaderDuration").textContent = Number(this.duration.toPrecision(7)) + " s";
+    this.$("shaderMotion").open = Boolean(this.graph.animation);
+    for (const id of ["shaderTime", "shaderScrub"]) this.$(id).max = this.duration;
+  }
+
+  syncTime() {
+    if (!this.dialog.open || !this.graph || this.seeking) return;
+    const live = this.getPlayback();
+    if ((live.clip ?? 0) !== this.clip || live.time === this.observed) return;
+    this.observed = live.time;
+    if (Number.isFinite(live.time)) this.#seek(Math.min(live.time, this.duration), false);
+  }
+
+  #seek(time, notify = true) {
+    if (
+      !Number.isFinite(time) ||
+      time < 0 ||
+      time > this.duration ||
+      !this.$("shaderForm").reportValidity()
+    )
+      return;
+    this.time = time;
+    this.#paint();
+    if (notify && (this.getPlayback().clip ?? 0) === this.clip) {
+      // The canvas may round to a film frame. Keep the exact subframe time
+      // for shader keys until playback advances independently.
+      this.seeking = true;
+      try {
+        this.onSeek(time, this.clip);
+        this.observed = this.getPlayback().time;
+      } finally {
+        this.seeking = false;
+      }
+    }
+  }
+
+  #showKeys(path) {
+    const $ = this.$;
+    const track = this.tracks.get(path);
+    const { index, exact } = track
+      ? ShaderCurve.locate(track, this.time)
+      : { index: 0, exact: false };
+    if (track || path !== this.path || !$("shaderInterpolation").value)
+      $("shaderInterpolation").value = track?.interpolation ?? "LINEAR";
+    this.inputs.get(this.path)?.row.toggleAttribute("data-current", false);
+    this.inputs.get(path)?.row.toggleAttribute("data-current", true);
+    this.path = path;
+    $("shaderSocket").value = path ?? "";
+    $("shaderInterpolation").disabled = $("shaderKeyAdd").disabled = !path;
+    $("shaderKeyAdd").textContent = exact ? "Set key" : "Add key";
+    $("shaderKeyRemove").disabled = !exact;
+    const keys = track?.keys ?? [];
+    // A captured track can have thousands of keys. Bound the menu while
+    // keeping direct access to both ends and the surrounding samples.
+    const count = keys.length === 1 ? "1 key" : keys.length + " keys";
+    const options = [new Option(track ? count : "Constant", "")];
+    const lo = Math.max(0, index - 12);
+    const hi = Math.min(keys.length, index + 13);
+    const add = ([t]) => {
+      options.push(new Option(Number(t.toPrecision(7)) + " s", t));
+    };
+    if (lo) add(keys[0]);
+    keys.slice(lo, hi).forEach(add);
+    if (hi < keys.length) add(keys.at(-1));
+    $("shaderKeys").replaceChildren(...options);
+    $("shaderKeys").value = exact ? keys[index][0] : "";
+    $("shaderKeys").disabled = !track;
+  }
+
+  #editKey(add) {
+    const path = this.path,
+      input = this.inputs.get(path);
+    if (!input || !this.$("shaderForm").reportValidity()) return;
+    let track = this.tracks.get(path);
+    if (add) {
+      if (!track) {
+        const animation = (this.graph.animation ??= {
+          clip: this.clip,
+          duration: this.duration,
+          tracks: [],
+        });
+        // Paths must exist in the base graph even for previously omitted defaults.
+        input.save(input.value);
+        track = { path, keys: [], interpolation: this.$("shaderInterpolation").value };
+        animation.tracks.push(track);
+      }
+      ShaderCurve.put(track, this.time, input.value);
+    } else {
+      if (!track) return;
+      const { index, exact } = ShaderCurve.locate(track, this.time);
+      if (!exact) return;
+      track.keys.splice(index, 1);
+      if (!track.keys.length) {
+        const tracks = this.graph.animation.tracks;
+        tracks.splice(tracks.indexOf(track), 1);
+        if (!tracks.length) delete this.graph.animation;
+      }
+    }
+    this.#changed();
+    this.#paint();
+    this.#status(
+      add
+        ? "Key set. Move the playhead and edit this input to add another key."
+        : track.keys.length
+          ? "Key removed."
+          : "Last key removed. The original constant is active.",
+    );
+  }
+
+  // New tracks key whole vectors. If an imported graph keys individual
+  // components, keep them separate and leave the other base values intact.
+  #property(field, name, raw, save, row) {
+    const path = (this.node < 0 ? "outputs." : "nodes." + this.node + ".") + field;
+    const split = Array.isArray(raw) && raw.some((_, i) => this.tracks.has(path + "." + i));
+    const original = Array.isArray(raw) ? [...raw] : raw;
+    const parts = (split ? original : [original]).map((base, i) => {
+      const target = split ? path + "." + i : path;
+      const track = this.tracks.get(target);
+      const value = track ? ShaderCurve.sample(track, this.time) : base;
+      const suffix = field.startsWith("stops.") ? ["position", "R", "G", "B", "alpha"] : "XYZW";
+      const input = {
+        name: split ? name + " " + suffix[i] : name,
+        value: Array.isArray(value) ? [...value] : value,
+        save: (x) => {
+          if (split) {
+            original[i] = x;
+            save([...original]);
+          } else save(x);
+        },
+        path: target,
+        row,
+        track,
+      };
+      this.inputs.set(target, input);
+      return input;
+    });
+    row.toggleAttribute(
+      "data-animated",
+      parts.some((item) => item.track),
+    );
+    const focus = (i) => {
+      const active = parts[split ? i : 0].path;
+      if (this.path !== active) this.#showKeys(active);
+    };
+    return {
+      value: split ? parts.map((p) => p.value) : parts[0].value,
+      focus,
+      change: (value, indices = [0]) => {
+        for (const i of split ? indices : [0]) {
+          const input = parts[i];
+          input.value = split ? value[i] : value;
+          if (input.track) ShaderCurve.put(input.track, this.time, input.value);
+          else input.save(input.value);
+        }
+        const active = split ? (indices.find((i) => parts[i].path === this.path) ?? indices[0]) : 0;
+        this.#showKeys(parts[active].path);
+      },
+    };
+  }
+
+  #paint() {
+    const $ = this.$;
+    this.inputs = new Map();
+    this.tracks = new Map(this.graph.animation?.tracks.map((t) => [t.path, t]));
+    $("shaderTime").value = $("shaderScrub").value = this.time;
+    const selected = this.graph.nodes[this.node] ?? this.graph.outputs ?? {};
     $("shaderName").textContent = this.#nodeName(this.node);
     const mode = selected.operation ?? selected.kind ?? selected.interpolation;
-    $("shaderInfo").textContent = [mode, size.join(" × ") + " px"].filter(Boolean).join(" · ");
+    $("shaderInfo").textContent = [mode, this.graph.size.join(" × ") + " px"]
+      .filter(Boolean)
+      .join(" · ");
     $("shaderRamp").replaceChildren();
     if (selected.op === "ramp") this.#ramp(selected);
     this.#sockets(selected);
-    $("shaderBody").scrollTop = 0;
+    const inputs = [...this.inputs.values()];
+    $("shaderSocket").replaceChildren(
+      ...inputs.map((p) => new Option((p.track ? "◆ " : "") + p.name, p.path)),
+    );
+    $("shaderSocket").disabled = !inputs.length;
+    const active = this.inputs.get(this.path) ?? inputs.find((p) => p.track) ?? inputs[0];
+    this.#showKeys(active?.path);
   }
 
   #link(index, text) {
@@ -305,7 +568,7 @@ class ShaderPanel {
     const host = this.$("shaderRamp");
     const strip = document.createElement("div");
     strip.className = "shaderStrip";
-    const { stops } = node;
+    const stops = [];
     const refresh = () => {
       const sorted = [...stops].sort((a, b) => a[0] - b[0]);
       const swatch = ([, r, g, b, a]) =>
@@ -348,13 +611,17 @@ class ShaderPanel {
       headings.append(span);
     }
     host.append(strip, headings);
-    for (const [i, stop] of stops.entries()) {
+    for (const [i, base] of node.stops.entries()) {
       const name = "Stop " + (i + 1);
       const row = document.createElement("div");
       row.className = "shaderStop";
+      const property = this.#property("stops." + i, name, base, (v) => (node.stops[i] = v), row);
+      const stop = [...property.value];
+      stops.push(stop);
       const color = document.createElement("input");
       const hex = document.createElement("input");
       color.type = "color";
+      color.onfocus = hex.onfocus = () => property.focus(1);
       color.setAttribute("aria-label", name + " color");
       hex.setAttribute("aria-label", name + " hex color");
       Object.assign(hex, { required: true, pattern: "#[0-9a-fA-F]{6}", maxLength: 7 });
@@ -367,27 +634,27 @@ class ShaderPanel {
         if (!hex.validity.valid) return;
         color.value = hex.value;
         stop.splice(1, 3, ...ShaderPanel.linear(hex.value));
+        property.change(stop, [1, 2, 3]);
         refresh();
         this.#changed();
       };
       const picker = document.createElement("div");
       picker.append(color, hex);
-      row.append(
-        picker,
-        this.#number(
-          name + " position",
-          stop[0],
+      const component = (label, j, bounds) => {
+        const input = this.#number(
+          name + label,
+          stop[j],
           (v) => {
-            stop[0] = v;
+            stop[j] = v;
+            property.change(stop, [j]);
             refresh();
           },
-          { min: 0, max: 1 },
-        ),
-        this.#number(name + " alpha", stop[4], (v) => {
-          stop[4] = v;
-          refresh();
-        }),
-      );
+          bounds,
+        );
+        input.onfocus = () => property.focus(j);
+        return input;
+      };
+      row.append(picker, component(" position", 0, { min: 0, max: 1 }), component(" alpha", 4));
       host.append(row);
     }
     refresh();
@@ -447,20 +714,31 @@ class ShaderPanel {
           this.#changed();
         };
         control.append(toggle);
-      } else if (Array.isArray(value) || op === "mapping") {
-        const values = Array.isArray(value) ? [...value] : [value, value, value];
+      } else if (
+        Array.isArray(value) ||
+        (op === "mapping" && !this.tracks.has("nodes." + this.node + "." + key))
+      ) {
+        const base = Array.isArray(value) ? value : [value, value, value];
+        const property = this.#property(key, label, base, (values) => write(key, values), row);
+        const values = [...property.value];
         const channels = ["color", "base_color", "emission"].includes(key) ? "RGBA" : "XYZW";
         values.forEach((v, i) => {
-          control.append(
-            this.#number(label + " " + channels[i], v, (x) => {
-              values[i] = x;
-              write(key, values);
-            }),
-          );
+          const input = this.#number(label + " " + channels[i], v, (x) => {
+            values[i] = x;
+            property.change(values, [i]);
+          });
+          input.onfocus = () => property.focus(i);
+          control.append(input);
         });
+      } else if (key === "channel") {
+        control.append(
+          this.#number(label, value, (v) => write(key, v), { min: 0, max: 3, step: 1 }),
+        );
       } else if (typeof value === "number") {
-        const bounds = key === "channel" ? { min: 0, max: 3, step: 1 } : {};
-        control.append(this.#number(label, value, (v) => write(key, v), bounds));
+        const property = this.#property(key, label, value, (v) => write(key, v), row);
+        const input = this.#number(label, property.value, property.change);
+        input.onfocus = () => property.focus(0);
+        control.append(input);
       } else continue;
       host.append(row);
     }

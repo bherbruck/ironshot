@@ -8,6 +8,8 @@
 //! Base-color alpha, vertex colors, masks and blended surfaces use linear
 //! coverage. Both loaders evaluate rest weights and skins.
 //! Use [load_animated] for node transforms, joint motion and morph weights.
+//! It also samples shader animation. A document with no glTF animation
+//! channels can expose one material-only clip at index zero.
 //! [GltfOptions] selects a scene and exposes its cameras. Imported directional,
 //! point and spot lights follow their node transforms when seeking a clip.
 //! Morph deltas can be dense or sparse. Other accessors must be dense.
@@ -30,6 +32,7 @@ mod obj;
 mod options;
 mod rig;
 mod scene;
+mod shader_motion;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod step;
 mod stl;
@@ -43,6 +46,7 @@ pub use motion::{Motion, gltf_animated, load_animated};
 pub use obj::obj;
 pub use options::{GltfOptions, GltfScene};
 pub use rig::GltfCamera;
+pub use shader_motion::has_material_animation;
 pub use stl::stl;
 
 #[derive(Debug, Error)]

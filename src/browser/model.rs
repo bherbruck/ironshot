@@ -105,10 +105,14 @@ pub(super) fn open(
         .unwrap_or_default();
     let mut scene = match extension.as_str() {
         "glb" | "gltf" => {
-            let (clips, scenes) = check_gltf(bytes)?;
-            let (selection, variant) = match playback {
-                Playback::Preview => ((!clips.is_empty()).then_some(0), None),
-                Playback::Film { clip, variant } => (clip, variant),
+            let variant = match playback {
+                Playback::Preview => None,
+                Playback::Film { variant, .. } => variant,
+            };
+            let (clips, scenes) = check_gltf(bytes, selected, variant)?;
+            let selection = match playback {
+                Playback::Preview => (!clips.is_empty()).then_some(0),
+                Playback::Film { clip, .. } => clip,
             };
             if let Some(index) = selection {
                 clips.get(index).ok_or("Unknown animation clip.")?.valid?;
@@ -231,7 +235,11 @@ fn check_obj(text: &str) -> Result<(), String> {
 
 // Check expanded geometry before asking the shared importer to allocate it.
 // Count every declared node, including nodes outside the default scene.
-fn check_gltf(bytes: &[u8]) -> Result<(Vec<Clip>, Vec<String>), String> {
+fn check_gltf(
+    bytes: &[u8],
+    scene: Option<usize>,
+    variant: Option<usize>,
+) -> Result<(Vec<Clip>, Vec<String>), String> {
     use gltf::json::{Root, validation::Checked};
     let doc = if bytes.starts_with(b"glTF") {
         let word = bytes.get(8..12).ok_or("Incomplete GLB header.")?;
@@ -328,7 +336,7 @@ fn check_gltf(bytes: &[u8]) -> Result<(Vec<Clip>, Vec<String>), String> {
                 .unwrap_or_else(|| format!("Scene {}", index + 1))
         })
         .collect();
-    let clips = doc
+    let mut clips: Vec<_> = doc
         .animations
         .iter()
         .enumerate()
@@ -343,6 +351,12 @@ fn check_gltf(bytes: &[u8]) -> Result<(Vec<Clip>, Vec<String>), String> {
             valid: validate(clip),
         })
         .collect();
+    if clips.is_empty() && import::has_material_animation(&doc, scene, variant) {
+        clips.push(Clip {
+            name: "Material animation".into(),
+            valid: Ok(()),
+        });
+    }
     Ok((clips, scenes))
 }
 
@@ -428,6 +442,47 @@ mod tests {
         {"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2,"interpolation":"STEP"}]}],
         "materials""#)
     }
+    #[test]
+    fn shader_only_clip_respects_part_and_scene_finishes_when_seeking() {
+        let mut doc: serde_json::Value = serde_json::from_str(&animated_model()).unwrap();
+        doc.as_object_mut().unwrap().remove("animations");
+        doc["materials"][0]["extras"] = serde_json::json!({
+            "ironshot_shader": {
+                "version":1,"size":[4,4],"nodes":[],"outputs":{"base_color":[1,0,0]},
+                "animation":{"clip":0,"duration":2,"tracks":[
+                    {"path":"outputs.base_color","keys":[[0,[1,0,0]],[2,[0,0,1]]]}
+                ]}
+            }
+        });
+        let mut model =
+            super::super::Shot::open_scene("paint.gltf", doc.to_string().as_bytes(), None).unwrap();
+        let clip = model.animation().unwrap();
+        assert_eq!(clip.name(0), Some("Material animation"));
+        assert_eq!(clip.motion.duration(), 2.);
+        let id = model.scene.instances[0].id;
+        let view = super::super::View {
+            aspect: 1.,
+            yaw: 0.,
+            pitch: 0.,
+            zoom: 1.,
+            ortho: false,
+        };
+        model.sample(1., view);
+        assert_eq!(model.scene.instances[0].material.albedo, Vec3::Z);
+        model.look("steel", "original", 0., 0., false, 1.).unwrap();
+        model.sample(0.5, view);
+        assert_eq!(model.scene.instances[0].material, Material::steel());
+        model.part_finish(id, "original").unwrap();
+        model.sample(0.5, view);
+        assert_eq!(
+            model.scene.instances[0].material.albedo,
+            Vec3::new(0.5, 0., 0.5)
+        );
+        model.clear_part_finishes();
+        model.sample(1., view);
+        assert_eq!(model.scene.instances[0].material, Material::steel());
+    }
+
     #[test]
     fn imported_camera_and_lights_follow_the_active_clip_and_reset_after_studio_changes() {
         let json = animated_model();
@@ -518,7 +573,10 @@ mod tests {
         let repeated = JSON
             .replace("\"count\":3", "\"count\":900000")
             .replace("[{\"mesh\":0}]", "[{\"mesh\":0},{\"mesh\":0}]");
-        assert_eq!(check_gltf(repeated.as_bytes()).unwrap_err(), COMPLEX);
+        assert_eq!(
+            check_gltf(repeated.as_bytes(), None, None).unwrap_err(),
+            COMPLEX
+        );
     }
 
     #[test]

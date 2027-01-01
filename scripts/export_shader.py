@@ -2,11 +2,16 @@ r"""Export a scene GLB with editable Ironshot shader graphs and standard glTF fa
 
 blender -b --disable-autoexec scene.blend --python-exit-code 1 \
   --python scripts/export_shader.py -- --output scene.glb --material Paint \
-  --size 512 --graph paint.json
+  --size 512 --graph paint.json --animate --substeps 2
 
 Use only trusted Blender files. Run on a local copy with textures available.
 The scene is never saved. Active actions are sampled over the scene frame range.
-Node parameters use the current frame. Connect the first mesh UV layer to
+By default node parameters use the current frame. With --animate, sample
+evaluated numeric sockets and ramp stops on every frame from scene start
+through scene end. Use --substeps N to sample shader curves every 1/N frame.
+Both shader and geometry time are relative to scene start. Shader keys
+interpolate linearly between those samples. Link or mode changes
+cannot be animated. Connect the first mesh UV layer to
 procedural textures. Only links reaching the active Principled shader are
 traversed. Use --material to leave other materials as standard glTF.
 """
@@ -69,9 +74,9 @@ def source(port, context):
     raise ValueError("Excessively nested groups or cyclic link")
 
 
-def constant(port):
+def constant(port, animate=False):
     require(hasattr(port, "default_value"), f"Missing value for {port.node.name}.{port.name}")
-    if port.type == "RGBA" and port.default_value[3] != 1:
+    if port.type == "RGBA" and (animate or port.default_value[3] != 1):
         return list(port.default_value)
     if port.type in {"RGBA", "VECTOR"}:
         return list(port.default_value[:3])
@@ -105,7 +110,7 @@ def image_fields(node):
 class Graph:
     """Translate reachable sockets to a topologically ordered, shared DAG."""
 
-    def __init__(self, material, size):
+    def __init__(self, material, size, images=None):
         self.material = material
         self.size = size
         self.nodes = []
@@ -114,6 +119,9 @@ class Graph:
         self.uv = None
         self.uv_names = set()
         self.image_pixels = 0
+        # Share embedded PNG/JPEG data between evaluated animation frames.
+        self.images = images
+        self.animate = images is not None
 
     def emit(self, op, **fields):
         require(len(self.nodes) < 512, "Shader exceeds 512 nodes")
@@ -124,7 +132,7 @@ class Graph:
         if name not in self.uv_names:
             for obj in bpy.context.scene.objects:
                 if obj.type != "MESH" or not any(
-                    slot.material == self.material for slot in obj.material_slots
+                    slot.material == self.material.original for slot in obj.material_slots
                 ):
                     continue
                 layers = obj.data.uv_layers
@@ -142,7 +150,7 @@ class Graph:
     def read(self, port, context):
         upstream, context = source(port, context)
         if not upstream.is_output:
-            result = constant(upstream)
+            result = constant(upstream, self.animate)
         else:
             key = context, upstream
             if key not in self.cache:
@@ -177,7 +185,7 @@ class Graph:
             return {key: get(slot) for key, slot in slots.items() if inputs[slot].enabled}
 
         if kind in {"VALUE", "RGB"}:
-            return constant(out)
+            return constant(out, self.animate)
         if kind in {"TEX_COORD", "UVMAP"}:
             require(out.name == "UV" and not node.from_instancer, "Use active mesh UVs")
             return self.coords(getattr(node, "uv_map", ""))
@@ -205,7 +213,17 @@ class Graph:
             key = context, node
             if key not in self.cache:
                 if kind == "TEX_IMAGE":
-                    texture = self.emit("image", vector=vector, **image_fields(node))
+                    image = node.image
+                    require(image, "Choose an image")
+                    key_image = (image.original, node.projection, node.interpolation, node.extension,
+                                 image.colorspace_settings.name)
+                    if self.images is None:
+                        data = image_fields(node)
+                    else:
+                        if key_image not in self.images:
+                            self.images[key_image] = image_fields(node)
+                        data = self.images[key_image]
+                    texture = self.emit("image", vector=vector, **data)
                     width, height = node.image.size
                     self.image_pixels += width * height
                     require(width and height and self.image_pixels <= 4_194_304,
@@ -305,9 +323,114 @@ class Graph:
         return dict(version=1, size=[size, size], nodes=self.nodes, outputs=outputs)
 
 
-def add_graphs(doc, materials, size):
+def sections(graph):
+    for i, node in enumerate(graph["nodes"]):
+        yield f"nodes.{i}", node
+    yield "outputs", graph["outputs"]
+
+
+def shader_fields(graph):
+    """Keep each color, vector or [position, r, g, b, a] stop atomic."""
+    for prefix, record in sections(graph):
+        for key, value in record.items():
+            path = f"{prefix}.{key}"
+            if key == "stops":
+                for j, stop in enumerate(value):
+                    yield f"{path}.{j}", stop
+            else:
+                yield path, value
+
+
+class Tracks:
+    def __init__(self, graph):
+        self.initial = dict(shader_fields(graph))
+        self.keys = {}
+        self.count = 0
+        self.previous = 0.0
+
+    def sample(self, graph, seconds):
+        current = dict(shader_fields(graph))
+        require(current.keys() == self.initial.keys(), "Shader topology changed")
+        for path, value in current.items():
+            first = self.initial[path]
+            if path not in self.keys and value == first:
+                continue
+            # Node links, channel indices, flags and enum settings stay static.
+            require((type(first) is float and type(value) is float) or
+                    (isinstance(first, list) and isinstance(value, list)
+                     and len(first) == len(value)),
+                    f"Only numeric shader inputs can change ({path})")
+            if path not in self.keys:
+                require(len(self.keys) < 4096, "Shader exceeds 4,096 tracks")
+                self.keys[path] = [[0.0, first]]
+                if self.previous:
+                    self.keys[path].append([self.previous, first])
+                self.count += len(self.keys[path])
+            keys = self.keys[path]
+            # Preserve both edges of a hold. Omit only identical interior keys.
+            if len(keys) >= 2 and keys[-2][1] == keys[-1][1] == value:
+                keys[-1][0] = seconds
+            else:
+                keys.append([seconds, value])
+                self.count += 1
+            require(self.count <= 262144, "Shader exceeds 262,144 animation keys")
+        self.previous = seconds
+
+    def attach(self, graph):
+        # Sampling keeps RGBA width stable even if alpha crosses 1. Opaque
+        # sockets can use the same compact RGB form as a static export.
+        for prefix, record in sections(graph):
+            for key, value in record.items():
+                if isinstance(value, list) and len(value) == 4 and value[3] == 1:
+                    samples = self.keys.get(f"{prefix}.{key}", [])
+                    if all(color[3] == 1 for _, color in samples):
+                        record[key] = value[:3]
+                        for sample in samples:
+                            sample[1] = sample[1][:3]
+        if self.keys:
+            graph["animation"] = {
+                "clip": 0,
+                "duration": self.previous,
+                "tracks": [
+                    {"path": path, "keys": keys, "interpolation": "LINEAR"}
+                    for path, keys in self.keys.items()
+                ],
+            }
+
+
+def animate_graphs(scene, materials, graphs, size, images, substeps):
+    # Sample all materials at once. Re-evaluate the graph at each frame so
+    # drivers, keyframe easing and nested group instances follow Blender.
+    tracks = {name: Tracks(graph) for name, graph in graphs.items()}
+    dt = scene.render.fps_base / scene.render.fps
+    # The base graph already sampled frame_start. Integer ticks avoid
+    # accumulated drift and land exactly on each whole frame, including the end.
+    start = scene.frame_start
+    for tick in range(1, (scene.frame_end - start) * substeps + 1):
+        offset, phase = divmod(tick, substeps)
+        scene.frame_set(start + offset, subframe=phase / substeps)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        seconds = (tick / substeps) * dt
+        for name, material in materials.items():
+            try:
+                current = Graph(material.evaluated_get(depsgraph), size, images).build()
+                tracks[name].sample(current, seconds)
+            except ValueError as exc:
+                frame = start + tick / substeps
+                raise ValueError(f"Material {name!r}, frame {frame:g} → {exc}") from exc
+    for name, track in tracks.items():
+        track.attach(graphs[name])
+
+
+def add_graphs(doc, materials, size, animate=False, substeps=1):
     requested = set(materials)
     graphs = {}
+    selected = {}
+    images = {} if animate else None
+    scene = bpy.context.scene
+    if animate:
+        scene.frame_set(scene.frame_start)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
     texels = 0
     cost = 0
     for record in doc.get("materials", []):
@@ -321,7 +444,8 @@ def add_graphs(doc, materials, size):
             require(not requested, f"{name!r} has no shader nodes")
             continue
         try:
-            graph = Graph(material, size).build()
+            base = material.evaluated_get(depsgraph) if animate else material
+            graph = Graph(base, size, images).build()
         except ValueError as exc:
             raise ValueError(f"Material {name!r} → {exc}") from exc
         pixels = graph["size"][0] ** 2
@@ -331,6 +455,7 @@ def add_graphs(doc, materials, size):
                 "Scene exceeds the shader bake budget. Reduce --size or select fewer materials")
         record.setdefault("extras", {})["ironshot_shader"] = graph
         graphs[name] = graph
+        selected[name] = material
     missing = requested.difference(graphs)
     require(not missing, f"Material names absent from exported scene: {sorted(missing)}")
     require(graphs, "No exported node materials found")
@@ -344,10 +469,82 @@ def add_graphs(doc, materials, size):
             ):
                 require("TEXCOORD_0" in primitive["attributes"],
                         f"Mesh {mesh.get('name')!r} needs UVs for material {name!r}")
+    if animate:
+        animate_graphs(scene, selected, graphs, size, images, substeps)
     return graphs
 
 
+def export_scene(staged, animate):
+    scene = bpy.context.scene
+    fps_base = scene.render.fps_base
+    try:
+        if animate:
+            # Blender 4.2's glTF exporter multiplies fps by fps_base. Export
+            # geometry on a unit time base, then apply the original time base
+            # once to the animation samplers and to the shader keys.
+            scene.render.fps_base = 1.0
+            scene.frame_set(scene.frame_start)
+        result = bpy.ops.export_scene.gltf(
+            filepath=str(staged), export_format="GLB", check_existing=False,
+            use_active_scene=True, export_cameras=True, export_lights=True,
+            export_normals=True, export_texcoords=True, export_materials="EXPORT",
+            export_animations=True, export_frame_range=True, export_force_sampling=True,
+            export_anim_slide_to_zero=False,
+            # Blender 4.2's SCENE mode can fail in the camera/light pointer
+            # sampler. Merge currently assigned actions into one timeline.
+            export_animation_mode="ACTIVE_ACTIONS",
+        )
+        require("FINISHED" in result and staged.is_file(), "Blender glTF export failed")
+    finally:
+        if animate:
+            scene.render.fps_base = fps_base
+
+
+def align_times(document, source, scene):
+    """Adjust only time accessors in Blender's private, staged GLB."""
+    start = scene.frame_start
+    fps, base = scene.render.fps, scene.render.fps_base
+    inputs = {sampler["input"] for clip in document.get("animations", [])
+              for sampler in clip["samplers"]}
+    if not inputs or (start == 0 and base == 1):
+        return
+    offset = source.tell()
+    _, kind = struct.unpack("<I4s", source.read(8))
+    require(kind == b"BIN\x00", "Expected embedded animation data")
+    for index in inputs:
+        accessor = document["accessors"][index]
+        view = document["bufferViews"][accessor["bufferView"]]
+        require(accessor["type"] == "SCALAR" and accessor["componentType"] == 5126
+                and view.get("byteStride", 4) == 4 and view["buffer"] == 0,
+                "Expected packed glTF animation timestamps")
+        address = offset + 8 + view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        source.seek(address)
+        values = struct.Struct(f"<{accessor['count']}f")
+        frames = [t * fps for t in values.unpack(source.read(values.size))]
+        # Remove float32 noise at frame boundaries without moving fractional keys.
+        frames = [round(t) if abs(t - round(t)) <= max(1, t) * 1e-7 else t for t in frames]
+        times = [(frame - start) * base / fps for frame in frames]
+        packed = values.pack(*times)
+        times = values.unpack(packed)
+        require(times[0] >= 0 and all(a < b for a, b in zip(times, times[1:])),
+                "Cannot align animation timestamps to the scene frame range")
+        accessor.update(min=[times[0]], max=[times[-1]])
+        source.seek(address)
+        source.write(packed)
+    source.seek(offset)
+
+
 def export(args):
+    scene = bpy.context.scene
+    frame, subframe = scene.frame_current, scene.frame_subframe
+    try:
+        write_glb(args)
+    finally:
+        if args.animate:
+            scene.frame_set(frame, subframe=subframe)
+
+
+def write_glb(args):
     output = args.output.resolve()
     require(output.suffix.lower() == ".glb", "--output requires a .glb file")
     require(not args.graph or args.graph.resolve().suffix.lower() == ".json",
@@ -356,27 +553,20 @@ def export(args):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as folder:
         staged = Path(folder) / "scene.glb"
-        result = bpy.ops.export_scene.gltf(
-            filepath=str(staged), export_format="GLB", check_existing=False,
-            use_active_scene=True, export_cameras=True, export_lights=True,
-            export_normals=True, export_texcoords=True, export_materials="EXPORT",
-            export_animations=True, export_frame_range=True, export_force_sampling=True,
-            # Blender 4.2's SCENE mode can fail in the camera/light pointer
-            # sampler. Merge currently assigned actions into one timeline.
-            export_animation_mode="ACTIVE_ACTIONS",
-        )
-        require("FINISHED" in result and staged.is_file(), "Blender glTF export failed")
-        # Rewrite only JSON. Keep Blender's fallback materials and copy the
-        # binary chunks intact without buffering a full CAD assembly in RAM.
+        export_scene(staged, args.animate)
+        # Keep Blender's fallback materials and stream binary chunks without
+        # buffering a full CAD assembly in RAM.
         enriched = Path(folder) / "enriched.glb"
         header = struct.Struct("<4sIII4s")
-        with staged.open("rb") as source:
+        with staged.open("r+b") as source:
             magic, version, total, length, kind = header.unpack(source.read(header.size))
             require(magic == b"glTF" and version == 2 and total == staged.stat().st_size
                     and kind == b"JSON" and length <= total - header.size,
                     "Expected a GLB 2.0 document from Blender")
             document = json.loads(source.read(length))
-            graphs = add_graphs(document, args.material, args.size)
+            if args.animate:
+                align_times(document, source, bpy.context.scene)
+            graphs = add_graphs(document, args.material, args.size, args.animate, args.substeps)
             body = json.dumps(document, separators=(",", ":"), allow_nan=False).encode("utf8")
             body += b" " * (-len(body) % 4)
             total += len(body) - length
@@ -393,6 +583,9 @@ def export(args):
             args.graph.write_text(text + "\n", encoding="utf8")
         enriched.replace(output)
     print(f"Exported {output} with shader graphs for {', '.join(graphs)}")
+    if args.animate:
+        count = sum(len(g.get("animation", {}).get("tracks", [])) for g in graphs.values())
+        print(f"Animated shader tracks: {count}")
 
 
 def main():
@@ -405,7 +598,15 @@ def main():
     parser.add_argument("--material", action="append", default=[], metavar="NAME",
                         help="exact material name, repeatable (default all node materials)")
     parser.add_argument("--graph", type=Path, help="also write one standalone shader JSON document")
+    parser.add_argument("--animate", action="store_true",
+                        help="sample shader inputs throughout the scene frame range")
+    parser.add_argument("--substeps", type=int, choices=range(1, 17), metavar="N",
+                        help="shader samples per frame with --animate (1–16, default 1)")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    if args.substeps is not None and not args.animate:
+        parser.error("--substeps requires --animate")
+    if args.substeps is None:
+        args.substeps = 1
     try:
         export(args)
     except (ValueError, RuntimeError, OSError, struct.error) as error:

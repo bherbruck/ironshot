@@ -22,6 +22,15 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
 file "$tmp/patina.png" | grep -F 'PNG image data, 512 x 512'
 render /usr/share/doc/ironshot/patina.glb --clip 0 --gltf-camera 0 --frames 144 --at 60 -o control.png
 test -s "$tmp/control.png"
+for time in 0 3 6; do
+    docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" \
+        shader /usr/share/doc/ironshot/flux.glb --time "$time" -o "enamel-$time.png"
+done
+cmp "$tmp/enamel-0.png" "$tmp/enamel-6.png"
+if cmp -s "$tmp/enamel-0.png" "$tmp/enamel-3.png"; then
+    echo 'Expected the enamel to change at the midpoint' >&2
+    exit 1
+fi
 render -o test.png
 file "$tmp/test.png" | grep -F 'PNG image data, 128 x 72'
 render /usr/share/doc/ironshot/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --at 26 -o coupling.png

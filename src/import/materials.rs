@@ -35,6 +35,7 @@ pub(super) struct FilmMap {
 pub(super) struct Surface {
     pub material: Material,
     pub shader: Option<Box<Graph>>,
+    pub animated: Option<std::sync::Arc<super::shader_motion::Program>>,
     pub rotation: Option<f32>,
     pub normal: NormalTransform,
     pub intensity: Option<FilmMap>,
@@ -52,6 +53,7 @@ impl Default for Surface {
             },
             rotation: None,
             shader: None,
+            animated: None,
             normal: NormalTransform::default(),
             intensity: None,
             film: None,
@@ -169,6 +171,11 @@ pub(super) fn read(
                 message,
             };
             let graph = Graph::from_json(value).map_err(|e| error(e.to_string()))?;
+            if let Some((clip, _)) = graph.animation()
+                && clip >= document.animations().len().max(1)
+            {
+                return Err(error(format!("animation clip {clip} does not exist")));
+            }
             let [width, height] = graph.size();
             texels = texels
                 .checked_sub(u64::from(width) * u64::from(height))
@@ -425,6 +432,7 @@ fn decode(
     Ok(Surface {
         material,
         shader: None,
+        animated: None,
         rotation,
         normal,
         intensity,

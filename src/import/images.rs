@@ -27,6 +27,7 @@ const TOO_LARGE: ImportError = Invalid("glTF texture budget exceeded");
 /// Share image bytes between different maps and samplers, and complete
 /// texture sets between nodes referencing the same glTF material.
 pub(super) struct Maps<'a> {
+    pub clip: Option<usize>,
     buffers: &'a [Vec<u8>],
     root: Option<&'a Path>,
     images: HashMap<usize, Texture>,
@@ -37,6 +38,7 @@ pub(super) struct Maps<'a> {
 impl<'a> Maps<'a> {
     pub fn new(buffers: &'a [Vec<u8>], root: Option<&'a Path>) -> Self {
         Self {
+            clip: None,
             buffers,
             root,
             images: HashMap::new(),
@@ -71,7 +73,8 @@ impl<'a> Maps<'a> {
             };
             let [width, height] = graph.size();
             let bytes = u64::from(width) * u64::from(height) * 4;
-            if bytes.saturating_mul(graph.max_maps() as u64) > self.available() {
+            let maximum = bytes.saturating_mul(graph.max_maps() as u64);
+            if maximum > self.available() {
                 return Err(error("baking would exceed the glTF texture budget".into()));
             }
             let (material, set) = graph.bake().map_err(|e| error(e.to_string()))?;
@@ -79,7 +82,22 @@ impl<'a> Maps<'a> {
                 return Err(error("invalid baked material".into()));
             }
             surface.material = material;
-            let maps = self.baked_maps(set)?;
+            let animated = graph
+                .animation()
+                .filter(|&(clip, _)| self.clip == Some(clip));
+            let animated_uv = animated.is_some() && graph.uses_uv();
+            // An animation can begin on a constant swatch and later need
+            // every linked plane. Reserve its largest pose up front.
+            let maps = self.baked_maps(set, animated_uv, maximum)?;
+            if let Some((_, duration)) = animated {
+                surface.animated = Some(Arc::new(super::shader_motion::Program::new(
+                    index,
+                    graph,
+                    duration,
+                    material,
+                    maps.maps.clone(),
+                )));
+            }
             self.materials.insert(index, maps.clone());
             return Ok(maps);
         }
@@ -143,6 +161,7 @@ impl<'a> Maps<'a> {
         let maps = SourceMaps {
             maps: (!set.is_empty()).then(|| Arc::new(set)),
             channels,
+            animated_uv: false,
         };
         self.materials.insert(index, maps.clone());
         Ok(maps)
@@ -150,7 +169,12 @@ impl<'a> Maps<'a> {
 
     // Charge the actual output, since constant channels can fold into
     // factors. Such channels do not require a TEXCOORD_0 attribute.
-    fn baked_maps(&mut self, set: TextureSet) -> Result<SourceMaps, ImportError> {
+    fn baked_maps(
+        &mut self,
+        set: TextureSet,
+        animated_uv: bool,
+        maximum: u64,
+    ) -> Result<SourceMaps, ImportError> {
         let mut bytes = 0_u64;
         let mut uv = |map: Option<&TextureMap>| {
             map.map(|map| {
@@ -168,10 +192,15 @@ impl<'a> Maps<'a> {
             intensity: uv(set.iridescence_texture()),
             film: uv(set.iridescence_thickness_texture()),
         };
-        self.reserve(bytes)?;
+        self.reserve(if animated_uv {
+            maximum.max(bytes)
+        } else {
+            bytes
+        })?;
         Ok(SourceMaps {
             maps: (!set.is_empty()).then(|| Arc::new(set)),
             channels,
+            animated_uv,
         })
     }
 

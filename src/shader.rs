@@ -3,8 +3,9 @@
 //! [`Graph::from_json`] verifies a topologically ordered set of socket links.
 //! [`Graph::sample`] evaluates it directly at Blender UV coordinates (V up).
 //! [`Graph::bake`] produces maps for the regular glTF rendering paths (V down).
-//! When a glTF material carries `extras.ironshot_shader`, the importer does
-//! this once and shares the result between instances and animation frames.
+//! A graph starts at time zero. Use [`Graph::at`] to resolve animated
+//! parameters before sampling or baking a different frame.
+mod animation;
 mod bake;
 mod color;
 mod math;
@@ -16,6 +17,7 @@ mod tests;
 
 use crate::Material;
 use glam::{Vec2, Vec3, Vec4};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -48,6 +50,7 @@ impl Socket {
         matches!(self, Self::Link(_))
     }
 }
+#[derive(Clone)]
 enum Op {
     Value(Socket),
     Uv,
@@ -56,7 +59,7 @@ enum Op {
     Mapping(String, [Socket; 4]),
     Noise([Socket; 6], bool),
     Mix(String, [Socket; 3], bool, bool),
-    Ramp(Socket, color::Ramp),
+    Ramp(Socket, Arc<color::Ramp>),
     Separate(Socket, usize),
     Combine([Socket; 3]),
     Luminance(Socket),
@@ -68,6 +71,7 @@ enum Op {
     Bump([Socket; 3], bool),
     MapRange(String, [Socket; 6], bool),
 }
+#[derive(Clone)]
 struct Outputs {
     base_color: Socket,
     alpha: Socket,
@@ -79,6 +83,7 @@ struct Outputs {
     normal: Socket,
 }
 /// Validated, immutable material graph, usable without a Blender runtime.
+#[derive(Clone)]
 pub struct Graph {
     size: [u32; 2],
     material: Material,
@@ -87,6 +92,7 @@ pub struct Graph {
     outputs: Outputs,
     cost: u64,
     image_pixels: usize,
+    animation: Option<Arc<animation::Animation>>,
 }
 
 impl Op {
@@ -203,6 +209,15 @@ impl Graph {
     pub fn image_pixels(&self) -> usize {
         self.image_pixels
     }
+    fn may_map_normals(&self) -> bool {
+        !matches!(self.outputs.normal, Socket::Value(n) if n.truncate() == Vec3::Z)
+            || self.animation.as_ref().is_some_and(|a| a.animates_normal)
+    }
+    /// Whether a bake may require mesh UVs, including animated parameters
+    /// and tangent-space normal maps that are uniform in the current pose.
+    pub fn uses_uv(&self) -> bool {
+        self.may_map_normals() || self.nodes.iter().any(|op| matches!(op, Op::Uv))
+    }
     /// Conservative upper bound on the number of output texture maps.
     pub fn max_maps(&self) -> usize {
         let s = &self.outputs;
@@ -210,7 +225,7 @@ impl Graph {
             s.base_color.linked() || s.alpha.linked(),
             s.metallic.linked() || s.roughness.linked(),
             s.emission.linked() || s.emission_strength.linked(),
-            !matches!(s.normal, Socket::Value(n) if n.truncate()==Vec3::Z),
+            self.may_map_normals(),
             s.transmission.linked(),
         ]
         .into_iter()

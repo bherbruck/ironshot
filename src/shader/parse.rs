@@ -1,5 +1,5 @@
 //! Decode the versioned material format without cloning embedded image data.
-use super::{Graph, Op, Outputs, ShaderError, Socket, color, math, pattern};
+use super::{Graph, Op, Outputs, ShaderError, Socket, animation::Animation, color, math, pattern};
 use crate::Material;
 use glam::{Vec3, Vec4};
 use serde_json::Value;
@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, f32::consts::TAU};
 
 type Result<T> = std::result::Result<T, ShaderError>;
 
-fn number(value: &Value) -> Result<f32> {
+pub(super) fn number(value: &Value) -> Result<f32> {
     value
         .as_f64()
         .map(|v| v as f32)
@@ -15,7 +15,7 @@ fn number(value: &Value) -> Result<f32> {
         .ok_or_else(|| ShaderError::new("expected a finite number"))
 }
 
-fn array<const N: usize>(value: &Value) -> Result<&[Value; N]> {
+pub(super) fn array<const N: usize>(value: &Value) -> Result<&[Value; N]> {
     value
         .as_array()
         .and_then(|v| v.as_slice().try_into().ok())
@@ -51,13 +51,13 @@ fn socket(value: &Value, prior: &[Op], normal: bool) -> Result<Socket> {
 
 // Consuming keys as we parse keeps the accepted fields next to their defaults.
 // A misspelled optional setting cannot silently fall back to its default.
-struct Fields<'a> {
+pub(super) struct Fields<'a> {
     entries: BTreeMap<&'a str, &'a Value>,
     prior: &'a [Op],
 }
 
 impl<'a> Fields<'a> {
-    fn new(value: &'a Value, prior: &'a [Op]) -> Result<Self> {
+    pub(super) fn new(value: &'a Value, prior: &'a [Op]) -> Result<Self> {
         let object = value
             .as_object()
             .ok_or_else(|| ShaderError::new("expected an object"))?;
@@ -67,14 +67,14 @@ impl<'a> Fields<'a> {
         })
     }
 
-    fn finish(self) -> Result<()> {
+    pub(super) fn finish(self) -> Result<()> {
         if let Some(field) = self.entries.keys().next() {
             return Err(ShaderError::new(format!("unknown field '{field}'")));
         }
         Ok(())
     }
 
-    fn require(&mut self, key: &str) -> Result<&'a Value> {
+    pub(super) fn require(&mut self, key: &str) -> Result<&'a Value> {
         self.entries
             .remove(key)
             .ok_or_else(|| ShaderError::new(format!("missing '{key}'")))
@@ -92,7 +92,7 @@ impl<'a> Fields<'a> {
             .map_err(|err| ShaderError::new(format!("{key}: {err}")))
     }
 
-    fn text(&mut self, key: &str, default: &'a str) -> Result<&'a str> {
+    pub(super) fn text(&mut self, key: &str, default: &'a str) -> Result<&'a str> {
         match self.entries.remove(key) {
             None => Ok(default),
             Some(v) => v
@@ -212,7 +212,7 @@ impl<'a> Fields<'a> {
                     self.flag("clamp_factor", true)?,
                 )
             }
-            "ramp" => Op::Ramp(self.input("factor", 0.5)?, self.ramp()?),
+            "ramp" => Op::Ramp(self.input("factor", 0.5)?, self.ramp()?.into()),
             "separate" => {
                 let index = self
                     .require("channel")?
@@ -332,6 +332,22 @@ impl<'a> Fields<'a> {
 }
 
 impl Graph {
+    // Recompile just the animated nodes, using the same socket ordering and
+    // defaults as the original program. Decoded texture storage stays shared.
+    pub(super) fn rebind(&mut self, index: Option<usize>, fields: &Value) -> Result<()> {
+        if let Some(i) = index {
+            let (prior, rest) = self.nodes.split_at_mut(i);
+            match &mut rest[0] {
+                Op::Image(vector, _) => *vector = socket(&fields["vector"], prior, false)?,
+                op => *op = Fields::new(fields, prior)?.node()?,
+            }
+        } else {
+            (self.outputs, self.material, self.rotation) =
+                Fields::new(fields, &self.nodes)?.outputs()?;
+        }
+        Ok(())
+    }
+
     /// Validate a version 1 Blender shader graph and decode its embedded images.
     pub fn from_json(value: &Value) -> Result<Self> {
         let mut doc = Fields::new(value, &[])?;
@@ -353,6 +369,7 @@ impl Graph {
             .ok_or_else(|| ShaderError::new("expected an array of at most 512 shader nodes"))?;
         let empty = Value::Object(Default::default());
         let channels = doc.entries.remove("outputs").unwrap_or(&empty);
+        let animation = doc.entries.remove("animation");
         doc.finish()?;
 
         let pixels = u64::from(size[0]) * u64::from(size[1]);
@@ -385,7 +402,7 @@ impl Graph {
             nodes.push(node);
         }
         let (outputs, material, rotation) = Fields::new(channels, &nodes)?.outputs()?;
-        Ok(Self {
+        let mut graph = Self {
             size,
             material,
             rotation,
@@ -393,6 +410,13 @@ impl Graph {
             outputs,
             cost,
             image_pixels,
-        })
+            animation: None,
+        };
+        if let Some(value) = animation {
+            let animation = Animation::new(value, entries, channels)?;
+            animation.apply(&mut graph, 0.)?;
+            graph.animation = Some(animation.into());
+        }
+        Ok(graph)
     }
 }

@@ -16,6 +16,9 @@ pub(crate) struct Options {
     /// Select a graph by its glTF material name.
     #[arg(long)]
     material: Option<String>,
+    /// Sample the material animation at this many seconds from its start.
+    #[arg(long)]
+    time: Option<f32>,
     /// Blender UV coordinates, with V increasing up the image.
     #[arg(long, num_args = 2, allow_hyphen_values = true, value_names = ["U","V"])]
     uv: Option<Vec<f32>>,
@@ -90,6 +93,17 @@ impl Options {
             "shader input exceeds 256 MiB"
         );
         let g = program(&fs::read(&self.file)?, self.material.as_deref())?;
+        let animation = g.animation();
+        let g = if let Some(seconds) = self.time {
+            let (_, end) = animation.context("this material has no animation")?;
+            ensure!(
+                (0.0..=end).contains(&seconds),
+                "time outside shader animation (0..={end} seconds)"
+            );
+            g.at(seconds)?
+        } else {
+            g
+        };
         let uv = self.uv.map_or(Vec2::splat(0.5), |p| Vec2::new(p[0], p[1]));
         let s = g.sample(uv)?;
         let [w, h] = g.size();
@@ -128,15 +142,17 @@ impl Options {
                 _ => bail!("choose .png or .exr for shader output"),
             }
         }
-        println!(
-            "{}",
-            json!({
-               "size":g.size(),"uv":uv.to_array(),"base_color":s.base_color.to_array(),
-               "roughness":s.roughness,"metallic":s.metallic,"alpha":s.alpha,
-               "transmission":s.transmission,"emission":s.emission.to_array(),
-               "normal":s.normal.to_array(),"bump":s.bump,
-            })
-        );
+        let mut result = json!({
+           "size":g.size(),"uv":uv.to_array(),"base_color":s.base_color.to_array(),
+           "roughness":s.roughness,"metallic":s.metallic,"alpha":s.alpha,
+           "transmission":s.transmission,"emission":s.emission.to_array(),
+           "normal":s.normal.to_array(),"bump":s.bump,
+        });
+        if let Some((clip, duration)) = animation {
+            result["animation"] =
+                json!({"clip":clip, "duration":duration, "time":self.time.unwrap_or(0.)});
+        }
+        println!("{result}");
         Ok(())
     }
 }

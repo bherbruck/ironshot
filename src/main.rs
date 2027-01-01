@@ -653,6 +653,10 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
             }
         }
     }
+    if let Some(clip) = &mut motion {
+        clip.set_materials_enabled(args.material.is_none());
+        clip.set_abbe_override(args.abbe);
+    }
     for part in &mut scene.instances {
         if args.z_up && !step {
             part.transform = ironshot::cad::UpAxis::Z.matrix() * part.transform;

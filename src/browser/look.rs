@@ -86,6 +86,9 @@ impl Shot {
                 .copied()
                 .unwrap_or(self.materials.base);
             part.material = choice.unwrap_or(original.material);
+            if let super::Source::Animated(clip, ..) = &mut self.source {
+                clip.motion.set_material_enabled(part.id, choice.is_none());
+            }
             part.textures = if choice.is_some() {
                 None
             } else {
@@ -161,7 +164,9 @@ impl Shot {
                 };
                 let mut staging = self.original.clone();
                 if let Some(clip) = self.animation() {
-                    clip.motion.pose(&mut staging, 0.);
+                    clip.motion
+                        .try_pose_geometry(&mut staging, 0.)
+                        .map_err(|e| e.to_string())?;
                 }
                 if !rig.apply(&mut staging) {
                     return Err("Studio requires nondegenerate bounds.".into());
@@ -254,7 +259,9 @@ impl Shot {
             if floor {
                 let mut staging = self.original.clone();
                 if let Some(clip) = self.animation() {
-                    clip.motion.pose(&mut staging, 0.);
+                    clip.motion
+                        .try_pose_geometry(&mut staging, 0.)
+                        .map_err(|e| e.to_string())?;
                 }
                 let mut receiver = Material::srgb(if studio == "catalog" {
                     [232; 3]

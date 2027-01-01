@@ -42,6 +42,7 @@ pub(super) fn assemble(
     } = resources;
     let mut rig = Rig::default();
     let mut maps = super::images::Maps::new(buffers, root);
+    maps.clip = motion.as_ref().map(|m| m.index);
     maps.reserve(surfaces.image_bytes)?;
     let mut surfaces = surfaces.entries;
     let default_surface = materials::Surface::default();
@@ -64,6 +65,9 @@ pub(super) fn assemble(
             budget.bytes(1, size_of::<MaterialVariant>() + variant.name().len())?;
             finishes.push(MaterialVariant::new(variant.name()));
         }
+    }
+    if let (Some(clip), Some(finishes)) = (&mut motion, &alternatives) {
+        clip.materials.variant_count = finishes.len();
     }
     while let Some((node, parent, parent_id)) = queue.pop_front() {
         if worlds[node.index()] != Mat4::ZERO {
@@ -190,6 +194,11 @@ pub(super) fn assemble(
                 materials::orient(&mut instance, rotation);
             }
             let id = out.push(instance);
+            if let Some(clip) = motion.as_mut() {
+                clip.bind_instance(id, node.index());
+                clip.materials
+                    .bind(out.instances.last().unwrap(), None, surface, binding.factor);
+            }
             if let Some(finishes) = alternatives.as_mut() {
                 for mapping in primitive.mappings() {
                     // A small source mapping can fan out to many scene nodes.
@@ -209,11 +218,16 @@ pub(super) fn assemble(
                     }
                     for &variant in mapping.variants() {
                         finishes[variant as usize].capture(&part);
+                        if let Some(clip) = motion.as_mut() {
+                            clip.materials.bind(
+                                &part,
+                                Some(variant as usize),
+                                finish,
+                                binding.factor,
+                            );
+                        }
                     }
                 }
-            }
-            if let Some(clip) = motion.as_mut() {
-                clip.bind_instance(id, node.index(), surface.rotation);
             }
         }
     }

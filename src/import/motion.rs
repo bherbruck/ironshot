@@ -6,6 +6,7 @@ use super::{
     deform::Deformation,
     rig::Rig,
     scene,
+    shader_motion::MaterialTracks,
 };
 use glam::{Mat4, Quat, Vec3, Vec4};
 use gltf::{
@@ -48,18 +49,19 @@ pub fn gltf_animated(bytes: &[u8], clip_index: usize) -> Result<(Scene, Motion),
     Ok((model.scene, model.motion.expect("clip selected")))
 }
 
-/// Node transforms, joint skinning and morph weights. Supports STEP,
+/// Material graphs, node transforms, joint skinning and morph weights. Supports STEP,
 /// LINEAR (shortest-arc SLERP for rotation) and CUBICSPLINE interpolation.
 /// Each [Motion] belongs to the returned scene and its clones. Stable IDs
 /// let callers reorder instances and add other parts without changing the clip.
 #[derive(Clone, Debug)]
 pub struct Motion {
+    pub(super) index: usize,
     duration: f32,
     pub(super) rig: Rig,
     tracks: Vec<Tracks>,
     order: Vec<Node>,
     bindings: HashMap<u32, usize>,
-    rotations: HashMap<u32, f32>,
+    pub(super) materials: MaterialTracks,
     deformations: HashMap<u32, Arc<Deformation>>,
 }
 
@@ -81,13 +83,23 @@ struct Tracks {
 impl Motion {
     pub(super) fn decode(
         document: &gltf::Document,
-        clip: gltf::Animation<'_>,
+        clip: Option<gltf::Animation<'_>>,
         buffers: &[Vec<u8>],
         budget: &mut Budget,
     ) -> Result<Self, ImportError> {
-        let mut duration = 0_f32;
         budget.bytes(document.nodes().len(), size_of::<Tracks>())?;
-        let mut tracks = vec![Tracks::default(); document.nodes().len()];
+        let mut motion = Self {
+            index: clip.as_ref().map_or(0, gltf::Animation::index),
+            duration: 0.,
+            rig: Rig::default(),
+            tracks: vec![Tracks::default(); document.nodes().len()],
+            order: Vec::new(),
+            bindings: HashMap::new(),
+            materials: MaterialTracks::default(),
+            deformations: HashMap::new(),
+        };
+        let Some(clip) = clip else { return Ok(motion) };
+        let tracks = &mut motion.tracks;
         let raw = &document.as_json().animations[clip.index()];
         budget.bytes(raw.samplers.len(), size_of::<Option<Arc<Curve>>>())?;
         let mut curves: Vec<Option<Arc<Curve>>> = vec![None; raw.samplers.len()];
@@ -142,18 +154,10 @@ impl Motion {
                     channel, buffers, rotation, targets, budget,
                 )?)),
             };
-            duration = duration.max(curve.times[curve.times.len() - 1]);
+            motion.duration = motion.duration.max(curve.times[curve.times.len() - 1]);
             *slot = Some(Arc::clone(curve));
         }
-        Ok(Self {
-            duration,
-            rig: Rig::default(),
-            tracks,
-            order: Vec::new(),
-            bindings: HashMap::new(),
-            rotations: HashMap::new(),
-            deformations: HashMap::new(),
-        })
+        Ok(motion)
     }
 
     pub(super) fn bind_node(&mut self, index: usize, parent: Option<usize>, local: Transform) {
@@ -164,11 +168,8 @@ impl Motion {
         });
     }
 
-    pub(super) fn bind_instance(&mut self, id: u32, node: usize, rotation: Option<f32>) {
+    pub(super) fn bind_instance(&mut self, id: u32, node: usize) {
         self.bindings.insert(id, node);
-        if let Some(angle) = rotation {
-            self.rotations.insert(id, angle);
-        }
     }
 
     pub(super) fn bind_deformation(&mut self, id: u32, deformation: Deformation) {
@@ -177,9 +178,9 @@ impl Motion {
         }
     }
 
-    /// Time of the last key in seconds. A one-key clip may have zero duration.
+    /// Duration in seconds, including any bound shader tracks.
     pub fn duration(&self) -> f32 {
-        self.duration
+        self.duration.max(self.materials.duration)
     }
 
     /// Stop animating imported lights before replacing or reordering them.
@@ -201,8 +202,9 @@ impl Motion {
     pub fn sampled_bounds(&self, scene: &Scene) -> Option<(Vec3, Vec3)> {
         let (mut lo, mut hi) = scene.bounds()?;
         let mut sample = scene.clone();
-        for i in 0..=32 {
-            self.pose(&mut sample, self.duration * (i as f32 / 32.));
+        let steps = if self.duration == 0. { 0 } else { 32 };
+        for i in 0..=steps {
+            let _ = self.try_pose_geometry(&mut sample, self.duration * (i as f32 / 32.));
             if let Some((a, b)) = sample.bounds() {
                 lo = lo.min(a);
                 hi = hi.max(b);
@@ -224,7 +226,13 @@ impl Motion {
     /// Like [Motion::pose], with explicit error reporting for a degenerate
     /// animated mesh. A subsequent valid pose reconstructs its bind geometry.
     pub fn try_pose(&self, scene: &mut Scene, seconds: f32) -> Result<(), ImportError> {
-        self.apply(scene, None, seconds)
+        self.apply(scene, None, seconds, true)
+    }
+
+    /// Pose geometry and lights only. This skips material bakes and brush
+    /// orientation, for example when preparing depth or motion vectors.
+    pub fn try_pose_geometry(&self, scene: &mut Scene, seconds: f32) -> Result<(), ImportError> {
+        self.apply(scene, None, seconds, false)
     }
 
     /// Return the camera at a given time without evaluating geometry. The
@@ -249,7 +257,7 @@ impl Motion {
         cameras: &mut [GltfCamera],
         seconds: f32,
     ) -> Result<(), ImportError> {
-        self.apply(scene, Some(cameras), seconds)
+        self.apply(scene, Some(cameras), seconds, true)
     }
 
     fn apply(
@@ -257,10 +265,12 @@ impl Motion {
         scene: &mut Scene,
         cameras: Option<&mut [GltfCamera]>,
         seconds: f32,
+        materials: bool,
     ) -> Result<(), ImportError> {
         let time = seconds.max(0.).min(self.duration);
         let world = self.worlds(time);
         self.rig.pose(&mut scene.lighting, cameras, &world)?;
+        let mut pose = materials.then(|| self.materials.pose(seconds.max(0.)));
         for part in &mut scene.instances {
             if let Some(&index) = self.bindings.get(&part.id) {
                 part.transform = world[index];
@@ -275,8 +285,8 @@ impl Motion {
                         return Err(error);
                     }
                 }
-                if let Some(&rotation) = self.rotations.get(&part.id) {
-                    super::materials::orient(part, rotation);
+                if let Some(pose) = pose.as_mut() {
+                    pose.apply(part)?;
                 }
             }
         }

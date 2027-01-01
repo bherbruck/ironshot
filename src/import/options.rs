@@ -167,22 +167,35 @@ impl GltfOptions {
             requested: index,
             available: document.scenes().len(),
         })?;
-        let clip = self
-            .clip
-            .map(|requested| {
-                document
-                    .animations()
-                    .nth(requested)
-                    .ok_or(ImportError::Clip {
-                        requested,
-                        available: document.animations().len(),
-                    })
-            })
-            .transpose()?;
+        let mut available = document.animations().len();
+        if available == 0
+            && surfaces
+                .entries
+                .iter()
+                .any(|s| s.shader.as_ref().is_some_and(|g| g.animation().is_some()))
+        {
+            available = 1;
+        }
+        if let Some(requested) = self.clip
+            && requested >= available
+        {
+            return Err(ImportError::Clip {
+                requested,
+                available,
+            });
+        }
         let buffers = buffers::resolve(&document, blob, external)?;
         let mut budget = Budget::default();
-        let motion = clip
-            .map(|clip| Motion::decode(&document, clip, &buffers, &mut budget))
+        let motion = self
+            .clip
+            .map(|index| {
+                Motion::decode(
+                    &document,
+                    document.animations().nth(index),
+                    &buffers,
+                    &mut budget,
+                )
+            })
             .transpose()?;
         scene::assemble(
             &document,

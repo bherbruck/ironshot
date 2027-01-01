@@ -237,3 +237,177 @@ test("choose another material, edit default Principled inputs and download the r
   assert.equal(result.materials[0].graph.outputs.metallic, 0.25);
   assert.deepEqual(result.materials[1].graph, doc.materials[0].graph);
 });
+
+const flux = {
+  name: "flux.glb",
+  bytes: new Uint8Array(readFileSync(new URL("../../examples/flux.glb", import.meta.url))),
+};
+
+test("Flux opens at playback time and edits only the selected mapping key", () => {
+  const { Shader, panel, $, pick, input, applied } = setup();
+  panel.getPlayback = () => ({ clip: 0, duration: 6, time: 1.25 });
+  panel.bind(flux);
+  panel.open();
+  assert.equal($("shaderMotion").open, true);
+  assert.equal($("shaderTime").valueAsNumber, 1.25);
+  pick("shaderNode", 1);
+  const source = Shader.read(flux.bytes);
+  const track = source.materials[0].graph.animation.tracks.find(
+    (t) => t.path === "nodes.1.location",
+  );
+  const target = track.keys.find(([t]) => t === 1.25);
+  assert.ok(Math.abs(input("Location X").valueAsNumber - target[1][0]) < 1e-6);
+  assert.equal($("shaderSocket").value, track.path);
+  input("Location X", -0.55);
+  $("shaderKeyAdd").onclick();
+  $("shaderDownload").onclick();
+  target[1][0] = -0.55;
+  const saved = Shader.read(applied[0].bytes);
+  assert.deepEqual(saved.json, source.json);
+  assert.deepEqual(saved.tail, source.tail);
+});
+
+test("editing an animated ramp updates its color key without changing its base stop", () => {
+  const { Shader, panel, $, pick, input, submit, applied } = setup();
+  panel.bind(flux);
+  panel.open();
+  pick("shaderTime", 0.1);
+  input("Stop 1 hex color", "#fc8200");
+  assert.equal($("shaderSocket").value, "nodes.4.stops.0");
+  submit();
+  const before = Shader.read(flux.bytes).materials[0].graph;
+  const after = Shader.read(applied[0].bytes).materials[0].graph;
+  assert.deepEqual(after.nodes, before.nodes);
+  const track = (graph) => graph.animation.tracks.find((t) => t.path === "nodes.4.stops.0");
+  const keys = track(after).keys;
+  assert.equal(keys.length, track(before).keys.length + 1);
+  const i = keys.findIndex(([t]) => t === 0.1);
+  assert.ok(keys[i - 1][0] < 0.1 && keys[i + 1][0] > 0.1);
+  assert.equal(Shader.hex(keys[i][1].slice(1)), "#fc8200");
+});
+
+test("key a static shader, interpolate, delete, undo and reset", () => {
+  const { Shader, panel, $, pick, input, submit, applied } = setup();
+  let live = { clip: null, duration: 8, time: 0 };
+  panel.getPlayback = () => live;
+  const seeks = [];
+  panel.onSeek = (time, clip) => {
+    seeks.push([time, clip]);
+    live.time = Math.round(time * 24) / 24;
+    panel.syncTime();
+  };
+  panel.bind(sample);
+  panel.open();
+  pick("shaderNode", 2);
+  pick("shaderSocket", "nodes.2.scale");
+  $("shaderKeyAdd").onclick();
+  pick("shaderTime", 2);
+  input("Scale", 21);
+  pick("shaderTime", 1);
+  assert.equal(input("Scale").valueAsNumber, 15);
+  pick("shaderInterpolation", "STEP");
+  assert.equal(input("Scale").valueAsNumber, 9);
+  pick("shaderTime", 1.11);
+  panel.syncTime();
+  assert.equal($("shaderTime").valueAsNumber, 1.11);
+  assert.deepEqual(seeks.at(-1), [1.11, 0]);
+  live.time = 2;
+  panel.syncTime();
+  assert.equal(input("Scale").valueAsNumber, 21);
+  submit();
+  const graph = (model) => Shader.read(model.bytes).materials[0].graph;
+  assert.equal(
+    JSON.stringify(graph(applied[0]).animation),
+    JSON.stringify({
+      clip: 0,
+      duration: 8,
+      tracks: [
+        {
+          path: "nodes.2.scale",
+          keys: [
+            [0, 9],
+            [2, 21],
+          ],
+          interpolation: "STEP",
+        },
+      ],
+    }),
+  );
+  panel.open();
+  $("shaderKeyRemove").onclick();
+  pick("shaderKeys", "0");
+  $("shaderKeyRemove").onclick();
+  submit();
+  assert.equal(graph(applied[1]).animation, undefined);
+  assert.equal(graph(applied[1]).nodes[2].scale, 9);
+  panel.open();
+  $("shaderUndo").onclick();
+  assert.equal(applied[2].bytes, applied[0].bytes);
+  panel.open();
+  $("shaderReset").onclick();
+  assert.equal(applied[3].bytes, bytes);
+});
+
+test("component tracks preserve base vectors and merge equivalent f32 timestamps", () => {
+  const { Shader, panel, $, pick, input, submit, applied } = setup();
+  const doc = Shader.read(bytes);
+  const graph = doc.materials[0].graph;
+  const start = Math.fround(0.1);
+  graph.animation = {
+    clip: 2,
+    duration: 3,
+    tracks: [
+      {
+        path: "nodes.1.location.0",
+        keys: [
+          [start, 1],
+          [2, 3],
+        ],
+      },
+      {
+        path: "nodes.1.location.2",
+        keys: [
+          [0, 3],
+          [2, 1],
+        ],
+      },
+    ],
+  };
+  panel.getPlayback = () => ({ clip: 0, duration: 8, time: 1 });
+  panel.onSeek = () => assert.fail("wrong clip");
+  panel.bind({ ...sample, bytes: Shader.write(doc) });
+  panel.open();
+  assert.equal($("shaderTime").valueAsNumber, 0);
+  pick("shaderNode", 1);
+  pick("shaderTime", 0.1);
+  input("Location X", 4);
+  input("Location Y", 5);
+  assert.equal($("shaderSocket").value, "nodes.1.location.1");
+  $("shaderKeyAdd").onclick();
+  submit();
+  const edited = Shader.read(applied[0].bytes).materials[0].graph;
+  assert.deepEqual([...edited.nodes[1].location], [0, 5, 0]);
+  const tracks = edited.animation.tracks;
+  assert.equal(edited.animation.clip, 2);
+  assert.equal(tracks[0].keys.length, 2);
+  assert.deepEqual([...tracks[0].keys[0]], [start, 4]);
+  assert.equal(tracks[2].path, "nodes.1.location.1");
+  assert.deepEqual([...tracks[2].keys[0]], [0.1, 5]);
+});
+
+test("default output sockets are materialized before they receive a track", () => {
+  const { Shader, panel, $, pick, input, submit, applied } = setup();
+  const doc = Shader.read(bytes);
+  delete doc.materials[0].graph.outputs;
+  panel.bind({ ...sample, bytes: Shader.write(doc) });
+  panel.open();
+  pick("shaderNode", -1);
+  pick("shaderSocket", "outputs.emission");
+  $("shaderKeyAdd").onclick();
+  pick("shaderTime", 4);
+  input("Emission B", 12);
+  submit();
+  const graph = Shader.read(applied[0].bytes).materials[0].graph;
+  assert.deepEqual([...graph.outputs.emission], [0, 0, 0]);
+  assert.deepEqual([...graph.animation.tracks[0].keys[1][1]], [0, 0, 12]);
+});

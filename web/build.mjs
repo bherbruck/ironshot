@@ -123,6 +123,7 @@ const html = template
   )
   .replace("__COUPLING__", () => plain.header.toString("base64"))
   .replace("__PATINA__", () => readFileSync(join(root, "examples/patina.glb")).toString("base64"))
+  .replace("__FLUX__", () => readFileSync(join(root, "examples/flux.glb")).toString("base64"))
   .replace("__COATED__", () => coated.header.toString("base64"))
   .replace("__ASSEMBLY__", () => plain.data.toString("base64"))
   .replace("__LICENSE__", () => notices(root));

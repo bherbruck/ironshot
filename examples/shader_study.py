@@ -3,6 +3,7 @@
 blender -b -t 6 --python examples/shader_study.py -- --output study.blend --preview study.png
 blender -b study.blend --python scripts/export_shader.py -- --output study.glb --material Patina --size 512
 
+Pass --animate to both commands to export a looping enamel cycle.
 The dial face has a planar UV map with its own texture space. All other surfaces
 use constant materials. The studio uses area lights for the Blender still.
 """
@@ -27,7 +28,54 @@ def alloy(name, color, metal, rough):
     return material
 
 
-def patina():
+def animate_enamel(mapping, stops):
+    """Orbit the noise volume while cycling through six mineral palettes."""
+    # Pigments run from dark inclusions to pale highlights. The narrow
+    # fifth stop supplies the contrasting flecks of metal.
+    turquoise = [tuple(stop.color[:3]) for stop in stops]
+    lapis = [
+        (0.003, 0.007, 0.035), (0.009, 0.042, 0.214), (0.021, 0.118, 0.418),
+        (0.058, 0.213, 0.516), (0.88, 0.56, 0.135), (0.17, 0.44, 0.68), (0.38, 0.66, 0.79),
+    ]
+    amethyst = [
+        (0.018, 0.005, 0.032), (0.113, 0.023, 0.193), (0.263, 0.07, 0.352),
+        (0.33, 0.108, 0.41), (0.89, 0.52, 0.41), (0.463, 0.24, 0.54), (0.71, 0.57, 0.8),
+    ]
+    garnet = [
+        (0.025, 0.002, 0.007), (0.202, 0.009, 0.031), (0.428, 0.036, 0.049),
+        (0.52, 0.067, 0.05), (0.92, 0.61, 0.19), (0.66, 0.19, 0.10), (0.92, 0.39, 0.23),
+    ]
+    amber = [
+        (0.044, 0.009, 0.002), (0.28, 0.07, 0.008), (0.59, 0.244, 0.016),
+        (0.68, 0.33, 0.039), (1.0, 0.86, 0.48), (0.72, 0.43, 0.088), (0.9, 0.68, 0.23),
+    ]
+    jade = [
+        (0.003, 0.015, 0.011), (0.014, 0.121, 0.047), (0.081, 0.298, 0.084),
+        (0.117, 0.34, 0.089), (0.84, 0.61, 0.14), (0.241, 0.444, 0.122), (0.57, 0.68, 0.29),
+    ]
+    palettes = [turquoise, lapis, amethyst, garnet, amber, jade, turquoise]
+    location = mapping.inputs["Location"]
+    for i, palette in enumerate(palettes):
+        frame = i * 24
+        angle = (i % 6) * tau / 6
+        location.default_value = (0.13 * sin(angle), 0.32 * (1 - cos(angle)), 0.18 * sin(angle))
+        location.keyframe_insert(data_path="default_value", frame=frame)
+        for stop, pigment in zip(stops, palette, strict=True):
+            stop.color = (*pigment, 1)
+            stop.keyframe_insert(data_path="color", frame=frame)
+
+    # Match both position and velocity through the seam. Cycles modifiers
+    # make Blender compute Bézier handles from the adjacent loop as well.
+    action = mapping.id_data.animation_data.action
+    action.name = "Mineral cycle"
+    for curve in action.fcurves:
+        curve.modifiers.new("CYCLES")
+        for point in curve.keyframe_points:
+            point.interpolation = "BEZIER"
+            point.handle_left_type = point.handle_right_type = "AUTO_CLAMPED"
+
+
+def patina(animate=False):
     material = alloy("Patina", (0.025, 0.24, 0.26), 0.58, 0.39)
     graph = material.node_tree
     shader = graph.nodes.get("Principled BSDF")
@@ -78,6 +126,8 @@ def patina():
     link(noise.outputs["Fac"], spread.inputs[0])
     link(spread.outputs[0], offset.inputs[0])
     link(offset.outputs[0], shader.inputs["Roughness"])
+    if animate:
+        animate_enamel(mapping, stops)
     return material
 
 
@@ -129,7 +179,7 @@ def lathe(parent, name, surface, profile, segments=128, flutes=0):
     return obj
 
 
-def disk(parent):
+def disk(parent, surface):
     # A convex face with a slight crown. Projecting from above keeps the
     # noise continuous across the rotation axis and the full circumference.
     vertices = [(0, 0, 1.255)]
@@ -159,7 +209,7 @@ def disk(parent):
         uv.extend([(u0, 0), (u1, 0), (u1, 0.025), (u0, 0.025)])
     faces.append(tuple(reversed(range(rim + 128, rim + 256))))
     uv.extend((0.94 + x * 0.04, 0.94 - y * 0.04) for x, y, _ in reversed(vertices[rim + 128:]))
-    obj = part(parent, "Dial", patina(), vertices, faces, uv)
+    obj = part(parent, "Dial", surface, vertices, faces, uv)
     for poly in obj.data.polygons:
         poly.use_smooth = True
     obj.data.set_sharp_from_angle(angle=radians(36))
@@ -179,7 +229,7 @@ def index_marks(parent, color):
     part(parent, "Minute track", color, vertices, faces)
 
 
-def build_dial(parent):
+def build_dial(parent, animate=False):
     carbon = alloy("Graphite", (0.032, 0.045, 0.058), 0.64, 0.32)
     rubber = alloy("Seal", (0.008, 0.011, 0.016), 0.05, 0.53)
     brass = alloy("Rose brass", (0.92, 0.461, 0.234), 0.90, 0.24)
@@ -210,7 +260,7 @@ def build_dial(parent):
     ring("Inlay seat", brass, [(1.434, 1.082), (1.434, 1.17), (1.398, 1.206),
                                (1.377, 1.206), (1.377, 1.082)])
     ring("Spindle", rubber, [(1.596, 0.451), (1.596, 1.13), (0.025, 1.13), (0.025, 0.451)])
-    disk(parent)
+    disk(parent, patina(animate))
 
     # A flush dark medallion and three diagonal inlaid bars at the spindle.
     ring("Medallion", carbon, [(0.407, 1.238), (0.407, 1.257), (0.381, 1.276),
@@ -261,6 +311,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--preview", type=Path)
+    parser.add_argument("--animate", action="store_true",
+                        help="animate the noise coordinates and six enamel palettes")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     if args.output.suffix.lower() != ".blend":
         parser.error("--output should end in .blend")
@@ -274,7 +326,7 @@ def main():
     scene.frame_start, scene.frame_end = 0, 144
     scene.render.fps = 24
     root = add("Controller", None)
-    build_dial(root)
+    build_dial(root, animate=args.animate)
     for frame, angle in [(0, -120), (144, -480)]:
         root.rotation_euler.z = radians(angle)
         root.keyframe_insert(data_path="rotation_euler", index=2, frame=frame)

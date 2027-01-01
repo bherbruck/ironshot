@@ -36,10 +36,22 @@
     project.sample = model.sample;
     // Stage the new player before retiring the old one so invalid graphs
     // cannot replace the current model, camera or lighting.
-    const ready = prepareProject(project);
+    const ready = prepareProject(project, true);
     activateProject(project, ready, true);
     queueDraw();
+  }, () => {
+    const duration = engine.clip_duration() ?? timeline.clock.seconds(timeline.length);
+    return { clip: engine.clip_index() ?? null, duration, time: timeline.phase() * duration };
+  }, (time, index) => {
+    if (sourceTimeline || sourceFilm || (engine.clip_index() ?? 0) !== (index ?? 0)) return;
+    if (timeline.duration === null) timeline.seek(Math.round(time * timeline.fps));
+    else timeline.seekSeconds(time);
+    cameraDraft = false;
+    toggle(false);
   });
+  $("shaderEdit").addEventListener("click", () => {
+    if (timeline.playing) toggle(false);
+  }, true);
   let localModel = null;
   let localHdr = null;
   let sourceFilm = null;
@@ -566,7 +578,10 @@
       editor.show(index, timeline.speed, timeline.playing);
       return;
     }
-    if (frame === undefined) syncKeyActions(index);
+    if (frame === undefined) {
+      syncKeyActions(index);
+      materials.syncTime();
+    }
     if (timeline.duration !== null && document.activeElement !== elapsed) {
       elapsed.value = timeline.seconds(timeline.playing ? index : frame).toFixed(3);
     }
@@ -748,6 +763,7 @@
       ["coupling", "F6 coupling"],
       ["coated", "F6 thin film"],
       ["patina", "Patina dial"],
+      ["flux", "Flux · animated enamel"],
     ]) {
       scene.querySelector(`[value="${key}"]`)?.remove();
       scene.add(new Option(label, model?.sample === key ? "local" : key));
@@ -755,7 +771,9 @@
     if (model && !model.sample) scene.add(new Option(model.name, "local"));
   }
   function openExample(sample) {
-    const binary = sample === "patina"
+    const binary = sample === "flux"
+      ? atob("__FLUX__")
+      : sample === "patina"
       ? atob("__PATINA__")
       : atob(sample === "coated" ? "__COATED__" : "__COUPLING__") + atob("__ASSEMBLY__");
     const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
@@ -906,7 +924,7 @@
   }
   // Stage all fallible imports in a separate player. A corrupt asset or a
   // missing clip cannot replace the current model or its camera keys.
-  function prepareProject({ state, model, hdr }) {
+  function prepareProject({ state, model, hdr }, shaderEdit = false) {
     const player = new wasm_bindgen.Player(state.scene === "local" ? "bearing" : state.scene);
     try {
       if (
@@ -926,6 +944,16 @@
         );
       else if (state.model) player.open(state.model, model, state.gltfScene ?? undefined);
       if (state.gltfCamera != null) player.select_camera(state.gltfCamera);
+      // Adding the first shader key to a static asset creates a clip.
+      // Removing the last one restores the static turntable timeline.
+      if (shaderEdit && !state.film && (state.clip !== null) !== Boolean(player.clip_count())) {
+        state.clip = player.clip_index() ?? null;
+        state.clipDuration = player.clip_duration();
+        const target = sceneTimeline(state.scene, state.clipDuration);
+        state.frame = Math.min(state.frame, target.maxFrame);
+        state.seconds = target.duration === null ? null : target.seconds(state.frame);
+        state.track.lastFrame = target.maxFrame;
+      }
       if ((state.clip !== null) !== Boolean(player.clip_count()))
         throw Error("Missing or unexpected animation clip.");
       if (state.clip !== null) {
@@ -1719,7 +1747,7 @@
     scene.onchange = () => {
       importId++;
       try {
-        if (["coupling", "coated", "patina"].includes(scene.value)) return openExample(scene.value);
+        if (["coupling", "coated", "patina", "flux"].includes(scene.value)) return openExample(scene.value);
         if (scene.value === "local") {
           engine.open(localModel.name, localModel.bytes, localModel.sceneIndex);
           if (localModel.sample) engine.select_camera(0);
@@ -1815,7 +1843,7 @@
       }
     } else disableGpu();
     backend.disabled = false;
-    if (["#coupling", "#coated", "#patina"].includes(location.hash)) openExample(location.hash.slice(1));
+    if (["#coupling", "#coated", "#patina", "#flux"].includes(location.hash)) openExample(location.hash.slice(1));
     draw();
     if (["#titles", "#motion", "#shutter", "#retime"].includes(location.hash)) await openStudy(location.hash.slice(1));
     loading.hidden = true;

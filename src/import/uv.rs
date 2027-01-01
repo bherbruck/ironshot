@@ -22,6 +22,7 @@ pub(super) use atlas::Layout;
 pub(super) struct SourceMaps {
     pub maps: Option<Arc<TextureSet>>,
     pub channels: Channels,
+    pub animated_uv: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -134,10 +135,16 @@ impl Sources {
     }
 
     fn channels(&self) -> impl Iterator<Item = u32> {
-        self.iter().flat_map(|s| s.channels.indices())
+        self.iter()
+            .flat_map(|s| s.channels.indices().chain(s.animated_uv.then_some(0)))
     }
 
     pub fn primary(&self) -> u32 {
+        // A shader map can appear after frame zero. Keep its native
+        // coordinates so subsequent poses can replace the whole map set.
+        if self.iter().any(|s| s.animated_uv) {
+            return 0;
+        }
         // Without explicit tangents, derivatives of the normal map channel
         // determine its tangent space. Prefer the default finish's basis.
         self.iter()
@@ -152,7 +159,7 @@ pub(super) struct Binding {
     pub layout: Option<Layout>,
     mesh: Arc<Mesh>,
     sources: Sources,
-    factor: Vec4,
+    pub factor: Vec4,
 }
 
 impl Binding {
@@ -240,6 +247,11 @@ pub(super) fn resolve(
             factor,
             layout: None,
         });
+    }
+    if sources.iter().any(|s| s.animated_uv) {
+        return Err(Invalid(
+            "animated glTF shader maps require UV0 without a face atlas; use uniform vertex colors and compatible variant UVs",
+        ));
     }
     let layout = atlas::bake(
         &mesh,
