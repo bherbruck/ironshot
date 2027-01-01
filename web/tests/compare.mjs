@@ -27,6 +27,7 @@ try {
   for (const scene of [
     "bearing",
     "focus",
+    "lens",
     "coupling",
     "patina",
     "flux",
@@ -56,7 +57,7 @@ try {
     const cpuReference = ["volume", "rings", "coated"].includes(scene);
     await page.click(`button[data-id="${scene}"]`);
     await page.waitForSelector(
-      `#native[src="${scene}-${scene === "focus" ? "query" : study ? "frame" + study.initial : flux ? "frame72-native" : sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
+      `#native[src="${scene}-${scene === "focus" || scene === "lens" ? "query" : study ? "frame" + study.initial : flux ? "frame72-native" : sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
     );
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
     if (scene === "focus") {
@@ -66,6 +67,13 @@ try {
       assert.equal(await page.textContent("#settings"), "1280 × 720 with 256");
       assert.equal(await page.textContent("#depth"), "eight");
       assert.match(await page.textContent("#note"), /frame 19/);
+    } else if (scene === "lens") {
+      assert.equal(await page.getAttribute("nav a", "href"), "../#lens");
+      assert.equal(await page.getAttribute("#motionStudy", "href"), "lens.mp4");
+      assert.deepEqual(keys, ["query","gpu","cpu","off"]);
+      assert.equal(await page.textContent("#settings"), "960 × 540 with 64");
+      assert.match(await page.getAttribute("#guide", "href"), /\/docs\/compare\/lens\.md$/);
+      assert.match(await page.textContent("#note"), /Shadow Caustics/);
     } else if (study) {
       assert.deepEqual(keys, study.frames.map((frame) => "frame" + frame));
       assert.match(await page.getAttribute("#guide", "href"), /\/docs\/compare\/tracking\.md$/);
