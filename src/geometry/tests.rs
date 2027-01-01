@@ -30,7 +30,13 @@ fn closed(mesh: &Mesh) {
         }
     }
     for &(a, b) in edges.keys() {
-        assert_eq!(edges.get(&(b, a)), Some(&1));
+        assert_eq!(
+            edges.get(&(b, a)),
+            Some(&1),
+            "edge {:?} {:?}",
+            a.map(f32::from_bits),
+            b.map(f32::from_bits)
+        );
     }
 }
 
@@ -156,4 +162,205 @@ fn stadium_and_circle_skip_duplicate_vertices() {
         assert_eq!(outline.len(), count);
         closed(&extrude(&outline, 0.2).unwrap());
     }
+}
+
+fn volume(mesh: &Mesh) -> f64 {
+    mesh.indices()
+        .iter()
+        .map(|tri| {
+            let [a, b, c] = tri.map(|i| mesh.positions()[i as usize].as_dvec3());
+            a.dot(b.cross(c)) / 6.
+        })
+        .sum()
+}
+
+fn square(center: Vec2, radius: f32) -> [Vec2; 4] {
+    [Vec2::ONE, vec2(-1., 1.), -Vec2::ONE, vec2(1., -1.)].map(|v| center + radius * v)
+}
+
+#[test]
+fn notched_caps_follow_the_boundary_in_arbitrary_planes() {
+    // The centroid of this U lies in empty space.
+    let mut path = [
+        Vec2::ZERO,
+        vec2(5., 0.),
+        vec2(5., 4.),
+        vec2(4., 4.),
+        vec2(4., 1.),
+        Vec2::ONE,
+        vec2(1., 4.),
+        vec2(0., 4.),
+    ];
+    let pose = glam::Quat::from_scaled_axis(vec3(0.4, 1.2, -0.4));
+    let a = path.map(|p| pose * p.extend(0.));
+    let b = path.map(|p| pose * p.extend(3.));
+    let settings = LoftOptions {
+        cap: true,
+        ..Default::default()
+    };
+    let loft = loft_with(&[&a, &b], settings).unwrap();
+    closed(&loft);
+    assert!((volume(&loft) - 33.).abs() < 1e-4);
+    let mut warped = b;
+    warped[2] += pose * Vec3::Z * 0.2;
+    assert!(loft_with(&[&a, &warped], settings).is_err());
+    path.reverse();
+    let swept = sweep(&path, &[Vec3::ZERO, pose * Vec3::Z * 3.]).unwrap();
+    closed(&swept);
+    assert!((volume(&swept) - 33.).abs() < 1e-4);
+}
+
+#[test]
+fn multiple_bores_and_collinear_vertices_are_welded() {
+    let mut outer = vec![
+        vec2(-4., -4.),
+        vec2(0., -4.),
+        vec2(4., -4.),
+        vec2(4., 4.),
+        vec2(-4., 4.),
+    ];
+    outer.reverse();
+    outer.push(outer[0]);
+    let a = square(vec2(2., 0.), 1.);
+    let b = square(vec2(-2., 0.), 0.5);
+    let mesh = extrude_with_holes(&outer, &[&a, &b], 3.).unwrap();
+    closed(&mesh);
+    assert!((volume(&mesh) - 177.).abs() < 1e-8);
+    assert_eq!(mesh.positions().len(), 26);
+    assert_eq!(mesh.indices().len(), 56);
+    let mut zigzag = [Vec2::ZERO, Vec2::X, Vec2::ONE, vec2(0.4, 0.5), Vec2::Y];
+    for _ in 0..2 {
+        let m = extrude_with_holes(&outer, &[&zigzag], 2.).unwrap();
+        closed(&m);
+        assert!((volume(&m) - 126.5).abs() < 1e-6);
+        zigzag.reverse();
+    }
+}
+
+#[test]
+fn invalid_boundary_arrangements_are_rejected() {
+    let outer = square(Vec2::ZERO, 4.);
+    let inner = square(Vec2::ZERO, 1.);
+    for (x, w) in [
+        (0., 0.5),
+        (1.5, 1.),
+        (2., 1.),
+        (3., 1.),
+        (3.75, 1.),
+        (6., 1.),
+    ] {
+        let other = square(vec2(x, 0.), w);
+        assert!(
+            extrude_with_holes(&outer, &[&inner, &other], 1.).is_err(),
+            "{other:?}"
+        );
+    }
+    let touching = [vec2(-4., 0.), vec2(-2., -1.), vec2(-2., 1.)];
+    assert!(extrude_with_holes(&outer, &[&touching], 1.).is_err());
+    let crossing = [Vec2::ZERO, vec2(2., 2.), Vec2::Y, vec2(3., 0.)];
+    assert!(extrude(&crossing, 1.).is_err());
+    assert!(extrude(&[Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::X], 1.).is_err());
+}
+
+#[test]
+fn beveled_cutouts_have_uvs_labels_and_no_cracks() {
+    let outline = rounded_rectangle(6., 4., 0.5, 8).unwrap();
+    let bore = rounded_rectangle(2., 2., 1., 10).unwrap();
+    for bevel_segments in [1, 2, 6, 16] {
+        for hole_bevel in [None, Some(0.), Some(0.15)] {
+            let opts = ExtrudeOptions {
+                depth: 1.,
+                bevel: 0.25,
+                bevel_segments,
+                hole_bevel,
+                centered: false,
+                ..Default::default()
+            };
+            let part = extrude_polygon(&outline, &[&bore], opts).unwrap();
+            closed(&part);
+            assert!(volume(&part) > 19. && volume(&part) < 21.);
+            assert_eq!(part.bounds().0.z, 0.);
+            assert_eq!(part.bounds().1.z, 1.);
+            assert!(part.uvs().is_some());
+            assert_eq!(part.face(0), 0);
+            assert_eq!(
+                part.face(part.indices().len() - 1) as usize,
+                1 + outline.len() + bore.len()
+            );
+        }
+    }
+    let options = ExtrudeOptions {
+        bevel: 0.3,
+        ..Default::default()
+    };
+    let close = square(vec2(2.3, 0.), 0.35);
+    assert!(extrude_polygon(&outline, &[&close], options).is_err());
+    assert!(extrude_polygon(&square(Vec2::ZERO, 0.2), &[], options).is_err());
+    assert!(
+        extrude_polygon(
+            &outline,
+            &[],
+            ExtrudeOptions {
+                bevel: 0.51,
+                ..options
+            }
+        )
+        .is_err()
+    );
+    let sharp = extrude_polygon(
+        &square(Vec2::ZERO, 1.),
+        &[],
+        ExtrudeOptions {
+            bevel: 0.25,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A 2×2 core of height 0.5 plus two square frustums of height 0.25.
+    assert!((volume(&sharp) - (2. + (4. + 3. + 2.25) / 6.)).abs() < 1e-6);
+}
+
+#[test]
+fn mesh_bevel_handles_rims_corners_and_reflex_edges() {
+    let bracket = extrude(
+        &[
+            Vec2::ZERO,
+            vec2(3., 0.),
+            vec2(3., 1.),
+            Vec2::ONE,
+            vec2(1., 3.),
+            vec2(0., 3.),
+        ],
+        1.,
+    )
+    .unwrap();
+    for mesh in [
+        cuboid(Vec3::ONE).unwrap().with_faces(vec![17; 12]).unwrap(),
+        cylinder(1., 1., 32).unwrap(),
+        bracket,
+    ] {
+        for segments in [1, 4] {
+            let options = BevelOptions {
+                width: 0.05,
+                segments,
+                ..Default::default()
+            };
+            let result = bevel(&mesh, options).unwrap();
+            closed(&result);
+            assert!(volume(&result) > 0.95 * volume(&mesh) && volume(&result) < volume(&mesh));
+            if mesh.indices().len() == 12 {
+                assert_eq!(result.face(0), 17);
+                if segments == 1 {
+                    assert_eq!(result.indices().len(), 44);
+                }
+            }
+        }
+    }
+    let open = Mesh::new(vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![[0, 1, 2]]).unwrap();
+    assert!(bevel(&open, BevelOptions::default()).is_err());
+    let oversized = BevelOptions {
+        width: 0.6,
+        ..Default::default()
+    };
+    assert!(bevel(&cuboid(Vec3::ONE).unwrap(), oversized).is_err());
 }

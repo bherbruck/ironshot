@@ -20,6 +20,15 @@ render model.obj --frames 4 -o turntable.gif
 file "$tmp/turntable.gif" | grep -F 'GIF image data' | grep -F '128 x 72'
 render --trace 4 --studio strip --denoise --transparent -o plate.exr
 test -s "$tmp/plate.exr"
+render --frames 3 --exr-sequence -o passes
+test "$(find "$tmp/passes" -name '*.exr' | wc -l)" -eq 3
+render --frames 3 --qa-report frames.jsonl -o frames
+test "$(wc -l < "$tmp/frames.jsonl")" -eq 4
+inspect() {
+    docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" "$@"
+}
+inspect measure test.png test.png --max-mae 0 | grep -F '"pass":true'
+inspect qa frames --loop | grep -F '"pass":true'
 render --frames 3 --hevc -o test.mp4
 docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ffprobe "$image" \
     -v error -select_streams v:0 -show_entries stream=codec_name,nb_frames \

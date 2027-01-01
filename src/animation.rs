@@ -19,6 +19,7 @@ pub mod rig;
 #[cfg(test)]
 mod tests;
 mod time;
+pub mod viseme;
 
 pub use ease::{Ease, Handle};
 pub use path::{MotionPath, Tangents};

@@ -7,6 +7,8 @@ class Timeline {
   #anchor = 0;
   #start = null;
   #last = 0;
+  #duration = null;
+  loop = true;
 
   constructor(length, fps) {
     if (!Number.isSafeInteger(length) || length < 1) {
@@ -19,10 +21,43 @@ class Timeline {
     this.#fps = fps;
   }
 
+  // Authored time is continuous. Keep the terminal pose available for
+  // scrubbing, separate from the half-open interval used for loop exports.
+  static clip(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) throw RangeError("Invalid animation duration");
+    const frames = Math.max(1, Math.ceil(seconds * 24 - 1e-5));
+    const timeline = new Timeline(frames, 24);
+    timeline.#duration = seconds;
+    return timeline;
+  }
+
+  get duration() {
+    return this.#duration;
+  }
+  get maxFrame() {
+    if (this.#duration === null) return this.#length - 1;
+    return this.#duration === 0 ? 0 : this.#length;
+  }
+  seconds(frame) {
+    const value = (frame ?? this.#position) / this.#fps;
+    return this.#duration === null ? value : Math.min(value, this.#duration);
+  }
+  phase(frame) {
+    if (this.#duration === null) return (frame ?? this.frame) / this.#length;
+    return this.#duration === 0 ? 0 : this.seconds(frame) / this.#duration;
+  }
+  seekSeconds(seconds) {
+    if (this.#duration === null || !Number.isFinite(seconds)) throw RangeError("Invalid clip time");
+    this.#position = this.#anchor = Math.max(0, Math.min(seconds, this.#duration)) * this.#fps;
+    if (this.playing) this.#start = this.#last;
+  }
+
   get length() {
     return this.#length;
   }
   get frame() {
+    if (this.#duration !== null && this.#position >= this.#duration * this.#fps)
+      return this.maxFrame;
     return Math.floor(this.#position);
   }
   get playing() {
@@ -36,7 +71,8 @@ class Timeline {
   }
 
   play(nowMs) {
-    if (this.playing) return;
+    if (this.playing || !this.maxFrame) return;
+    if (this.#duration !== null && this.frame === this.maxFrame) this.seek(0);
     this.#start = this.#last = nowMs;
     this.#anchor = this.#position;
   }
@@ -48,6 +84,10 @@ class Timeline {
 
   seek(frame) {
     if (!Number.isSafeInteger(frame)) throw new RangeError("Expected an integer frame");
+    if (this.#duration !== null) {
+      if (frame < 0 || frame === this.maxFrame) return this.seekSeconds(this.#duration);
+      if (frame > this.maxFrame) frame = 0;
+    }
     this.#position = this.#anchor = this.#wrap(frame);
     if (this.playing) this.#start = this.#last;
   }
@@ -72,14 +112,21 @@ class Timeline {
     const position = this.#anchor + (nowMs - this.#start) * rate;
     const nearest = Math.round(position);
     const epsilon = 4 * Number.EPSILON * Math.max(1, Math.abs(nowMs * rate), Math.abs(position));
+    if (!this.loop && this.#duration !== null && position >= this.#duration * this.#fps) {
+      this.pause();
+      this.seekSeconds(this.#duration);
+      return true;
+    }
     this.#position = this.#wrap(Math.abs(position - nearest) <= epsilon ? nearest : position);
     return this.frame !== previous;
   }
 
   #wrap(position) {
-    const remainder = position % this.#length;
+    const period = this.#duration === null ? this.#length : this.#duration * this.#fps;
+    if (!period) return 0;
+    const remainder = position % period;
     if (remainder === 0) return 0;
-    return remainder < 0 ? remainder + this.#length : remainder;
+    return remainder < 0 ? remainder + period : remainder;
   }
 }
 
@@ -130,7 +177,7 @@ function outputSize(width, height, edge) {
 // A step of two halves the output frame rate while preserving the loop period.
 function animationPlan(timeline, step) {
   const fps = (timeline.fps * timeline.speed) / step;
-  const frames = timeline.length / step;
+  const frames = Math.ceil(timeline.length / step);
   if (!Number.isInteger(frames) || frames < 1 || !Number.isInteger(fps) || fps < 1 || fps > 50) {
     throw new RangeError("Unsupported animation frame step or speed");
   }

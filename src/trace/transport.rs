@@ -1,6 +1,7 @@
 //! The analytic cards contribute radiance on secondary paths. They are
 //! nonblocking photographic lights, independent of the camera backdrop.
-//! Combine direct light and BSDF samples with the power heuristic.
+//! Combine explicit light samples with BSDF and phase-function samples
+//! using the power heuristic.
 
 use super::{
     PreparedScene,
@@ -28,6 +29,32 @@ struct Surface {
     // The relative index is present only for the dielectric lobe.
     eta: Option<f32>,
     diffuse_exit: bool,
+}
+
+/// Explicit samples of finite lights are available at both surfaces
+/// and volume collisions. The latter have no surface cosine or horizon.
+enum Vertex<'a> {
+    Surface(&'a Surface),
+    Volume { position: Vec3, forward: Vec3 },
+}
+
+impl Vertex<'_> {
+    fn accepts(&self, dir: Vec3) -> bool {
+        match self {
+            Self::Surface(s) => s.normal.dot(dir) > 0.0 && s.geometric.dot(dir) > 0.0,
+            Self::Volume { .. } => true,
+        }
+    }
+
+    fn response(&self, dir: Vec3, media: &Media) -> (Vec3, f32) {
+        match self {
+            Self::Surface(s) => s.response(dir),
+            Self::Volume { forward, .. } => {
+                let pdf = media.phase_pdf(forward.dot(dir));
+                (Vec3::splat(pdf), pdf)
+            }
+        }
+    }
 }
 
 impl Surface {
@@ -104,36 +131,43 @@ impl PreparedScene<'_> {
 
     fn direct(
         &self,
-        surface: &Surface,
+        vertex: Vertex<'_>,
         sample: Sample,
         dimension: usize,
         terminal: bool,
         media: &Media,
     ) -> Vec3 {
         let lights = &self.scene.lighting;
+        let origin = match &vertex {
+            Vertex::Surface(s) => s.origin,
+            Vertex::Volume { position, .. } => *position,
+        };
         let incident = |dir: Vec3, max: f32, radiance: Vec3, proposal: Option<f32>| {
-            if surface.normal.dot(dir) <= 0.0
-                || surface.geometric.dot(dir) <= 0.0
+            if !vertex.accepts(dir)
                 || self
                     .bvh
-                    .intersect(&Ray::new(surface.origin, dir), 0.0, max, true)
+                    .intersect(&Ray::new(origin, dir), 0.0, max, true)
                     .is_some()
             {
                 return Vec3::ZERO;
             }
             // Directional sources have no competing BSDF sample.
-            if proposal.is_none() && surface.eta.is_none() && !surface.diffuse_exit {
+            if proposal.is_none()
+                && let Vertex::Surface(surface) = &vertex
+                && surface.eta.is_none()
+                && !surface.diffuse_exit
+            {
                 let n = surface.normal;
                 return surface.material.brdf(n, surface.view, dir) * radiance * n.dot(dir);
             }
-            let (transfer, bsdf_pdf) = surface.response(dir);
+            let (transfer, path_pdf) = vertex.response(dir, media);
             let factor = match proposal {
                 None => 1.0,
                 Some(pdf) if pdf > 0.0 && pdf.is_finite() => {
                     if terminal {
                         1.0 / pdf
                     } else {
-                        mis(pdf, bsdf_pdf) / pdf
+                        mis(pdf, path_pdf) / pdf
                     }
                 }
                 Some(_) => return Vec3::ZERO,
@@ -141,14 +175,18 @@ impl PreparedScene<'_> {
             transfer * radiance * factor
         };
         let mut sum = Vec3::ZERO;
-        for light in &lights.lights {
-            sum += incident(light.direction, f32::INFINITY, light.radiance, None);
+        // An infinite source is never visible directly from a scattering
+        // medium. Its boundary must be sampled via continuation.
+        if matches!(vertex, Vertex::Surface(_)) {
+            for light in &lights.lights {
+                sum += incident(light.direction, f32::INFINITY, light.radiance, None);
+            }
         }
         let cards = lights.areas.len();
         if cards != 0 {
             let index = (sample.draw(dimension + 3) * cards as f32) as usize;
-            if let Some((dir, distance, radiance, pdf)) = lights.areas[index.min(cards - 1)]
-                .sample(surface.origin, sample.pair(dimension + 1))
+            if let Some((dir, distance, radiance, pdf)) =
+                lights.areas[index.min(cards - 1)].sample(origin, sample.pair(dimension + 1))
             {
                 sum += incident(
                     dir,
@@ -158,29 +196,30 @@ impl PreparedScene<'_> {
                 );
             }
         }
-        if let Some(hdri) = &lights.hdri {
+        if matches!(vertex, Vertex::Surface(_))
+            && let Some(hdri) = &lights.hdri
+        {
             let (dir, radiance, pdf) = hdri.sample(sample.pair(dimension + 8));
             sum += incident(dir, f32::INFINITY, radiance, Some(pdf));
         }
         if !self.emitters.is_empty()
             && let Some(light) = self.emitters.sample(
                 self.scene,
-                surface.origin,
+                origin,
                 sample.draw(dimension + 11),
                 sample.pair(dimension + 12),
             )
-            && surface.normal.dot(light.direction) > 0.0
-            && surface.geometric.dot(light.direction) > 0.0
+            && vertex.accepts(light.direction)
         {
             // Test the actual first primitive. A fixed shadow-ray shortening
             // bias can either hit the emitter itself or skip a close blocker.
-            let ray = Ray::new(surface.origin, light.direction);
+            let ray = Ray::new(origin, light.direction);
             if self
                 .bvh
                 .intersect(&ray, 0.0, f32::INFINITY, false)
                 .is_some_and(|h| (h.instance, h.face) == light.key)
             {
-                let (transfer, pdf) = surface.response(light.direction);
+                let (transfer, pdf) = vertex.response(light.direction, media);
                 let w = if terminal { 1.0 } else { mis(light.pdf, pdf) };
                 sum +=
                     transfer * light.radiance * media.unscattered(light.distance) * (w / light.pdf);
@@ -208,7 +247,7 @@ impl PreparedScene<'_> {
         // Delta events have no competing explicit light sample.
         let mut continuation: Option<f32> = None;
         // Count interfaces since the last opaque receiver. Exclude the
-        // corresponding light-card paths only when the forward pass owns
+        // corresponding finite-light paths only when the forward pass owns
         // that exact family of paths. Glass viewed directly stays visible.
         let mut chain: Option<u8> = None;
         for depth in 0..=self.settings.bounces {
@@ -216,7 +255,8 @@ impl PreparedScene<'_> {
             let dim = 4 + stride * depth as usize;
             let flight = media.free_flight(sample, dim + 10);
             let boundary = next.as_ref().map_or(f32::INFINITY, |h| h.distance);
-            if depth != 0 && !(chain.is_some_and(|n| n >= 2) && !media.inside()) {
+            let photon_path = chain.is_some_and(|n| n >= 2) && !media.inside();
+            if depth != 0 && !photon_path {
                 let limit = boundary.min(flight);
                 for light in &lights.areas {
                     if let Some((distance, pdf)) = light.intersect(ray.origin, ray.direction)
@@ -232,12 +272,19 @@ impl PreparedScene<'_> {
                 chain = None;
                 weight *= media.attenuation(flight);
                 let position = ray.origin + flight * ray.direction;
-                let direction = media.scatter(ray.direction, sample.pair(dim + 4));
-                ray = Ray::new(position, direction);
-                continuation = None;
-                if depth == self.settings.bounces || weight.max_element() <= 0.0 {
+                let forward = ray.direction;
+                let terminal = depth == self.settings.bounces;
+                let finite_lights = !lights.areas.is_empty() || !self.emitters.is_empty();
+                if finite_lights {
+                    let vertex = Vertex::Volume { position, forward };
+                    sum += weight * self.direct(vertex, sample, dim, terminal, &media);
+                }
+                if terminal || weight.max_element() <= 0.0 {
                     break;
                 }
+                let direction = media.scatter(forward, sample.pair(dim + 4));
+                ray = Ray::new(position, direction);
+                continuation = finite_lights.then(|| media.phase_pdf(forward.dot(direction)));
                 next = self.bvh.intersect(&ray, 0.0, f32::INFINITY, false);
                 continue;
             }
@@ -275,7 +322,7 @@ impl PreparedScene<'_> {
             } else {
                 media.attenuation(hit.distance)
             };
-            if material.emission.max_element() > 0.0 {
+            if !photon_path && material.emission.max_element() > 0.0 {
                 // Only the emitted term has a competing mesh-light sample.
                 // Reflected illumination on this surface keeps full weight.
                 let w = continuation
@@ -332,7 +379,8 @@ impl PreparedScene<'_> {
                 }
             }
             if !glass || (material.roughness > 0.0 && eta != Some(1.0)) {
-                sum += weight * self.direct(&surface, sample, dim, terminal, &media);
+                sum +=
+                    weight * self.direct(Vertex::Surface(&surface), sample, dim, terminal, &media);
             }
             if terminal {
                 if !glass {

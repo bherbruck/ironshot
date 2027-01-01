@@ -1,9 +1,13 @@
 //! Headless still, sequence, and video renderer.
 mod audio;
+mod blend;
+mod inspect;
 mod output;
+mod plate;
 mod project;
+mod sound;
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use ironshot::{
     Camera, Exposure, Frame, Material, PathTracer, Rasterizer, Renderer, Scene,
     animation::{FrameRate, Shutter, ShutterKernel},
@@ -62,7 +66,18 @@ impl Finish {
     about = "Render a CAD turntable or the built-in exploded bearing"
 )]
 struct Args {
-    /// A GLB, glTF, OBJ or STL file. Omit for the bearing.
+    #[command(subcommand)]
+    command: Option<inspect::Command>,
+    /// Write per-frame hashes, luma changes and part bounds to a new JSONL file.
+    #[arg(long)]
+    qa_report: Option<PathBuf>,
+    /// Write linear EXR frames instead of PNGs to an output directory.
+    #[arg(long, conflicts_with_all=["outline","bench"])]
+    exr_sequence: bool,
+    /// Write the enabled Blender view-layer passes in a multilayer EXR.
+    #[arg(long, requires = "input")]
+    multilayer: bool,
+    /// A GLB, glTF, OBJ, STL or BLEND file. Omit for the bearing.
     input: Option<PathBuf>,
     /// Render an edit with layered shots and frame-accurate transitions from JSON.
     #[arg(long,conflicts_with_all=["input","bake_motion","frames","temporal","shadow_catcher"])]
@@ -79,8 +94,10 @@ struct Args {
     /// Mix a supplied local audio track into MP4 or MOV. Repeat for layers.
     #[arg(long)]
     audio: Vec<PathBuf>,
+    #[arg(skip)]
+    sound: Vec<Vec<sound::Strip>>,
     /// Normalize supplied audio to this LUFS target with a -1 dBTP ceiling.
-    #[arg(long, requires = "audio", allow_hyphen_values = true)]
+    #[arg(long, allow_hyphen_values = true)]
     lufs: Option<f32>,
     /// Scene (GLB, BLEND), still (PNG, EXR), animation (GIF, MP4, MOV), or PNG sequence (directory).
     #[arg(short, long, default_value = "bearing.png")]
@@ -481,12 +498,29 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
 }
 
 fn main() -> Result<()> {
-    let mut args = Args::parse();
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches)?;
+    if let Some(command) = args.command.take() {
+        return command.run();
+    }
+    if args
+        .input
+        .as_deref()
+        .and_then(|p| p.extension())
+        .is_some_and(|s| s.eq_ignore_ascii_case("blend"))
+    {
+        return blend::run(&args, &matches);
+    }
+    ensure!(!args.multilayer, "--multilayer requires .blend input");
     let ext = args
         .output
         .extension()
         .and_then(|x| x.to_str())
         .unwrap_or_default();
+    ensure!(
+        !args.exr_sequence || args.output.extension().is_none(),
+        "--exr-sequence requires a directory without an extension"
+    );
     let save_blend = ext.eq_ignore_ascii_case("blend");
     let save_glb = ext.eq_ignore_ascii_case("glb");
     ensure!(
@@ -501,8 +535,8 @@ fn main() -> Result<()> {
     }
     ensure!(
         args.audio.is_empty()
-            || (matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov") && !args.bench),
-        "--audio requires MP4 or MOV output"
+            || (matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov" | "wav") && !args.bench),
+        "--audio requires MP4, MOV or WAV output"
     );
     ensure!(
         !(save_blend || save_glb)
@@ -513,14 +547,39 @@ fn main() -> Result<()> {
         args.caustic_radius.is_none_or(|v| v.is_finite() && v > 0.),
         "caustic radius must be finite and positive"
     );
+    ensure!(
+        args.qa_report.is_none()
+            || (!save_glb && !save_blend && args.qa_report.as_ref() != Some(&args.output)),
+        "QA needs a separate report file and rendered output"
+    );
     let mut frame = Frame::new(args.width, args.height)?;
     let mut project = args
         .project
         .as_ref()
         .map(|path| project::Edit::load(path, &args, frame.aspect()))
         .transpose()?;
-    if let Some(edit) = &project {
+    if let Some(edit) = &mut project {
         args.frames = (edit.end - args.at).min(args.limit.unwrap_or(u32::MAX));
+        args.sound = std::mem::take(&mut edit.sound);
+    }
+    ensure!(
+        args.sound.is_empty() || args.audio.is_empty(),
+        "use project sound tracks or --audio"
+    );
+    let wav = ext.eq_ignore_ascii_case("wav");
+    ensure!(
+        args.lufs.is_none()
+            || ((!args.sound.is_empty() || !args.audio.is_empty())
+                && (wav || ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov"))
+                && !args.bench),
+        "--lufs requires a soundtrack and audio or video output"
+    );
+    if wav {
+        ensure!(
+            !args.bench && args.qa_report.is_none() && !args.hevc,
+            "WAV only supports audio output"
+        );
+        return audio::wave(&args);
     }
     let title = match (&args.title, &args.font) {
         (Some(text), Some(path)) => Some(ironshot::compositor::Title::new(
@@ -638,9 +697,14 @@ fn main() -> Result<()> {
         "effect amounts must be between 0 and 1"
     );
     let grade = args.bloom > 0. || args.grain > 0. || args.vignette > 0. || post.lut.is_some();
+    let mut report = args
+        .qa_report
+        .as_deref()
+        .map(inspect::Report::create)
+        .transpose()?;
     let mut out = output::Output::new(&args)?;
     ensure!(
-        !grade || !matches!(out, output::Output::Exr(_)),
+        !grade || (!args.exr_sequence && !matches!(out, output::Output::Exr(_))),
         "EXR stores scene-linear data, use PNG for display effects"
     );
     let count = if matches!(out, output::Output::Still(_) | output::Output::Exr(_)) {
@@ -654,6 +718,7 @@ fn main() -> Result<()> {
         || args.denoise
         || args.temporal
         || args.shadow_catcher
+        || args.exr_sequence
         || matches!(out, output::Output::Exr(_))
     {
         frame.enable_linear();
@@ -745,9 +810,15 @@ fn main() -> Result<()> {
                 println!("background")
             }
         }
+        if let Some(qa) = &mut report {
+            qa.push(&frame, index)?;
+        }
         out.write(&frame, index, args.fps)?;
     }
     out.finish()?;
+    if let Some(qa) = report {
+        qa.finish()?;
+    }
     let seconds = elapsed.as_secs_f64();
     let unit = if count == 1 { "frame" } else { "frames" };
     eprintln!(

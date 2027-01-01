@@ -71,6 +71,17 @@ impl Media {
         forward * cos + x * ring.x + y * ring.y
     }
 
+    /// Henyey–Greenstein density per steradian. Keep the denominator
+    /// positive and well conditioned near either pole for strongly
+    /// forward or backward scattering.
+    pub fn phase_pdf(&self, cosine: f32) -> f32 {
+        let g = self.current.map_or(0.0, |m| m.phase_g);
+        let axis = if g < 0.0 { -cosine } else { cosine };
+        let g = g.abs();
+        let d = (1.0 - g).powi(2) + 2.0 * g * (1.0 - axis.clamp(-1.0, 1.0));
+        (1.0 - g) * (1.0 + g) / (4.0 * std::f32::consts::PI * d * d.sqrt())
+    }
+
     pub fn attenuation(&self, distance: f32) -> Vec3 {
         match self.current {
             None => Vec3::ONE,

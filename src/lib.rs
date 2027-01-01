@@ -46,6 +46,8 @@ pub mod master;
 pub mod nodes;
 pub mod post;
 pub mod product;
+#[cfg(feature = "cli")]
+pub mod qa;
 pub mod raster;
 mod renderer;
 pub mod rigid;

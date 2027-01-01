@@ -1,0 +1,338 @@
+//! Local stills, numbered sequences and video for a timeline clip.
+//! Pixels are premultiplied and scene-linear until the final frame write.
+mod video;
+
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use ironshot::{
+    Frame,
+    animation::FrameRate,
+    glam::{Vec2, Vec4, vec2, vec4},
+};
+use rayon::prelude::*;
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Fit {
+    #[default]
+    Contain,
+    Cover,
+    Stretch,
+}
+
+pub(super) struct Settings {
+    pub fit: Fit,
+    pub position: [f32; 2],
+    pub scale: f32,
+    pub fps: u32,
+    pub first: u32,
+    pub offset: f64,
+}
+
+enum Media {
+    Still(PathBuf),
+    Sequence {
+        path: PathBuf,
+        pattern: String,
+        first: u32,
+    },
+    Movie(video::Decoder),
+}
+
+pub(super) struct Plate {
+    media: Media,
+    fit: Fit,
+    center: Vec2,
+    scale: f32,
+    rate: FrameRate,
+    offset: Duration,
+    duration: Duration,
+    cache: Option<(u64, Pixels)>,
+}
+
+impl Plate {
+    pub fn new(path: PathBuf, settings: Settings, duration: Duration) -> Result<Self> {
+        let center = Vec2::from_array(settings.position);
+        ensure!(
+            center.is_finite() && settings.scale.is_finite() && settings.scale > 0.,
+            "plate position must be finite and scale must be positive"
+        );
+        let rate = FrameRate::new(settings.fps, 1)?;
+        let offset = Duration::try_from_secs_f64(settings.offset)
+            .context("plate offset must be finite and nonnegative")?;
+        ensure!(
+            offset.as_nanos() + duration.as_nanos() <= u128::from(u64::MAX),
+            "plate timestamps must fit in 64-bit nanoseconds"
+        );
+        let ext = extension(&path);
+        let image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "exr" | "hdr");
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("expected a UTF-8 plate file name")?;
+        let media = if let Some(begin) = name.find('#') {
+            let width = name[begin..].bytes().take_while(|&c| c == b'#').count();
+            ensure!(
+                image && width <= 12 && !name[begin + width..].contains('#'),
+                "sequence names require one group of 1 to 12 # characters and an image extension"
+            );
+            let pattern = name[begin..begin + width].to_owned();
+            Media::Sequence {
+                path,
+                pattern,
+                first: settings.first,
+            }
+        } else {
+            ensure!(
+                settings.first == 0,
+                "first applies only to numbered image sequences"
+            );
+            check_file(&path)?;
+            if image {
+                Media::Still(path)
+            } else if matches!(
+                ext.as_str(),
+                "mov" | "mp4" | "m4v" | "mkv" | "webm" | "avi" | "gif"
+            ) {
+                Media::Movie(video::Decoder::new(path, settings.fps))
+            } else {
+                bail!("unsupported plate extension {ext:?}");
+            }
+        };
+        Ok(Self {
+            media,
+            fit: settings.fit,
+            center,
+            scale: settings.scale,
+            rate,
+            offset,
+            duration,
+            cache: None,
+        })
+    }
+
+    pub fn release(&mut self) {
+        self.cache = None;
+        if let Media::Movie(movie) = &mut self.media {
+            movie.release();
+        }
+    }
+
+    pub fn render(&mut self, position: Duration, size: [u32; 2]) -> Result<Frame> {
+        // A remap may sample exactly 100%, i.e. the exclusive end of a shot.
+        // Clamp to the last instant and tolerate fractional frame timestamps
+        // rounded down once by the timeline and once by the remap.
+        let t = position
+            .saturating_add(Duration::from_nanos(1))
+            .min(self.duration.saturating_sub(Duration::from_nanos(2)));
+        let index = if matches!(self.media, Media::Still(_)) {
+            0
+        } else {
+            self.rate.frame_at(
+                self.offset
+                    .checked_add(t)
+                    .context("plate timestamp overflow")?,
+            )
+        };
+        if self
+            .cache
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != index)
+        {
+            self.cache = None;
+            let pixels = match &mut self.media {
+                Media::Still(path) => Pixels::read(path)?,
+                Media::Sequence {
+                    path,
+                    pattern,
+                    first,
+                } => {
+                    let number = index
+                        .checked_add(u64::from(*first))
+                        .context("sequence index overflow")?;
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .context("expected a UTF-8 sequence file name")?
+                        .replace(
+                            pattern.as_str(),
+                            &format!("{number:0width$}", width = pattern.len()),
+                        );
+                    Pixels::read(&path.with_file_name(name))?
+                }
+                Media::Movie(movie) => movie.read(index)?,
+            };
+            self.cache = Some((index, pixels));
+        }
+        self.cache
+            .as_ref()
+            .unwrap()
+            .1
+            .frame(size, self.fit, self.center, self.scale)
+    }
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn check_file(path: &Path) -> Result<()> {
+    let name = path.to_string_lossy();
+    ensure!(
+        !name.contains("://") && !name.starts_with("//") && !name.starts_with(r"\\"),
+        "only local plate files are supported"
+    );
+    ensure!(path.is_file(), "missing local plate {}", path.display());
+    Ok(())
+}
+
+fn check_size(w: usize, h: usize) -> Result<()> {
+    ensure!(
+        (1..=8192).contains(&w) && (1..=8192).contains(&h) && w * h <= 33_554_432,
+        "plate dimensions {w}x{h} exceed the 8192-pixel side or 32-megapixel limit"
+    );
+    Ok(())
+}
+
+struct Pixels {
+    width: usize,
+    height: usize,
+    data: Vec<Vec4>,
+}
+
+impl Pixels {
+    fn read(path: &Path) -> Result<Self> {
+        check_file(path)?;
+        Self::decode(path).with_context(|| format!("decoding plate {}", path.display()))
+    }
+
+    fn decode(path: &Path) -> Result<Self> {
+        let ext = extension(path);
+        let pixels = if ext == "exr" {
+            use exr::prelude::{MetaData, read_first_rgba_layer_from_file};
+            for header in MetaData::read_from_file(path, false)?.headers {
+                check_size(header.layer_size.width(), header.layer_size.height())?;
+            }
+            let image = read_first_rgba_layer_from_file(
+                path,
+                |size, _| Self {
+                    width: size.width(),
+                    height: size.height(),
+                    data: vec![Vec4::ZERO; size.area()],
+                },
+                |dst, p, (r, g, b, a): (f32, f32, f32, f32)| {
+                    dst.data[p.y() * dst.width + p.x()] = if a == 0. {
+                        Vec4::ZERO
+                    } else {
+                        vec4(r, g, b, a)
+                    };
+                },
+            )?;
+            image.layer_data.channel_data.pixels
+        } else {
+            let (w, h) = image::image_dimensions(path)?;
+            check_size(w as usize, h as usize)?;
+            let mut reader = image::ImageReader::open(path)?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(w);
+            limits.max_image_height = Some(h);
+            limits.max_alloc = Some(512 * 1024 * 1024);
+            reader.limits(limits);
+            let source = reader.decode()?.into_rgba32f();
+            let data = source
+                .pixels()
+                .map(|p| {
+                    let [r, g, b, a] = p.0;
+                    let decode = |v: f32| {
+                        if ext == "hdr" {
+                            v
+                        } else if v <= 0.04045 {
+                            v / 12.92
+                        } else {
+                            ((v + 0.055) / 1.055).powf(2.4)
+                        }
+                    };
+                    vec4(decode(r) * a, decode(g) * a, decode(b) * a, a)
+                })
+                .collect();
+            Self {
+                width: w as usize,
+                height: h as usize,
+                data,
+            }
+        };
+        ensure!(
+            pixels
+                .data
+                .iter()
+                .all(|p| p.is_finite() && (0.0..=1.0).contains(&p.w)),
+            "plate contains nonfinite values or alpha outside [0,1]"
+        );
+        Ok(pixels)
+    }
+
+    fn sample(&self, uv: Vec2) -> Vec4 {
+        if !uv.is_finite() || uv.min_element() < 0. || uv.max_element() >= 1. {
+            return Vec4::ZERO;
+        }
+        let extent = vec2(self.width as f32, self.height as f32);
+        let p = (uv * extent - Vec2::splat(0.5)).clamp(Vec2::ZERO, extent - Vec2::ONE);
+        let [x, y] = p.floor().as_uvec2().to_array().map(|v| v as usize);
+        let f = p.fract();
+        let row = |y: usize| {
+            let offset = y * self.width;
+            self.data[offset + x].lerp(self.data[offset + (x + 1).min(self.width - 1)], f.x)
+        };
+        row(y).lerp(row((y + 1).min(self.height - 1)), f.y)
+    }
+
+    fn frame(&self, [w, h]: [u32; 2], fit: Fit, center: Vec2, scale: f32) -> Result<Frame> {
+        let mut frame = Frame::new(w, h)?;
+        frame.enable_linear();
+        let out = vec2(w as f32, h as f32);
+        let source = vec2(self.width as f32, self.height as f32);
+        let ratio = out / source;
+        let extent = scale
+            * match fit {
+                Fit::Contain => source * ratio.min_element(),
+                Fit::Cover => source * ratio.max_element(),
+                Fit::Stretch => out,
+            };
+        let origin = out * center - 0.5 * extent;
+        ensure!(
+            origin.is_finite() && extent.is_finite() && extent.min_element() > 0.,
+            "plate placement exceeds floating-point range"
+        );
+        let native = extent == source && out == source && origin == Vec2::ZERO;
+        let planes = frame.planes_mut();
+        // Timeline grades once after blending. It only consumes linear RGB
+        // and the alpha byte, so the intermediate RGB bytes need no encoding.
+        planes
+            .linear
+            .unwrap()
+            .par_iter_mut()
+            .zip(planes.rgba.par_chunks_exact_mut(4))
+            .enumerate()
+            .for_each(|(i, (rgb, rgba))| {
+                let sample = if native {
+                    self.data[i]
+                } else {
+                    let p = vec2((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
+                    self.sample((p - origin) / extent)
+                };
+                if sample.w > 0. {
+                    *rgb = sample.truncate() / sample.w;
+                    rgba[3] = (sample.w * 255.).round() as u8;
+                }
+            });
+        Ok(frame)
+    }
+}

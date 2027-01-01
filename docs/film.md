@@ -78,3 +78,36 @@ cargo run --release --example titles -- ./bold.ttf title.png 35
 ```
 
 The [smoke solver](../src/smoke.rs) advects smoke and heat on a pressure-projected grid and composites against scene depth. Static signed distance fields block flow and cast shadows. The example puts a metal probe in a rising flame. The one-step fuel and oxidizer model is for visual effects. Thin obstacles may fall between cells. Mesh collisions and moving obstacles are unsupported. [Voronoi fracture](../src/fracture.rs) cuts convex solids, caps the new faces and retains exterior face labels. It produces flat shading without UVs. The example registers each shard’s actual convex hull and inertia tensor. Contacts are discrete. Increase the tick rate to prevent fast pieces tunneling through thin surfaces. The [brush example](../examples/hair.rs) simulates flexible fibres with moving roots and friction. It omits twist and contact between fibres. The [resin example](../examples/subsurface.rs) compares multi-scatter CPU subsurface renders. These Rust APIs are separate from the JSON shot format.
+
+## Place audio on the timeline
+
+A top-level `sound` array holds tracks of local audio clips. Video files can supply their first audio stream. Paths resolve relative to the JSON. The picture timeline sets the duration. Frames are zero-based and the end is exclusive.
+
+```json
+{
+  "tracks": [[{"start": 0, "end": 96}]],
+  "sound": [
+    [
+      {"input": "room.wav", "start": 0, "end": 60, "gain_db": -8, "fade_in": 6},
+      {"input": "detail.wav", "start": 48, "end": 96, "fade_out": 8}
+    ],
+    [
+      {"input": "voice.wav", "start": 12, "end": 84, "offset": 0.5}
+    ]
+  ]
+}
+```
+
+```sh
+ironshot --project edit.json --fps 24 -o premix.wav
+ironshot --project edit.json --fps 24 --lufs -16 -o final.mov
+ironshot --project edit.json --at 24 --limit 12 -o excerpt.wav
+```
+
+Clips on one track crossfade during overlap. Separate tracks sum at their authored gains. The optional `keys` array contains pairs of local output frame and source seconds relative to the offset. Cover both ends of the clip, for example `[[0, 1], [24, 0]]` to reverse one second over 24 frames. The mixer uses linear sampling, so changing speed changes pitch. Supply the soundtrack through either `sound` or `--audio`. No automatic plate audio is added.
+
+FFmpeg decodes each distinct local sound source once per render at 48 kHz stereo. The decoded source budget is 512 MiB. Split long source recordings before using them. WAV and MOV output use 24-bit PCM. Unmastered sections use absolute sample boundaries so adjacent extracts join without repeating a sample. Loudness normalization measures the selected range. Apply it once to the full mix to preserve gain across cuts.
+
+## Plates and tracked overlays
+
+Use [image sequences and video plates](plates.md) alongside 3D. For example, write `ironshot --transparent --exr-sequence --frames 48 -o layers` and use `"plate": "layers/f######.exr"` on another track. The [corner pin example](../examples/corner_pin.rs) follows a textured plane and maps an overlay onto it. It estimates a projective transform from local correspondences, rejects outliers and reports the reprojection residual. Plain backgrounds, repeated patterns, large rotations and large changes in scale can lose the track. Occlusion masks are manual.

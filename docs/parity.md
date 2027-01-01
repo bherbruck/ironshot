@@ -1,0 +1,55 @@
+# Parity checklist
+
+Ironshot aims to cover the film workflows in [Bloodshot b3410cf](https://github.com/anomalyco/bloodshot/tree/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2) and the rendering workflows of Blender Cycles. This is an open engineering goal. A successful example establishes support for that example. It cannot establish equivalence across a renderer, a file format or a library.
+
+## How to read these checks
+
+- **Rust** means application code can use the feature directly without Blender. Some APIs require Cargo features.
+- **Browser** means the standalone WebAssembly viewer exposes the feature. Authoring a scene in Rust does not automatically add an editor for it to the viewer.
+- **Host** means Ironshot invokes separately installed software. The Blender checks use Blender 4.2. The FFmpeg tests use a local executable.
+- **Open** lists missing capabilities or missing verification. Keep a row open until the documented cases work, including failure handling and repeatable output.
+
+## Rendering and assets
+
+| Area | Working path and evidence | Open |
+| --- | --- | --- |
+| Fast previews | Rust rasterization, native GPU and browser WebGPU, CPU fallback. [Viewport tests](../tests/viewport.rs) and [GPU tests](../tests/gpu.rs) | Cross-vendor performance and pixel checks on Apple Silicon, AMD and integrated devices |
+| Path tracing | Rust CPU BVH and native/browser GPU compute, indirect lighting, rough reflection and transmission, volumes. [Matched renders](cycles.md) | Native hardware acceleration, path guiding, full material and light sampling parity, reference scenes for motion, hair, participating media and complex indirect light |
+| Mesh emitters | CPU triangle area sampling, texture-aware emission, scattering and caustics. [Example](../examples/mesh_light.rs) | Equivalent GPU importance sampling and quantitative comparisons against independently rendered scenes |
+| Materials | Procedural maps, tangent-space normals, anisotropy, clearcoat, nested glass, CPU subsurface walks and photon maps | Full OpenPBR layer model, dispersion, wet surfaces, fibre scattering, overlapping heterogeneous volumes and general shader networks in Rust |
+| Cycles project input | Host renders [trusted Blender projects](blend.md) with original cameras, animation, materials and enabled multilayer passes. [Integration checks](../tests/blend.rs) | Direct Rust evaluation of Blender graphs, Blender scene input in the browser, broader version coverage. Script drivers and file-writing compositor nodes are disabled |
+| Mesh modeling | Rust sweeps and lofts with concave caps, [extrusions with holes and bevels](../examples/profiles.rs), subdivision, displacement and SDF meshing | Nested contours, distant self-intersection checks, sparse high-resolution sculpting and manufacturing validation |
+| Imported assets | Rust and browser glTF skins, morphs and triangle meshes. Browser selects named clips. OBJ and STL previews. [Browser checks](../web/tests/browser.mjs) | General glTF feature coverage including multiple UV sets, thickness textures and alpha modes. Exhaustive interchange and deformation round trips |
+| Render passes | Rust EXR sequence with scene-linear premultiplied color, NDC depth and integer face/part picks. Blender can produce its [authored view-layer passes](https://docs.blender.org/manual/en/latest/render/layers/passes.html) | Native light groups, per-lobe lighting decomposition, motion vectors, weighted multi-sample IDs and general AOV outputs |
+| Determinism | Independent frame times, [frozen scene and frame-range checks](backends.md#measuring-frame-differences), repeatable physics seeks | Cross-machine output guarantees, extensive temporal and discontinuity benchmarks, distributed scheduling and verified resume |
+
+## Film production
+
+| Area | Working path and evidence | Open |
+| --- | --- | --- |
+| Editing and plates | Rust timeline, dissolves, holds, reversals, layered [plates](plates.md). Host video decoding. [Plate tests](../tests/plates.rs) | Wider compositing node and transition coverage, HDR video decoding, full project editing in browser |
+| Tracking and graphics | Rust camera fit, forward/reverse patch checks, [planar tracking and corner pin](../examples/corner_pin.rs), vector layers, type shaping and masks | Deforming surface tracks, occlusion recovery, unconstrained 3D reconstruction, arbitrary shader effects and advanced text layout |
+| Characters | Rust skeletons, weighted skinning, analytic two-joint IK, longer FABRIK chains, facial joint bindings and [timed mouth shapes](../examples/character.rs) | Joint limits, full facial animation rig coverage and speech alignment. Text cue estimation is heuristic |
+| Simulation | Rust cloth, particles, rigid convex contacts, Voronoi fracture, dynamic guides, smoke with static obstacles and a simplified fuel model, particle liquid surfaces | Continuous collision, inter-strand contact, fluid pressure and splashes, shallow water, wet films, moving gas obstacles, procedural foliage and electrical effects |
+| Audio | Rust frame-timed sound strips, offsets, crossfades, gain and retiming, loudness and peak control. Host decode and WAV/MP4/MOV encoding. [Sample alignment test](../tests/sound.rs) | General sound design and synthesis, multibus automation, automatic dialogue alignment and decoded audio quality checks |
+| Inspection | [Reference comparison, frame statistics, bounds, hash, pop and loop checks](verification.md) | Geometry-aware overlap tests, perceptual temporal analysis and broad upstream fixture coverage |
+| Authoring and hosts | Rust crate, CLI, JSON projects, browser preview and offline exports, [optional CAD adapter](../integration/solidcraft.rs) | Native Blood project compatibility, matching the upstream tool catalog, distributed builds and a complete in-app SolidCraft workflow |
+
+## Repeat the checks
+
+Run the portable tests first. The second command exercises build configurations without the CLI.
+
+```sh
+cargo test --locked --release
+cargo test --locked --release --no-default-features
+cargo clippy --locked --release --all-features --all-targets -- -D warnings
+node --test web/tests/timeline.test.mjs web/tests/movie.test.mjs
+```
+
+For the integration suite install Blender and FFmpeg, provide local fonts in `IRONSHOT_LATIN_FONT` and `IRONSHOT_RTL_FONT`, and use a supported GPU. Run GPU workloads sequentially. See [browser checks](browser.md) for the Playwright test and [matched shots](cycles.md) for the exact sample settings.
+
+```sh
+cargo test --locked --release --all-features -- --include-ignored --test-threads=1
+```
+
+The three matched scenes use the same Cycles reference images across revisions. Inspect the worst pixels as well as means. Keep a record of the system, device, driver, sample count and filtering when adding measurements. The full-image and foreground-only errors use different masks and should be compared separately.

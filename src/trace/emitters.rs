@@ -28,6 +28,16 @@ pub(super) struct LightSample {
     pub pdf: f32,
 }
 
+/// A radiance sample on a world-space triangle, before a direction
+/// has been chosen. Forward photon transport needs an area density.
+pub(super) struct Point {
+    key: (usize, usize),
+    pub position: Vec3,
+    pub normal: Vec3,
+    pub radiance: Vec3,
+    pub area_pdf: f64,
+}
+
 // Split the square on its diagonal, mapping each half affinely to
 // half of the triangle. The Jacobian is constant on both sides.
 fn barycentric(uv: Vec2) -> Vec3 {
@@ -61,7 +71,7 @@ impl Face {
     }
 }
 
-fn luminance(rgb: Vec3) -> f64 {
+pub(super) fn luminance(rgb: Vec3) -> f64 {
     f64::from(rgb.x) * 0.2126 + f64::from(rgb.y) * 0.7152 + f64::from(rgb.z) * 0.0722
 }
 
@@ -153,14 +163,14 @@ impl Emitters {
         self.faces.is_empty()
     }
 
-    fn density(&self, face: &Face, cell: usize, distance: f32, cosine: f32) -> f32 {
-        if cosine <= 0.0 {
-            return 0.0;
-        }
+    pub fn power(&self) -> f64 {
+        self.cdf.last().copied().unwrap_or_default()
+    }
+
+    fn area_pdf(&self, face: &Face, cell: usize) -> f64 {
         let lo = if cell == 0 { 0.0 } else { self.cdf[cell - 1] };
-        let probability = (self.cdf[cell] - lo) / self.cdf[self.cdf.len() - 1];
-        let area_pdf = probability * (face.side * face.side) as f64 / f64::from(face.area);
-        (area_pdf * f64::from(distance).powi(2) / f64::from(cosine)) as f32
+        let probability = (self.cdf[cell] - lo) / self.power();
+        probability * (face.side * face.side) as f64 / f64::from(face.area)
     }
 
     /// Evaluate the light proposal for a path that arrived via BSDF sampling.
@@ -172,12 +182,28 @@ impl Emitters {
             return 0.0;
         };
         let face = &self.faces[index];
-        self.density(
-            face,
-            face.index(hit.weights),
+        solid_angle_pdf(
+            self.area_pdf(face, face.index(hit.weights)),
             hit.distance,
             hit.normal.dot(dir).abs(),
         )
+    }
+
+    pub fn point(&self, scene: &Scene, origin: Vec3, choice: f32, jitter: Vec2) -> Option<Point> {
+        let mass = f64::from(choice) * self.cdf.last()?;
+        let cell = self.cdf.partition_point(|&x| x <= mass);
+        let f = &self.faces[self.faces.partition_point(|face| face.first <= cell) - 1];
+        let (index, face) = f.key;
+        let instance = &scene.instances[index];
+        let (a, ab, ac) = triangle(instance, face);
+        let weights = f.weights(cell, jitter);
+        Some(Point {
+            key: f.key,
+            position: (a - origin) + ab * weights.y + ac * weights.z,
+            normal: ab.cross(ac) / (2.0 * f.area),
+            radiance: emission(instance, face, weights),
+            area_pdf: self.area_pdf(f, cell),
+        })
     }
 
     pub fn sample(
@@ -187,28 +213,29 @@ impl Emitters {
         choice: f32,
         jitter: Vec2,
     ) -> Option<LightSample> {
-        let mass = f64::from(choice) * self.cdf.last()?;
-        let cell = self.cdf.partition_point(|&x| x <= mass);
-        let f = &self.faces[self.faces.partition_point(|face| face.first <= cell) - 1];
-        let (index, face) = f.key;
-        let instance = &scene.instances[index];
-        let (a, ab, ac) = triangle(instance, face);
-        let weights = f.weights(cell, jitter);
-        let delta = (a - origin) + ab * weights.y + ac * weights.z;
+        let point = self.point(scene, origin, choice, jitter)?;
+        let delta = point.position;
         let distance = delta.length();
         if !distance.is_normal() {
             return None;
         }
         let direction = delta / distance;
-        let cosine = ab.cross(ac).dot(direction).abs() / (2.0 * f.area);
-        let pdf = self.density(f, cell, distance, cosine);
-        let radiance = emission(instance, face, weights);
+        let cosine = point.normal.dot(direction).abs();
+        let pdf = solid_angle_pdf(point.area_pdf, distance, cosine);
+        let radiance = point.radiance;
         (pdf > 0.0 && pdf.is_finite() && radiance.max_element() > 0.0).then_some(LightSample {
-            key: f.key,
+            key: point.key,
             direction,
             distance,
             radiance,
             pdf,
         })
     }
+}
+
+fn solid_angle_pdf(area_pdf: f64, distance: f32, cosine: f32) -> f32 {
+    if cosine <= 0.0 {
+        return 0.0;
+    }
+    (area_pdf * f64::from(distance).powi(2) / f64::from(cosine)) as f32
 }

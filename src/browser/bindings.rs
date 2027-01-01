@@ -37,6 +37,24 @@ impl Player {
         Ok(())
     }
 
+    pub fn clip_count(&self) -> usize {
+        self.shot.animation().map_or(0, |clip| clip.len())
+    }
+    pub fn clip_index(&self) -> Option<usize> {
+        self.shot.animation().map(|clip| clip.index)
+    }
+    pub fn clip_name(&self, index: usize) -> Option<String> {
+        self.shot.animation()?.name(index).map(str::to_owned)
+    }
+    /// Time of the last authored key in seconds. Zero means a single pose.
+    pub fn clip_duration(&self) -> Option<f32> {
+        self.shot.animation().map(|clip| clip.motion.duration())
+    }
+    pub fn select_clip(&mut self, index: usize) -> Result<(), JsValue> {
+        self.shot.select_clip(index)?;
+        Ok(())
+    }
+
     pub fn parts(&self) -> usize {
         self.shot.original.instances.len()
     }

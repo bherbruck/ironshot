@@ -90,7 +90,7 @@ ironshot @shot --at 30 --limit 6 -o sequence
 Get-FileHash still.png,sequence/f000034.png
 ```
 
-A separate 100-frame test locked both camera and object pose. The Vulkan run produced 95 identical PNGs and five slightly different frames. The mean change in those five images was about 0.006 RGB levels out of 255. CPU and DX12 with DXC returned 100 matching frames in control runs. For exact reuse, preserve your rendered frames. Run expensive exports sequentially on a shared GPU. A stress test with several heavy workloads reset the driver during development.
+A separate 100-frame test locked both camera and object pose. The quality preview returned 95 identical PNGs and five slightly different frames on Vulkan. A diagnostic found differences in the generated camera directions despite identical CPU inputs. Ironshot now passes the rounded reciprocal of each viewport dimension to the shader. The integrated Vulkan run matched all 100 PNGs byte-for-byte. An additional 200-frame hold also matched throughout. CPU and DX12 with DXC returned 100 matching frames in control runs. For exact reuse, preserve your rendered frames. Run expensive exports sequentially on a shared GPU. A stress test with several heavy workloads reset the driver during development.
 
 ```json
 {"tracks":[[{"start":0,"end":100,"studio":"strip","orbit":[-20,-20],"keys":[[0,0.22],[100,0.22]]}]]}

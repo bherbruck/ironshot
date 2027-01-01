@@ -8,7 +8,7 @@ pub struct LoftOptions {
     pub closed_u: bool,
     /// Wrap the last section back to the first one.
     pub closed_v: bool,
-    /// Seal convex end sections with flat triangle fans.
+    /// Seal simple planar end sections with flat-shaded caps.
     pub cap: bool,
 }
 
@@ -29,7 +29,7 @@ pub fn loft(sections: &[&[Vec3]]) -> Result<Mesh, GeometryError> {
 }
 
 /// Join equally sampled rings or strips. For a capped loft, supply planar
-/// end polygons whose centroids can see every edge (convex is sufficient).
+/// simple end polygons. Caps may be concave.
 pub fn loft_with(sections: &[&[Vec3]], options: LoftOptions) -> Result<Mesh, GeometryError> {
     let rows = sections.len();
     let cols = sections.first().map_or(0, |row| row.len());
@@ -74,21 +74,13 @@ pub fn loft_with(sections: &[&[Vec3]], options: LoftOptions) -> Result<Mesh, Geo
     }
     if options.cap {
         for (ring, dir) in [(sections[0], -1.), (sections[rows - 1], 1.)] {
-            let center = ring.iter().copied().sum::<Vec3>() / cols as f32;
+            let (n, triangles) = super::polygon::cap(ring)?;
             let base = positions.len() as u32;
-            positions.push(center);
             positions.extend_from_slice(ring);
-            let mut normal = Vec3::ZERO;
-            for j in 0..cols {
-                let k = (j + 1) % cols;
-                let a = base + 1 + j as u32;
-                let b = base + 1 + k as u32;
-                normal += (ring[j] - center).cross(ring[k] - center);
-                faces.push(if dir < 0. { [base, b, a] } else { [base, a, b] });
+            for tri in triangles {
+                let [a, b, c] = tri.map(|k| k + base);
+                faces.push(if dir < 0. { [c, b, a] } else { [a, b, c] });
             }
-            let n = normal
-                .try_normalize()
-                .ok_or(Invalid("degenerate loft cap"))?;
             normals.resize(positions.len(), n * dir);
         }
     }
@@ -116,7 +108,7 @@ fn validate_path(path: &[Section]) -> Result<(), GeometryError> {
     Ok(())
 }
 
-/// Carry a counterclockwise convex profile along a polyline, sealing both ends.
+/// Carry a simple profile along a polyline, sealing both ends.
 /// The initial profile X axis is the projection of world X onto the section
 /// plane, falling back to a perpendicular if travel is parallel to X.
 pub fn sweep(profile: &[Vec2], path: &[Vec3]) -> Result<Mesh, GeometryError> {
@@ -124,6 +116,11 @@ pub fn sweep(profile: &[Vec2], path: &[Vec3]) -> Result<Mesh, GeometryError> {
         return Err(Invalid("sweep needs at least 3 finite profile points"));
     }
     check_grid(path.len(), profile.len())?;
+    let profile: Vec<_> = super::polygon::Profile::new(profile, &[])?
+        .points
+        .into_iter()
+        .map(|p| p.as_vec2())
+        .collect();
     let stations: Vec<_> = path
         .iter()
         .map(|&center| Section {
@@ -132,7 +129,7 @@ pub fn sweep(profile: &[Vec2], path: &[Vec3]) -> Result<Mesh, GeometryError> {
         })
         .collect();
     validate_path(&stations)?;
-    sweep_sections(&stations, profile, Vec3::X)
+    sweep_sections(&stations, &profile, Vec3::X)
 }
 
 /// Catmull-Rom interpolation of section centers and radii. Each pair of

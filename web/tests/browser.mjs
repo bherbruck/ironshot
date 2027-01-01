@@ -4,6 +4,69 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readFile } from "node:fs/promises";
+
+// Both containers carry the same three clips, including an unnamed clip
+// with a fractional duration and a one-key static pose.
+function animationFixture(glb) {
+  const values = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 2.5, 0, 0, 0, 0, 3, 0];
+  const data = Buffer.alloc(values.length * 4);
+  values.forEach((v, i) => data.writeFloatLE(v, i * 4));
+  const accessor = (byteOffset, type, count, max) => ({
+    bufferView: 0,
+    byteOffset,
+    componentType: 5126,
+    type,
+    count,
+    max,
+    min: max?.map(() => 0),
+  });
+  const clip = (name, input, output) => ({
+    name,
+    channels: [{ sampler: 0, target: { node: 0, path: "translation" } }],
+    samplers: [{ input, output }],
+  });
+  const json = JSON.stringify({
+    asset: { version: "2.0" },
+    buffers: [
+      {
+        byteLength: data.length,
+        uri: glb ? undefined : "data:application/octet-stream;base64," + data.toString("base64"),
+      },
+    ],
+    bufferViews: [{ buffer: 0, byteLength: data.length }],
+    accessors: [
+      accessor(0, "VEC3", 3, [1, 1, 0]),
+      accessor(36, "SCALAR", 2, [1]),
+      accessor(44, "VEC3", 2),
+      accessor(68, "SCALAR", 2, [2.5]),
+      accessor(76, "VEC3", 2),
+      accessor(36, "SCALAR", 1, [0]),
+      accessor(44, "VEC3", 1),
+    ],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    nodes: [{ mesh: 0 }],
+    scenes: [{ nodes: [0] }],
+    animations: [clip("Slide", 1, 2), clip(undefined, 3, 4), clip("Hold", 5, 6)],
+  });
+  if (!glb) return Buffer.from(json);
+  const text = Buffer.from(json.padEnd(Math.ceil(json.length / 4) * 4));
+  const word = (value) => {
+    const bytes = Buffer.alloc(4);
+    bytes.writeUInt32LE(value);
+    return bytes;
+  };
+  return Buffer.concat([
+    Buffer.from("glTF"),
+    word(2),
+    word(28 + text.length + data.length),
+    word(text.length),
+    Buffer.from("JSON"),
+    text,
+    word(data.length),
+    Buffer.from("BIN\0"),
+    data,
+  ]);
+}
 const input = process.argv[2] ?? "target/viewer/index.html";
 const source = /^https?:/.test(input) ? new URL(input).href : pathToFileURL(resolve(input)).href;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
@@ -19,7 +82,7 @@ try {
   assert.ok(await unsupported.isDisabled("#webm"));
   assert.ok(await unsupported.isEnabled('#format option[value="gif"]'));
   await unsupported.close();
-  for (const fallback of [true, false]) {
+  for (const fallback of process.env.CPU_ONLY === "1" ? [true] : [true, false]) {
     const page = await browser.newPage({ viewport: { width: 980, height: 690 } });
     const errors = [];
     page.on("pageerror", (error) => {
@@ -54,6 +117,10 @@ try {
     });
     await page.waitForFunction(() => document.querySelector("#light").value === "hdri");
     await page.selectOption("#finish", "copper");
+    await page.selectOption("#light", "strips");
+    await page.locator("#angle").fill("90");
+    assert.equal(await page.textContent("#degrees"), "90°");
+    await page.locator("#angle").fill("0");
     await page.selectOption("#light", "softbox");
     await page.locator("#strength").fill("1.75");
     assert.equal(await page.textContent("#gain"), "1.75×");
@@ -278,8 +345,64 @@ try {
     await model("triangle.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
     await page.waitForFunction(() => document.querySelector("#scene").value === "local");
     assert.equal(await page.textContent("#parts"), "1 part");
-    await page.selectOption("#scene", "bearing");
+    assert.ok(await page.isHidden("#clipControls"));
+    for (const glb of [false, true]) {
+      await model(glb ? "clips.glb" : "clips.gltf", animationFixture(glb));
+      await page.waitForFunction(() => document.querySelector("#duration").value === "1.000 s");
+      assert.deepEqual(await page.locator("#clip option").allTextContents(), [
+        "Slide",
+        "Clip 2",
+        "Hold",
+      ]);
+      await page.selectOption("#clip", "1");
+      assert.equal(await page.textContent("#duration"), "2.500 s");
+      assert.equal(await page.getAttribute("#seek", "max"), "60");
+      await page.fill("#elapsed", "1.25");
+      await page.press("#elapsed", "Enter");
+      await page.waitForFunction(() => document.querySelector("#frame").value === "030");
+      await page.locator("#seek").fill("59");
+      await page.uncheck("#loop");
+      await page.click("#play");
+      await page.waitForFunction(() => document.querySelector("#elapsed").value === "2.500");
+      assert.equal(await page.getAttribute("#play", "aria-label"), "Play");
+      await page.selectOption("#clip", "2");
+      assert.equal(await page.textContent("#duration"), "0.000 s");
+      assert.ok(await page.isDisabled("#play"));
+      await page.selectOption("#clip", "0");
+      assert.ok(await page.isEnabled("#play"));
+      assert.equal(await page.inputValue("#elapsed"), "0.000");
+      await page.selectOption("#clip", "1");
+    }
+    await page.selectOption("#speed", "1");
+    await page.click("#studio summary");
+    await page.selectOption("#format", "gif");
+    if (await page.isEnabled("#animationSamples"))
+      await page.selectOption("#animationSamples", "0");
+    assert.match(await page.textContent("#imageSize"), /30 frames · 12 fps/);
+    const clipFile = page.waitForEvent("download");
+    await page.click("#export");
+    const selected = await clipFile;
+    assert.equal(selected.suggestedFilename(), "clips.gif");
+    const exported = await readFile(await selected.path());
+    const poses = await page.evaluate(async (encoded) => {
+      const decoder = new ImageDecoder({
+        type: "image/gif",
+        data: Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)),
+      });
+      await decoder.tracks.ready;
+      const count = decoder.tracks.selectedTrack.frameCount;
+      const { image } = await decoder.decode({ frameIndex: count - 1 });
+      const end = image.timestamp + image.duration;
+      image.close();
+      decoder.close();
+      return { count, end };
+    }, exported.toString("base64"));
+    assert.deepEqual(poses, { count: 30, end: 2500000 });
     await page.setViewportSize({ width: 390, height: 844 });
+    const controls = await page.locator("#clipControls").boundingBox();
+    assert.ok(controls.x >= 0 && controls.x + controls.width <= 390);
+    await page.selectOption("#scene", "bearing");
+    assert.ok(await page.isHidden("#clipControls"));
     await page.waitForTimeout(200);
     assert.equal(await active(), mode);
     if (mode === "gpu") {

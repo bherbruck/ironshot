@@ -246,6 +246,57 @@ canvas {
   gap: 8px;
   font-size: 12px;
 }
+#clipControls {
+  position: absolute;
+  left: 28px;
+  top: 62px;
+  display: flex;
+  align-items: center;
+  max-width: calc(100% - 56px);
+  font-size: 12px;
+  background: #121924eb;
+  border: 1px solid #ffffff22;
+  border-radius: 8px;
+}
+#clipControls .pick {
+  max-width: 195px;
+}
+.clock,
+.repeat {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-left: 1px solid var(--line);
+  white-space: nowrap;
+}
+.clock {
+  font: 12px var(--mono);
+  color: var(--dim);
+}
+#elapsed {
+  font: inherit;
+  color: var(--text);
+  background: #283241;
+  border-radius: 4px;
+  border: 0;
+  padding: 4px;
+  width: 8ch;
+  text-align: right;
+  appearance: textfield;
+}
+#elapsed::-webkit-inner-spin-button {
+  display: none;
+}
+.repeat,
+#loop {
+  cursor: pointer;
+}
+#loop {
+  accent-color: var(--accent);
+  margin: 0;
+}
 .tools .pick,
 .rack {
   border: 1px solid #ffffff22;
@@ -727,6 +778,11 @@ body[data-backend="cpu"] #led {
   }
 }
 @media (max-width: 710px) {
+  #clipControls {
+    left: 14px;
+    max-width: calc(100% - 28px);
+    top: 14px;
+  }
   #stats {
     top: auto;
     bottom: 19px;
@@ -736,6 +792,20 @@ body[data-backend="cpu"] #led {
     bottom: auto;
     font-size: 10px;
     padding: 5px 9px;
+  }
+}
+@media (max-width: 650px) {
+  #clipControls {
+    top: 58px;
+  }
+  #clipControls:not([hidden]) ~ #progress {
+    top: 104px;
+  }
+  .clock,
+  .repeat {
+    font-size: 11px;
+    padding: 0 7px;
+    gap: 4px;
   }
 }
 @media (max-height: 480px) and (min-width: 651px) {

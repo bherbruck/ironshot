@@ -69,7 +69,9 @@ fn intersect(ray: Ray, near: f32, far: f32, shadow: bool) -> Hit {
 }
 
 fn primary(pixel: vec2f, disk: vec2f) -> Ray {
-    let uv = pixel / vec2f(globals.image.xy);
+    // Use one host-rounded reciprocal for every dispatch. A driver may
+    // otherwise change how repeated divisions by viewport size are lowered.
+    let uv = pixel * bitcast<vec2f>(globals.sampling.zw);
     let offset = (2.*uv.x-1.)*globals.right.xyz + (1.-2.*uv.y)*globals.up.xyz;
     if globals.eye.w == 0. {
         return Ray(globals.eye.xyz + offset, globals.forward.xyz);

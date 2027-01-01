@@ -1,8 +1,8 @@
 //! Frame-indexed assembly edits with camera and lens motion per layer.
-use super::{Args, Backend, Finish, Set, Shot, setup};
+use super::{Args, Backend, Finish, Set, Shot, plate, setup};
 use anyhow::{Context, Result, ensure};
 use ironshot::{
-    Camera, Frame, Lighting, Projection,
+    Camera, Frame, Lighting, Projection, ToneMap,
     animation::FrameRate,
     demo,
     denoise::Denoiser,
@@ -17,7 +17,17 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
+    #[serde(default)]
+    sound: Vec<Vec<super::sound::Strip>>,
     tracks: Vec<Vec<Spec>>,
+    tone_map: Option<Grade>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Grade {
+    Clip,
+    Agx,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +46,13 @@ struct Spec {
     start: u32,
     end: u32,
     input: Option<PathBuf>,
+    plate: Option<PathBuf>,
+    plate_fps: Option<u32>,
+    first: Option<u32>,
+    offset: Option<f64>,
+    fit: Option<plate::Fit>,
+    scale: Option<f32>,
+    position: Option<[f32; 2]>,
     clip: Option<usize>,
     studio: Option<Set>,
     material: Option<Finish>,
@@ -58,7 +75,12 @@ struct Spec {
     keys: Vec<(u32, f64)>,
 }
 
-struct Source {
+enum Source {
+    Scene(Box<SceneSource>),
+    Plate(Box<plate::Plate>),
+}
+
+struct SceneSource {
     shot: Shot,
     spec: Spec,
     zoom: [f32; 2],
@@ -66,8 +88,10 @@ struct Source {
 }
 
 pub(super) struct Edit {
+    pub sound: Vec<Vec<super::sound::Strip>>,
     timeline: Timeline,
     sources: Vec<Source>,
+    active_plates: Vec<usize>,
     denoiser: Option<Denoiser>,
     pub lighting: Lighting,
     pub end: u32,
@@ -83,7 +107,7 @@ impl Edit {
         let mut end = 0;
         for clips in file.tracks {
             let mut track = Track::default();
-            for mut s in clips {
+            for s in clips {
                 ensure!(
                     s.start < s.end && s.end <= 1_000_000,
                     "invalid start or end at shot {}",
@@ -94,27 +118,6 @@ impl Edit {
                     "use one pin for pan or at least four for perspective tracking"
                 );
                 end = end.max(s.end);
-                let mut local = args.clone();
-                local.input = s
-                    .input
-                    .as_ref()
-                    .map(|p| path.parent().unwrap_or(Path::new(".")).join(p));
-                local.clip = s.clip;
-                ensure!(
-                    s.clip.is_none() || (local.input.is_some() && !s.z_up),
-                    "clip requires a Y-up glTF source"
-                );
-                local.z_up = s.z_up;
-                local.material = s.material.or(args.material);
-                local.studio = s.studio.or(args.studio);
-                let zoom = s.zoom.unwrap_or([1.; 2]);
-                ensure!(
-                    zoom.iter().all(|z| (0.01..=100.).contains(z)),
-                    "shot zoom should be in 0.01..100"
-                );
-                s.transparent |= args.transparent;
-                let shot = setup(&local, aspect)
-                    .with_context(|| format!("preparing shot {}", sources.len()))?;
                 let mut clip = Clip::new(
                     sources.len(),
                     rate.time(s.start.into())..rate.time(s.end.into()),
@@ -137,26 +140,39 @@ impl Edit {
                 track
                     .push(clip)
                     .with_context(|| format!("shot {}", sources.len()))?;
-                sources.push(Source {
-                    shot,
-                    spec: s,
-                    zoom,
-                    duration,
-                });
+                let base = path.parent().unwrap_or(Path::new("."));
+                sources.push(
+                    Source::new(s, base, args, aspect, duration)
+                        .with_context(|| format!("preparing shot {}", sources.len()))?,
+                );
             }
             timeline.tracks.push(track);
         }
-        let lighting = sources
-            .first()
-            .context("project has no clips")?
-            .shot
-            .scene
-            .lighting
-            .clone();
+        ensure!(!sources.is_empty(), "project has no clips");
+        let mut lighting = sources
+            .iter()
+            .find_map(|source| match source {
+                Source::Scene(scene) => Some(scene.shot.scene.lighting.clone()),
+                Source::Plate(_) => None,
+            })
+            .unwrap_or_else(|| Lighting {
+                exposure: args.exposure.unwrap_or(0.),
+                ..Default::default()
+            });
+        // A plate-only project should round-trip sRGB bytes by default.
+        // The same grade applies to the whole stack, regardless of order.
+        lighting.tone_map = match file.tone_map {
+            Some(Grade::Clip) => ToneMap::Clip,
+            Some(Grade::Agx) => ToneMap::AgX,
+            None if sources.iter().any(|s| matches!(s, Source::Plate(_))) => ToneMap::Clip,
+            None => lighting.tone_map,
+        };
         ensure!(args.at < end, "requested frame is outside the project");
         Ok(Self {
+            sound: file.sound,
             timeline,
             sources,
+            active_plates: vec![],
             lighting,
             end,
             denoiser: (args.denoise && !args.cycles).then(Denoiser::default),
@@ -171,17 +187,25 @@ impl Edit {
         seed: u32,
     ) -> Result<()> {
         let mut failure = None;
+        let previous = std::mem::take(&mut self.active_plates);
         let (width, height) = (target.width(), target.height());
         let status = self
             .timeline
             .composite(time, target, &self.lighting, |idx, position| {
-                match self.sources[idx].render(
-                    renderer,
-                    position,
-                    [width, height],
-                    seed,
-                    self.denoiser.as_mut(),
-                ) {
+                let result = match &mut self.sources[idx] {
+                    Source::Scene(scene) => scene.render(
+                        renderer,
+                        position,
+                        [width, height],
+                        seed,
+                        self.denoiser.as_mut(),
+                    ),
+                    Source::Plate(plate) => {
+                        self.active_plates.push(idx);
+                        plate.render(position, [width, height])
+                    }
+                };
+                match result {
                     Ok(frame) => Some(frame),
                     Err(e) => {
                         failure = Some(e.context(format!("rendering shot {idx}")));
@@ -189,6 +213,15 @@ impl Edit {
                     }
                 }
             });
+        // Keep one cached frame per visible plate only. Closing the stream
+        // also reaps its decoder process when playback crosses a cut.
+        for idx in previous {
+            if !self.active_plates.contains(&idx)
+                && let Source::Plate(plate) = &mut self.sources[idx]
+            {
+                plate.release();
+            }
+        }
         if let Some(e) = failure {
             return Err(e);
         }
@@ -197,6 +230,71 @@ impl Edit {
 }
 
 impl Source {
+    fn new(mut s: Spec, base: &Path, args: &Args, aspect: f32, duration: Duration) -> Result<Self> {
+        if let Some(path) = &s.plate {
+            ensure!(
+                s.input.is_none()
+                    && s.clip.is_none()
+                    && s.material.is_none()
+                    && s.studio.is_none()
+                    && s.pins.is_empty()
+                    && !s.z_up
+                    && s.zoom.is_none()
+                    && s.pitch == [0.; 2]
+                    && s.orbit == [0.; 2],
+                "plate clips cannot also specify a 3D input or camera controls"
+            );
+            let settings = plate::Settings {
+                fps: s.plate_fps.unwrap_or(args.fps),
+                first: s.first.unwrap_or(0),
+                offset: s.offset.unwrap_or(0.),
+                fit: s.fit.unwrap_or_default(),
+                scale: s.scale.unwrap_or(1.),
+                position: s.position.unwrap_or([0.5; 2]),
+            };
+            return Ok(Self::Plate(Box::new(plate::Plate::new(
+                base.join(path),
+                settings,
+                duration,
+            )?)));
+        }
+        ensure!(
+            s.plate_fps.is_none()
+                && s.first.is_none()
+                && s.offset.is_none()
+                && s.fit.is_none()
+                && s.scale.is_none()
+                && s.position.is_none(),
+            "plate controls require a plate path"
+        );
+        let mut local = args.clone();
+        local.input = s.input.as_ref().map(|p| base.join(p));
+        local.clip = s.clip;
+        ensure!(
+            s.clip.is_none() || (local.input.is_some() && !s.z_up),
+            "clip requires a Y-up glTF source"
+        );
+        local.z_up = s.z_up;
+        local.material = s.material.or(args.material);
+        local.studio = s.studio.or(args.studio);
+        let zoom = s.zoom.unwrap_or([1.; 2]);
+        ensure!(
+            zoom.iter().all(|z| (0.01..=100.).contains(z)),
+            "shot zoom should be in 0.01..100"
+        );
+        s.transparent |= args.transparent;
+
+        let shot = setup(&local, aspect)?;
+        Ok(Self::Scene(Box::new(SceneSource {
+            shot,
+            spec: s,
+            zoom,
+            duration,
+        })))
+    }
+}
+
+impl SceneSource {
     fn pose(&mut self, position: Duration, size: [u32; 2]) -> Result<Camera> {
         let t = position.div_duration_f32(self.duration).clamp(0., 1.);
         let interp = |[a, b]: [f32; 2]| a + (b - a) * t;

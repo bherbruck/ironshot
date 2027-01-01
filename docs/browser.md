@@ -4,13 +4,16 @@
 
 Download [ironshot.html](../dist/ironshot.html) using GitHub's download button and open the saved file in a browser. The page embeds Rust WebAssembly, shaders, controls and notices. It makes no network requests and needs no server. The two built-in scenes are generated at runtime.
 
-The viewer starts paused at the first frame. Use the scene menu to switch between the exploded thrust bearing and the planetary gear train. Open a local model for a turntable animation. For animated glTF or GLB, the viewer uses a fixed camera and plays the first animation clip, including joint skinning and morph weights. Model data stays in the browser.
+The viewer starts paused at the first frame. Use the scene menu to switch between the exploded thrust bearing and the planetary gear train. Open a local static model for a turntable animation. For animated glTF or GLB, choose a clip and inspect its node transforms, joint skinning and morph weights. Model data stays in the browser.
 
 | Control | Action |
 | --- | --- |
 | Space or play button | Start or pause |
 | Left / right arrows | Step one frame |
 | Timeline | Seek to an absolute pose |
+| Animation clip | Switch between animations in a local GLB or glTF |
+| Clip time | Enter seconds and press Enter to inspect an exact pose |
+| Loop | Repeat the clip or stop at its final key |
 | Drag or touch | Orbit relative to the image |
 | Wheel, pinch, + or − | Zoom |
 | R, double click or fit button | Reset view |
@@ -45,6 +48,8 @@ The aperture diameter and axial focus distance use the camera-to-target distance
 
 Two bounces is the default. Try four or more for glass and multiple reflections, or zero to examine direct lighting. **Environment** scales ambient illumination and the studio dome or imported panorama. It leaves the light cards and directional lights unchanged. **Exposure** adjusts the final image in stops.
 
+Choose **Strip lights** for narrow reflections on machined edges. A tall warm light faces the front of the model and a cooler light catches the opposite rim. Use **Rotation** to move the highlights across the surface.
+
 ## Save a still
 
 With **Current view**, **Export PNG** saves the image at its current refinement level. For a larger still, choose a long edge under **PNG size**. The dimensions below the menu preserve the viewport proportions within a budget of 8,388,608 pixels. A 16:9 view can reach 3840 × 2160. Square views use a shorter edge.
@@ -66,7 +71,15 @@ Keep the tab visible while rendering. Progress appears over the preview. Press E
 
 ## Local models
 
-The viewer accepts GLB, self-contained glTF, OBJ and STL with the same geometry restrictions as the native importer. Embed glTF buffers and images. The first clip can contain up to one million combined sampler input and output entries. Browser limits are 32 MiB, 500,000 triangles, 1,500,000 vertices and 8,192 placed primitives. The preflight checks count declared glTF placements, including unused nodes.
+The viewer accepts GLB, self-contained glTF, OBJ and STL with the same geometry restrictions as the native importer. Embed glTF buffers and images. Each selected clip can contain up to one million combined sampler input and output entries. Browser limits are 32 MiB, 500,000 triangles, 1,500,000 vertices and 8,192 placed primitives. The preflight checks count declared glTF placements, including unused nodes.
+
+### Inspect a clip
+
+The clip menu appears above the model when a file contains animations. The first clip loads automatically. The menu uses authored names and numbers unnamed clips in file order. Switching clips loads the requested animation from the local asset, fits a fixed camera to the motion and pauses at time zero. Orbit, zoom, material overrides and studio settings carry over. Only one clip stays decoded. A failed switch leaves the previous clip active.
+
+The clock shows the current time and the time of the last key in seconds. Type a value into the first field to inspect a pose between frames. The timeline steps at 24 frames per second and its right edge shows the exact last key. Turn **Loop** off to stop there during playback. Press play again to restart. A zero-duration pose has no playback or scrubbing controls. The speed menu changes playback and export speed while the clock stays in the animation's original time.
+
+PNG saves the current pose. GIF and WebM render one pass through the selected clip, starting at zero and excluding the terminal pose. A fractional final frame rounds up to a full frame. The viewer adds no transition between the first and last keys.
 
 ## Build the offline artifact
 
@@ -106,6 +119,8 @@ For a CPU-only canvas, pass `player.pixels(width, height)` to `context.putImageD
 
 Use `player.part_at(aspect, x, y)` with the same normalized coordinates as `focus_at`. On a hit, pass the returned instance ID to `player.part_finish(id, "copper")`. Use `"original"` for the authored finish or `"inherit"` to remove that override. Call `player.clear_part_finishes()` to reset every part.
 
+After opening a local asset, enumerate zero-based indices from 0 to `player.clip_count() - 1` and read their labels with `player.clip_name(index)`. Call `player.select_clip(index)` to change clips. Reapply `player.look(...)` if using fitted lights or a floor because the animation bounds may change. Read the current choice with `player.clip_index()` and its duration in seconds with `player.clip_duration()`. Both return `undefined` for a static asset. For an exact pose, pass `duration > 0 ? seconds / duration : 0` to `player.pose` as the phase.
+
 For GIF export create `new wasm_bindgen.GifEncoder(width, height, fps)` with dimensions from 1 to 1280 and a frame rate from 1 to 50. Call `encoder.push(image.data)` once per full RGBA frame. Yield to the browser between frames for cancellation and progress. Call `encoder.finish()` to consume the encoder and return a `Uint8Array` or `encoder.free()` to cancel.
 
 For video export load [movie.js](../web/movie.js) as a classic script and check `await WebMovie.supported()`. Create `new WebMovie(width, height, fps)` with even dimensions. When `movie.busy` is true, wait for another animation frame. Otherwise call `movie.push(canvas, index)` with a zero-based sequential index for each rendered frame. Use `await movie.finish(frameCount)` to get a WebM blob. Call `movie.free()` on completion or cancellation.
@@ -118,4 +133,4 @@ npm install --prefix web --no-save --package-lock=false playwright-core@1.66.1
 node web/tests/browser.mjs dist/ironshot.html
 ```
 
-To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run. The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, failure recovery, timeline controls, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page. Tests ran on Chromium under Windows, including a simulated portrait viewport.
+To test the running Docker viewer, use `node web/tests/browser.mjs http://localhost:8080/` instead of passing the file path. Set `CHROMIUM` to the executable path of an installed Chromium if Playwright has no matching browser in its cache. Use a build with WebCodecs VP8 support. Set `REQUIRE_GPU=1` to require WebGPU in the second renderer run or `CPU_ONLY=1` to skip that run. The suite checks the unavailable-encoder fallback, then exercises CPU rendering with WebGPU hidden and the automatically selected renderer. Both runs validate local imports, GLB and glTF clip selection, exact seeking, failure recovery, timeline controls, part selection, resizing, PNG contents, GIF and WebM cancellation, decoded animation frames and the absence of additional HTTP requests from the page. Tests ran on Chromium under Windows, including a simulated portrait viewport.

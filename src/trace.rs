@@ -9,14 +9,16 @@
 //! Emissive triangles block other lights and cast shadows. Analytic cards
 //! are visible in reflections and do not block other sources. Camera misses
 //! use the backdrop. Even zero-bounce renders sample direct mesh lighting.
+//! At volume collisions, explicit samples of embedded mesh and rectangular
+//! lights are combined with phase-function samples.
 //!
 //! For glass and participating media use closed, consistently wound shells.
 //! Set [Material::transmission](crate::Material::transmission) to one,
 //! define absorption and scattering in inverse scene units, and increase
 //! [PathTracer::bounces] to cover every crossed interface and volume event.
 //! The medium stack assumes nested solids. It does not resolve overlapping
-//! boundaries. Use [PreparedScene::with_caustics] to focus directional and
-//! rectangular lights through glass onto opaque surfaces.
+//! boundaries. Use [PreparedScene::with_caustics] to focus directional,
+//! rectangular and emissive mesh lights through glass onto opaque surfaces.
 //!
 //! For opaque wax or resin set [Material::subsurface](crate::Material::subsurface)
 //! and [Material::scattering](crate::Material::scattering) above zero on a

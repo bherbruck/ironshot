@@ -74,7 +74,12 @@ impl Globals {
                 let (w, h) = d.dimensions();
                 [w as f32, h as f32, d.rotation(), d.strength()]
             }),
-            sampling: [u32::from(world.distribution.enabled), 0, 0, 0],
+            sampling: [
+                u32::from(world.distribution.enabled),
+                0, // band origin, set per dispatch
+                (1.0 / size.width as f32).to_bits(),
+                (1.0 / size.height as f32).to_bits(),
+            ],
         }
     }
 }

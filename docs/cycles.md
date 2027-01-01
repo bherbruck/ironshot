@@ -17,7 +17,7 @@ Use `--cycles` alone for CPU rendering, or add `--gpu` for the first supported c
 
 For a Rust host enable the `cycles` feature, construct [Cycles](../src/cycles.rs) with the desired settings and call `Renderer::render_frame`. The renderer keeps a Blender process open across successive calls. The bridge starts Blender with factory settings and automatic script execution disabled. Each call transfers the current visible geometry and PBR textures via GLB, plus camera, lighting and material properties. Blender reconstructs the shot and returns a linear RGBA EXR. Ironshot applies the output grade and uses its own rasterizer for picking keys and projected depth. A camera move still incurs scene transfer and import costs. Use the native preview backend for interaction.
 
-The GLB and BLEND exports default to a single pose. The packed BLEND includes the camera, materials, lights and baked environment. The GLB contains geometry, surface data and source identifiers. Existing Blender files cannot be used as input. Differences in tangent orientation, light sampling, lens limits, scattering and color transforms can change the output. Saving directly from Blender uses its own display transform.
+The GLB and BLEND exports default to a single pose. The packed BLEND includes the camera, materials, lights and baked environment. The GLB contains geometry, surface data and source identifiers. To render an existing Blender scene with its own graph, use [native Blender input](blend.md). Differences in tangent orientation, light sampling, lens limits, scattering and color transforms can change the output. Saving directly from Blender uses its own display transform.
 
 ## Export animation
 

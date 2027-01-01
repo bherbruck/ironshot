@@ -17,13 +17,18 @@
 //! # Ok::<(), ironshot::geometry::GeometryError>(())
 //! ```
 
+mod bevel;
 mod extrusion;
+mod polygon;
 mod refine;
 pub mod sdf;
 mod sections;
 mod strands;
 
-pub use extrusion::{extrude, rounded_rectangle};
+pub use bevel::{BevelOptions, bevel};
+pub use extrusion::{
+    ExtrudeOptions, extrude, extrude_polygon, extrude_with_holes, rounded_rectangle,
+};
 pub use refine::{Displacement, displace, displace_height, subdivide_loop};
 pub use sections::{LoftOptions, Section, loft, loft_with, sweep, sweep_oval};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};

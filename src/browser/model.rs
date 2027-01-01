@@ -10,12 +10,45 @@ const MAX_VERTICES: usize = MAX_TRIANGLES * 3;
 const COMPLEX: &str =
     "Simplify the model to at most 500,000 triangles, 1,500,000 vertices and 8,192 parts.";
 
+#[derive(Debug)]
+struct Clip {
+    name: String,
+    valid: Result<(), &'static str>,
+}
+
+// Keep one active decoded clip. Additional clips are loaded on demand from
+// the same local asset, without retaining a separate mesh per animation.
+pub(super) struct Animation {
+    bytes: Vec<u8>,
+    clips: Vec<Clip>,
+    pub index: usize,
+    pub motion: import::Motion,
+}
+
+impl Animation {
+    pub fn len(&self) -> usize {
+        self.clips.len()
+    }
+
+    pub fn name(&self, index: usize) -> Option<&str> {
+        self.clips.get(index).map(|c| c.name.as_str())
+    }
+
+    pub fn load(&self, index: usize) -> Result<(Scene, import::Motion), String> {
+        self.clips
+            .get(index)
+            .ok_or("Unknown animation clip.")?
+            .valid?;
+        import::gltf_animated(&self.bytes, index).map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 fn load(name: &str, bytes: &[u8]) -> Result<Scene, String> {
     open(name, bytes).map(|(scene, _)| scene)
 }
 
-pub(super) fn open(name: &str, bytes: &[u8]) -> Result<(Scene, Option<import::Motion>), String> {
+pub(super) fn open(name: &str, bytes: &[u8]) -> Result<(Scene, Option<Animation>), String> {
     let mut motion = None;
     if bytes.is_empty() {
         return Err("The model file is empty.".into());
@@ -29,9 +62,16 @@ pub(super) fn open(name: &str, bytes: &[u8]) -> Result<(Scene, Option<import::Mo
         .unwrap_or_default();
     let mut scene = match extension.as_str() {
         "glb" | "gltf" => {
-            if check_gltf(bytes)? {
+            let clips = check_gltf(bytes)?;
+            if let Some(first) = clips.first() {
+                first.valid?;
                 let (scene, clip) = import::gltf_animated(bytes, 0).map_err(|e| e.to_string())?;
-                motion = Some(clip);
+                motion = Some(Animation {
+                    bytes: bytes.to_vec(),
+                    clips,
+                    index: 0,
+                    motion: clip,
+                });
                 scene
             } else {
                 import::gltf_scene(bytes).map_err(|e| e.to_string())?
@@ -108,7 +148,7 @@ fn check_obj(text: &str) -> Result<(), String> {
 
 // Check expanded geometry before asking the shared importer to allocate it.
 // Count every declared node, including nodes outside the default scene.
-fn check_gltf(bytes: &[u8]) -> Result<bool, String> {
+fn check_gltf(bytes: &[u8]) -> Result<Vec<Clip>, String> {
     use gltf::json::{Root, validation::Checked};
     let doc = if bytes.starts_with(b"glTF") {
         let word = bytes.get(8..12).ok_or("Incomplete GLB header.")?;
@@ -173,7 +213,7 @@ fn check_gltf(bytes: &[u8]) -> Result<bool, String> {
         }
     }
     // Repeated references to one accessor may expand into many decoded tracks.
-    if let Some(clip) = doc.animations.first() {
+    let validate = |clip: &gltf::json::Animation| {
         let mut entries = 1_000_000_u64;
         for sampler in &clip.samplers {
             for index in [sampler.input, sampler.output] {
@@ -186,8 +226,23 @@ fn check_gltf(bytes: &[u8]) -> Result<bool, String> {
                     .ok_or("Animation exceeds one million input and output values.")?;
             }
         }
-    }
-    Ok(!doc.animations.is_empty())
+        Ok(())
+    };
+    Ok(doc
+        .animations
+        .iter()
+        .enumerate()
+        .map(|(index, clip)| Clip {
+            name: clip
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Clip {}", index + 1)),
+            valid: validate(clip),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -256,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn first_clip_moves_the_mesh_with_a_fixed_camera() {
+    fn clips_seek_with_a_fixed_camera_and_switch_without_losing_materials() {
         let bin: Vec<_> = [
             0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 4., 0., 0.,
         ]
@@ -269,7 +324,8 @@ mod tests {
         "materials""#, r#"},
         {"bufferView":0,"byteOffset":36,"componentType":5126,"type":"SCALAR","count":2,"min":[0],"max":[1]},
         {"bufferView":0,"byteOffset":44,"componentType":5126,"type":"VEC3","count":2}],
-        "animations":[{"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2}]}],
+        "animations":[{"name":"Slide","channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2}]},
+        {"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}],"samplers":[{"input":1,"output":2,"interpolation":"STEP"}]}],
         "materials""#);
         let mut shot = super::super::Shot::open("move.gltf", json.as_bytes()).unwrap();
         let view = super::super::View {
@@ -284,6 +340,28 @@ mod tests {
         assert_eq!(shot.scene.instances[0].transform.w_axis.x, 2.);
         shot.sample(0., view);
         assert_eq!(shot.scene.instances[0].transform.w_axis.x, 0.);
+        let clips = shot.animation().unwrap();
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips.name(0), Some("Slide"));
+        assert_eq!(clips.name(1), Some("Clip 2"));
+        assert_eq!(clips.motion.duration(), 1.);
+        let id = shot.scene.instances[0].id;
+        shot.part_finish(id, "copper").unwrap();
+        shot.select_clip(1).unwrap();
+        assert_eq!(
+            shot.scene.instances[0].material.albedo,
+            Material::copper().albedo
+        );
+        shot.sample(0.5, view);
+        assert_eq!(shot.scene.instances[0].transform.w_axis.x, 0.);
+        shot.sample(1., view);
+        assert_eq!(shot.scene.instances[0].transform.w_axis.x, 4.);
+        assert!(shot.select_clip(2).is_err());
+        assert_eq!(shot.animation().unwrap().index, 1);
+        assert_eq!(shot.scene.instances[0].transform.w_axis.x, 4.);
+        shot.select_clip(0).unwrap();
+        shot.sample(0.5, view);
+        assert_eq!(shot.scene.instances[0].transform.w_axis.x, 2.);
     }
 
     #[test]

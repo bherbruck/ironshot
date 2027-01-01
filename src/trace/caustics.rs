@@ -10,7 +10,7 @@ use source::Sources;
 use std::f32::consts::PI;
 
 /// Opt-in forward transport through closed glass objects from directional
-/// lights and rectangular cards. HDR environments and mesh lights continue
+/// lights, rectangular cards and emissive meshes. HDR environments continue
 /// to use the ordinary camera path estimator.
 #[derive(Debug, Clone, Copy)]
 pub struct Caustics {
@@ -79,7 +79,7 @@ impl PreparedScene<'_> {
             self.settings.seed ^ 0x62e2_49c1,
             index % 1024,
         );
-        let (target, mut ray, mut flux) = sources.emit(sample, options.photons)?;
+        let (target, mut ray, mut flux) = sources.emit(self, sample, options.photons)?;
         let mut media = Media::default();
         for depth in 0..=options.max_interfaces {
             let hit = self.bvh.intersect(&ray, 0.0, f32::INFINITY, false)?;
@@ -123,7 +123,7 @@ impl PreparedScene<'_> {
                 incoming,
                 hit.front_face,
                 sample,
-                5 + 3 * usize::from(depth),
+                6 + 3 * usize::from(depth),
             )?;
             // Exterior reflections belong to camera paths. Internal reflections
             // including total internal reflection remain part of this chain.
@@ -155,7 +155,7 @@ impl PhotonMap {
         {
             return None;
         }
-        let sources = Sources::new(scene.scene);
+        let sources = Sources::new(scene);
         if sources.is_empty() {
             return None;
         }

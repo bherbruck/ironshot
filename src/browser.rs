@@ -18,7 +18,7 @@ enum Source {
     Bearing,
     Planetary,
     Model,
-    Animated(Box<crate::import::Motion>, Vec3, Vec3),
+    Animated(Box<model::Animation>, Vec3, Vec3),
 }
 
 struct Shot {
@@ -45,7 +45,8 @@ impl Shot {
             Source::Bearing => view::pose(&mut self.scene, true, phase, view),
             Source::Model => view::pose(&mut self.original, false, phase, view),
             Source::Animated(clip, lo, hi) => {
-                clip.pose(&mut self.scene, phase * clip.duration());
+                clip.motion
+                    .pose(&mut self.scene, phase * clip.motion.duration());
                 view::adjust(Camera::fit(*lo, *hi, view.aspect), view)
             }
             Source::Planetary => {
@@ -90,12 +91,39 @@ impl Shot {
     fn open(name: &str, bytes: &[u8]) -> Result<Self, String> {
         let (scene, motion) = model::open(name, bytes)?;
         let source = if let Some(clip) = motion {
-            let (lo, hi) = clip.sampled_bounds(&scene).ok_or("Empty animation")?;
+            let (lo, hi) = clip
+                .motion
+                .sampled_bounds(&scene)
+                .ok_or("Empty animation")?;
             Source::Animated(Box::new(clip), lo, hi)
         } else {
             Source::Model
         };
         Ok(Self::new(scene, source))
+    }
+    fn animation(&self) -> Option<&model::Animation> {
+        match &self.source {
+            Source::Animated(clip, ..) => Some(clip),
+            _ => None,
+        }
+    }
+    fn select_clip(&mut self, index: usize) -> Result<(), String> {
+        let Source::Animated(clip, lo, hi) = &mut self.source else {
+            return Err("This model has no animation clips.".into());
+        };
+        if index == clip.index {
+            return Ok(());
+        }
+        // Retain the old pose on failed selection. Replace every mesh and
+        // transform on success so inactive skin/morph tracks return to rest.
+        let (scene, motion) = clip.load(index)?;
+        let bounds = motion.sampled_bounds(&scene).ok_or("Empty animation")?;
+        (*lo, *hi) = bounds;
+        clip.motion = motion;
+        clip.index = index;
+        self.scene.instances = scene.instances;
+        self.apply_materials();
+        Ok(())
     }
 }
 

@@ -6,6 +6,40 @@ import { runInNewContext } from "node:vm";
 const source = readFileSync(new URL("../timeline.js", import.meta.url), "utf8");
 const Timeline = runInNewContext(source + "\nTimeline");
 
+test("clips preserve authored duration, partial frames and the final pose", () => {
+  const t = Timeline.clip(1.03);
+  assert.equal(t.maxFrame, 25);
+  assert.equal(t.length, 25);
+  t.seekSeconds(0.515);
+  assert.equal(t.phase(), 0.5);
+  assert.equal(t.frame, 12);
+  t.seek(t.maxFrame);
+  assert.equal(t.phase(), 1);
+  assert.equal(t.seconds(), 1.03);
+  t.play(0);
+  assert.equal(t.frame, 0);
+  t.tick(1545);
+  assert.ok(Math.abs(t.phase() - 0.5) < 1e-6);
+  t.loop = false;
+  t.tick(2100);
+  assert.equal(t.playing, false);
+  assert.equal(t.phase(), 1);
+  const plan = runInNewContext(source + "\nanimationPlan");
+  assert.equal(plan(t, 2).frames, 13);
+  assert.ok(t.phase(24) < 1);
+});
+
+test("single-pose clips never advance or divide by zero", () => {
+  const t = Timeline.clip(0);
+  t.play(0);
+  t.seek(1);
+  t.tick(100);
+  assert.equal(t.playing, false);
+  assert.equal(t.maxFrame, 0);
+  assert.equal(t.phase(), 0);
+  assert.equal(t.seconds(), 0);
+});
+
 test("starts paused and advances only at frame boundaries", () => {
   const t = new Timeline(96, 24);
   assert.equal(t.playing, false);

@@ -1,8 +1,9 @@
 //! Accept a ray only when its first hit is its chosen part, so
 //! overlapping glass projections never count the same beam twice.
-use super::{Ray, Sample};
-use crate::{Scene, shading::AreaLight};
-use glam::Vec3;
+use super::super::emitters::luminance;
+use super::{PreparedScene, Ray, Sample};
+use crate::shading::AreaLight;
+use glam::{Vec2, Vec3};
 use std::f32::consts::TAU;
 
 enum Beam {
@@ -14,7 +15,8 @@ enum Beam {
         flux: Vec3,
     },
     Cone {
-        light: AreaLight,
+        // None samples the scene-wide mesh distribution.
+        light: Option<AreaLight>,
         center: Vec3,
         radius: f32,
     },
@@ -33,7 +35,8 @@ pub(super) struct Sources {
 }
 
 impl Sources {
-    pub fn new(scene: &Scene) -> Self {
+    pub fn new(prepared: &PreparedScene<'_>) -> Self {
+        let scene = prepared.scene;
         let mut sources = Self::default();
         let Some((lo, hi)) = scene.bounds() else {
             return sources;
@@ -67,7 +70,7 @@ impl Sources {
                 let flux = light.radiance * (width * height);
                 sources.push(
                     id,
-                    flux,
+                    luminance(flux),
                     Beam::Parallel {
                         center: center + w * depth,
                         u: x * width,
@@ -87,9 +90,36 @@ impl Sources {
                 let estimate = light.radiance * (angle * light.area() * cosine.abs().max(0.1));
                 sources.push(
                     id,
+                    luminance(estimate),
+                    Beam::Cone {
+                        light: Some(light),
+                        center,
+                        radius,
+                    },
+                );
+            }
+            if !prepared.emitters.is_empty() {
+                // Estimate the projected solid angle over a few strata of
+                // the power CDF. This only allocates launches among targets.
+                // The photon itself uses the exact sampled area and cone PDFs.
+                let mut angle = 0.0;
+                for i in 0..8 {
+                    let choice = (i as f32 + 0.5) / 8.0;
+                    if let Some(p) =
+                        prepared
+                            .emitters
+                            .point(scene, center, choice, Vec2::splat(0.5))
+                    {
+                        let cosine = p.normal.dot(p.position.normalize_or_zero()).abs();
+                        angle += cone_width(radius, p.position.length_squared()) * cosine.max(0.1);
+                    }
+                }
+                let estimate = prepared.emitters.power() * f64::from(TAU * angle / 8.0);
+                sources.push(
+                    id,
                     estimate,
                     Beam::Cone {
-                        light,
+                        light: None,
                         center,
                         radius,
                     },
@@ -99,8 +129,7 @@ impl Sources {
         sources
     }
 
-    fn push(&mut self, instance: usize, energy: Vec3, beam: Beam) {
-        let mass = f64::from(energy.dot(Vec3::new(0.2126, 0.7152, 0.0722)));
+    fn push(&mut self, instance: usize, mass: f64, beam: Beam) {
         if !mass.is_finite() || mass <= 0.0 {
             return;
         }
@@ -117,7 +146,12 @@ impl Sources {
         self.targets.is_empty()
     }
 
-    pub fn emit(&self, sample: Sample, photons: u32) -> Option<(usize, Ray, Vec3)> {
+    pub fn emit(
+        &self,
+        prepared: &PreparedScene<'_>,
+        sample: Sample,
+        photons: u32,
+    ) -> Option<(usize, Ray, Vec3)> {
         let choice = f64::from(sample.draw(2)) * self.total;
         let target = self
             .targets
@@ -138,23 +172,46 @@ impl Sources {
                 center,
                 radius,
             } => {
-                let point = light.point(sample.pair(0));
+                let (mut point, normal, two_sided, power) = if let Some(card) = light {
+                    (
+                        card.point(sample.pair(0)),
+                        card.normal(),
+                        card.two_sided,
+                        card.radiance * card.area(),
+                    )
+                } else {
+                    let p = prepared.emitters.point(
+                        prepared.scene,
+                        Vec3::ZERO,
+                        sample.draw(5),
+                        sample.pair(0),
+                    )?;
+                    (
+                        p.position,
+                        p.normal,
+                        true,
+                        p.radiance * p.area_pdf.recip() as f32,
+                    )
+                };
                 let delta = center - point;
-                let axis = delta.try_normalize().unwrap_or_else(|| light.normal());
+                let axis = delta.try_normalize().unwrap_or(normal);
                 let cap = cone_width(radius, delta.length_squared());
                 let height = cap * sample.draw(3);
                 let radial = (height * (2.0 - height)).sqrt();
                 let (sin, cos) = (TAU * sample.draw(4)).sin_cos();
                 let (x, y) = axis.any_orthonormal_pair();
                 let direction = (axis * (1.0 - height) + radial * (x * cos + y * sin)).normalize();
-                let mut cosine = direction.dot(light.normal());
-                if light.two_sided {
-                    cosine = cosine.abs();
-                }
+                let facing = direction.dot(normal);
+                let cosine = if two_sided { facing.abs() } else { facing };
                 if cosine <= 0.0 {
                     return None;
                 }
-                let flux = light.radiance * (cosine * light.area() * TAU * cap);
+                if light.is_none() {
+                    // Offset from the actual emitting surface on the launch side.
+                    let bias = (point.abs().max_element() + radius) * 8.0 * f32::EPSILON;
+                    point += normal * (facing.signum() * bias);
+                }
+                let flux = power * (cosine * TAU * cap);
                 (Ray::new(point, direction), flux)
             }
         };

@@ -7,7 +7,9 @@
     gpu = $("gpu");
   const scene = $("scene"),
     backend = $("backend"),
-    seek = $("seek");
+    seek = $("seek"),
+    clip = $("clip"),
+    elapsed = $("elapsed");
   const loading = $("loading");
   const trace = new IdleTrace();
   const quality = $("quality");
@@ -56,6 +58,7 @@
       return;
     }
     if (timeline.playing) raf = requestAnimationFrame(advance);
+    else syncPlay();
   }
   function advance(now) {
     raf = 0;
@@ -222,9 +225,9 @@
     backend.options[0].disabled = true;
     useBackend("cpu");
   }
-  function pose(aspect, index = timeline.frame) {
+  function pose(aspect, index) {
     engine.pose(
-      index / timeline.length,
+      timeline.phase(index),
       aspect,
       orbit.yaw,
       orbit.pitch,
@@ -279,20 +282,31 @@
     } else {
       paintCpu(width, height);
     }
-    showFrame(timeline.frame);
+    showFrame();
   }
-  function showFrame(index) {
+  function showFrame(frame) {
+    const index = frame ?? timeline.frame;
     seek.value = index;
-    seek.parentElement.style.setProperty("--played", (100 * index) / (timeline.length - 1) + "%");
+    seek.parentElement.style.setProperty(
+      "--played",
+      (100 * index) / Math.max(1, timeline.maxFrame) + "%",
+    );
     $("frame").value = pad(index);
+    if (timeline.duration !== null && document.activeElement !== elapsed) {
+      elapsed.value = timeline.seconds(frame).toFixed(3);
+    }
   }
-  function toggle(play) {
-    if (play) timeline.play(performance.now());
-    else timeline.pause();
+  function syncPlay() {
+    const play = timeline.playing;
     $("play").setAttribute("aria-label", play ? "Pause" : "Play");
     $("play")
       .querySelector("use")
       .setAttribute("href", play ? "#pause" : "#start");
+  }
+  function toggle(play) {
+    if (play) timeline.play(performance.now());
+    else timeline.pause();
+    syncPlay();
     cancelAnimationFrame(raf);
     raf = 0;
     queueDraw();
@@ -316,25 +330,52 @@
     document.body.removeAttribute("data-bright");
     $("degrees").value = "0°";
     $("stops").value = "0.0 EV";
-    timeline = new Timeline(name === "planetary" ? 288 : name === "bearing" ? 96 : 192, 24);
-    timeline.setSpeed(Number($("speed").value), performance.now());
-    exportOptions();
-    seek.max = timeline.length - 1;
-    $("total").textContent = " / " + pad(timeline.length - 1);
-    $("marks").replaceChildren();
-    for (let i = 0; i <= 4; i++) {
-      const tick = document.createElement("span");
-      tick.textContent = pad(Math.min(timeline.length - 1, (i * timeline.length) / 4));
-      $("marks").append(tick);
+    const clips = document.createDocumentFragment();
+    const count = engine.clip_count();
+    for (let i = 0; i < count; i++) {
+      clips.append(new Option(engine.clip_name(i), String(i)));
     }
+    clip.replaceChildren(clips);
+    $("clipControls").hidden = !count;
+    $("loop").checked = true;
+    setupTimeline();
     $("parts").textContent =
       engine.parts().toLocaleString("en-US") + (engine.parts() === 1 ? " part" : " parts");
-    $("tris").textContent = engine.triangles().toLocaleString("en-US") + " triangles";
+    const triangles = engine.triangles();
+    $("tris").textContent =
+      triangles.toLocaleString("en-US") + (triangles === 1 ? " triangle" : " triangles");
     orbit.reset();
     if (name === "planetary") {
       orbit.pitch = 0.19;
       orbit.yaw = 0.12;
     }
+  }
+  function setupTimeline() {
+    const duration = engine.clip_duration();
+    if (duration !== undefined) {
+      timeline = Timeline.clip(duration);
+      timeline.loop = $("loop").checked;
+      clip.value = String(engine.clip_index());
+      clip.title = clip.selectedOptions[0].textContent;
+      elapsed.max = duration;
+      $("duration").value = duration.toFixed(3) + " s";
+    } else {
+      timeline = new Timeline(current === "planetary" ? 288 : current === "bearing" ? 96 : 192, 24);
+    }
+    timeline.setSpeed(Number($("speed").value), performance.now());
+    exportOptions();
+    for (const id of ["prev", "nextFrame", "seek", "play", "loop", "elapsed"]) {
+      $(id).disabled = !timeline.maxFrame;
+    }
+    seek.max = timeline.maxFrame;
+    $("total").textContent = " / " + pad(timeline.maxFrame);
+    $("marks").replaceChildren();
+    for (let i = 0; i <= 4; i++) {
+      const tick = document.createElement("span");
+      tick.textContent = pad(Math.min(timeline.maxFrame, Math.round((i * timeline.length) / 4)));
+      $("marks").append(tick);
+    }
+    showFrame();
     toggle(false);
   }
   async function openModel(file) {
@@ -695,6 +736,28 @@
       queueDraw();
     };
     seek.oninput = () => jump(Number(seek.value));
+    clip.onchange = () => {
+      try {
+        engine.select_clip(Number(clip.value));
+        setupTimeline();
+        applyLook();
+      } catch (error) {
+        clip.value = String(engine.clip_index());
+        notify(error);
+      }
+    };
+    elapsed.onfocus = () => toggle(false);
+    elapsed.onchange = () => {
+      if (Number.isFinite(elapsed.valueAsNumber)) timeline.seekSeconds(elapsed.valueAsNumber);
+      elapsed.value = timeline.seconds().toFixed(3);
+      toggle(false);
+    };
+    elapsed.onkeydown = (event) => {
+      if (event.key === "Enter") elapsed.blur();
+    };
+    $("loop").onchange = () => {
+      timeline.loop = $("loop").checked;
+    };
     scene.onchange = () => {
       try {
         if (scene.value === "local") engine.open(localModel.name, localModel.bytes);

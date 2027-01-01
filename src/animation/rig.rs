@@ -27,6 +27,9 @@ use crate::{Mesh, MeshError, Transform};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use std::{sync::Arc, time::Duration};
 
+mod ik;
+pub use ik::{IkError, IkTarget};
+
 #[derive(Debug, thiserror::Error)]
 pub enum RigError {
     #[error("a skeleton must contain at least one joint")]
@@ -93,6 +96,11 @@ impl Skeleton {
         &self.0.joints
     }
 
+    /// The original joint transforms before applying animation or constraints.
+    pub fn bind_pose(&self) -> Result<Pose, RigError> {
+        self.evaluate(|_, bind| bind)
+    }
+
     /// Compose an externally solved pose from parent-relative transforms.
     pub fn pose(&self, locals: &[Transform]) -> Result<Pose, RigError> {
         if locals.len() != self.joints().len() {
@@ -104,8 +112,11 @@ impl Skeleton {
     fn evaluate(&self, local: impl Fn(usize, Transform) -> Transform) -> Result<Pose, RigError> {
         let mut global = Vec::with_capacity(self.joints().len());
         let mut palette = Vec::with_capacity(self.joints().len());
+        let mut locals = Vec::with_capacity(self.joints().len());
         for (i, joint) in self.joints().iter().enumerate() {
-            let model = compose(&global, i, joint.parent, local(i, joint.bind))?;
+            let value = local(i, joint.bind);
+            let model = compose(&global, i, joint.parent, value)?;
+            locals.push(value);
             let matrix = model * self.0.inverse[i];
             if !matrix.is_finite() {
                 return Err(RigError::Transform(i));
@@ -115,6 +126,7 @@ impl Skeleton {
         }
         Ok(Pose {
             skeleton: self.clone(),
+            locals,
             global,
             palette,
         })
@@ -144,11 +156,21 @@ fn compose(
 #[derive(Clone, Debug)]
 pub struct Pose {
     skeleton: Skeleton,
+    locals: Vec<Transform>,
     global: Vec<Mat4>,
     palette: Vec<Mat4>,
 }
 
 impl Pose {
+    pub fn skeleton(&self) -> &Skeleton {
+        &self.skeleton
+    }
+
+    /// Exact parent-relative transforms, including every animated scale.
+    pub fn local_transforms(&self) -> &[Transform] {
+        &self.locals
+    }
+
     /// Model-space transforms for attaching rigid parts in joint coordinates.
     pub fn joint_matrices(&self) -> &[Mat4] {
         &self.global

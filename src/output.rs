@@ -12,7 +12,7 @@ pub enum Output<'a> {
     Exr(&'a Path),
     Video(Video),
     Gif(Box<gif::Encoder<BufWriter<File>>>),
-    Sequence(&'a Path),
+    Sequence(&'a Path, bool),
     Bench,
 }
 
@@ -59,7 +59,7 @@ impl<'a> Output<'a> {
             }
             None => {
                 fs::create_dir_all(path)?;
-                Ok(Self::Sequence(path))
+                Ok(Self::Sequence(path, args.exr_sequence))
             }
             _ => bail!("use .png, .exr, .gif, .mp4, .mov, or a directory without an extension"),
         }
@@ -69,7 +69,17 @@ impl<'a> Output<'a> {
             Self::Exr(path) => save_exr(path, frame)?,
             Self::Video(video) => video.write(frame)?,
             Self::Still(path) => save_png(path, frame)?,
-            Self::Sequence(dir) => save_png(&dir.join(format!("f{index:06}.png")), frame)?,
+            Self::Sequence(dir, exr) => {
+                let tmp = tempfile::NamedTempFile::new_in(*dir)?;
+                let ext = if *exr {
+                    save_exr(tmp.path(), frame)?;
+                    "exr"
+                } else {
+                    save_png(tmp.path(), frame)?;
+                    "png"
+                };
+                tmp.persist(dir.join(format!("f{index:06}.{ext}")))?;
+            }
             Self::Gif(encoder) => {
                 let mut pixels = frame.rgba().to_vec();
                 let mut image = gif::Frame::from_rgba_speed(

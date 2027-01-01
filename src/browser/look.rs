@@ -48,7 +48,7 @@ impl Shot {
         self.apply_materials();
     }
 
-    fn apply_materials(&mut self) {
+    pub(super) fn apply_materials(&mut self) {
         for (part, original) in self
             .scene
             .instances
@@ -109,6 +109,18 @@ impl Shot {
         let mut light = self.original.lighting.clone();
         let yaw = angle.to_radians();
         let rotate = Quat::from_rotation_y(yaw);
+        let card = |offset: Vec3, width: f32, height: f32, radiance| {
+            let offset = rotate * offset;
+            let normal = -offset.normalize();
+            let u = normal.cross(Vec3::Y).normalize();
+            let v = normal.cross(u);
+            AreaLight::new(
+                center + radius * offset,
+                u * (width * radius),
+                v * (height * radius),
+                radiance,
+            )
+        };
         match studio {
             "original" => {}
             "hdri" => {
@@ -126,6 +138,23 @@ impl Shot {
                 for key in &mut light.lights {
                     key.radiance *= 0.12;
                 }
+            }
+            "strips" => {
+                // Two tall cards produce narrow reflections along rounded
+                // edges. Counterbalance cool rim light with a warm key.
+                light.background = vec3(0.007, 0.009, 0.015);
+                light.ambient = Vec3::splat(0.04);
+                light.studio = Some(Studio {
+                    intensity: 0.18,
+                    rotation: 0.,
+                });
+                for lamp in &mut light.lights {
+                    lamp.radiance *= 0.2;
+                }
+                light.areas = vec![
+                    card(vec3(-1.35, 0.75, 1.05), 0.45, 2.2, vec3(8., 7.2, 6.4)),
+                    card(vec3(1.25, 0.45, -1.1), 0.36, 2.5, vec3(4.8, 7.5, 11.)),
+                ];
             }
             "softbox" | "warm" => {
                 let warm = studio == "warm";
@@ -147,21 +176,12 @@ impl Shot {
                 for key in &mut light.lights {
                     key.radiance *= 0.32;
                 }
-                let offset = rotate * vec3(-1.1, 1.65, 1.2);
-                let normal = -offset.normalize();
-                let u = normal.cross(Vec3::Y).normalize();
-                let v = normal.cross(u);
                 let color = if warm {
                     vec3(7.5, 4.3, 2.1)
                 } else {
                     vec3(5.8, 6., 6.2)
                 };
-                light.areas = vec![AreaLight::new(
-                    center + radius * offset,
-                    u * (1.8 * radius),
-                    v * (1.25 * radius),
-                    color,
-                )];
+                light.areas = vec![card(vec3(-1.1, 1.65, 1.2), 1.8, 1.25, color)];
             }
             _ => return Err("Unknown studio".into()),
         }
@@ -283,6 +303,22 @@ mod tests {
         shot.scene.validate().unwrap();
     }
 
+    #[test]
+    fn strip_lights_face_the_model_and_rotate_together() {
+        let mut shot = Shot::example("bearing").unwrap();
+        let (lo, hi) = shot.original.bounds().unwrap();
+        let center = (lo + hi) * 0.5;
+        shot.look("original", "strips", 0., 0., false, 1.).unwrap();
+        let first = shot.scene.lighting.areas.clone();
+        assert_eq!(first.len(), 2);
+        shot.look("original", "strips", 0., 90., false, 1.).unwrap();
+        for (a, b) in first.iter().zip(&shot.scene.lighting.areas) {
+            assert!(b.u.cross(b.v).dot(center - b.center) > 0.);
+            assert!(b.u.length() < b.v.length() / 4.);
+            assert!((a.center - b.center).length() > 0.1);
+        }
+        shot.scene.validate().unwrap();
+    }
     #[test]
     fn material_changes_are_reversible_and_preserve_pose() {
         let mut shot = Shot::example("bearing").unwrap();

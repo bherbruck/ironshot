@@ -1,0 +1,243 @@
+//! Offline inspection of decoded images and per-frame render reporting.
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use ironshot::{
+    Frame,
+    qa::{self, History, Picture},
+};
+use serde_json::json;
+use std::{
+    fs,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Subcommand)]
+pub(super) enum Command {
+    /// Print PNG/JPEG measurements and an optional reference comparison as JSON.
+    Measure {
+        image: PathBuf,
+        reference: Option<PathBuf>,
+        /// Exclude pixels within this RGB distance of the reference corner.
+        #[arg(long, requires = "reference")]
+        mask_background: Option<u8>,
+        /// Fail after printing the result if the RGB mean absolute error is higher.
+        #[arg(long, requires = "reference")]
+        max_mae: Option<f64>,
+        #[arg(long, requires = "reference")]
+        min_ssim: Option<f64>,
+    },
+    /// Inspect a directory of numbered PNG/JPEG frames, in numeric order.
+    Qa {
+        directory: PathBuf,
+        /// Include a last-to-first seam measurement.
+        #[arg(long = "loop")]
+        looping: bool,
+        /// Fail on a frame-to-frame luma jump above this mean level.
+        #[arg(long)]
+        max_step: Option<f64>,
+        /// Fail on a one-frame luma excursion above this mean level.
+        #[arg(long)]
+        max_pop: Option<f64>,
+        /// Fail if any frame differs from the first one.
+        #[arg(long)]
+        frozen: bool,
+    },
+}
+
+fn decode(path: &Path) -> Result<image::RgbaImage> {
+    let mut source = image::ImageReader::open(path)?.with_guessed_format()?;
+    ensure!(
+        matches!(
+            source.format(),
+            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+        ),
+        "expected PNG or JPEG"
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    source.limits(limits);
+    Ok(source.decode()?.into_rgba8())
+}
+fn view(i: &image::RgbaImage) -> Result<Picture<'_>> {
+    Ok(Picture::new(i.width(), i.height(), i.as_raw())?)
+}
+
+fn numbered(path: &Path) -> Option<(u64, String)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let id = stem[prefix.len()..].parse().ok()?;
+    Some((id, prefix.to_owned()))
+}
+
+impl Command {
+    pub fn run(self) -> Result<()> {
+        match self {
+            Self::Measure {
+                image,
+                reference,
+                mask_background,
+                max_mae,
+                min_ssim,
+            } => {
+                ensure!(
+                    max_mae.is_none_or(|v| (0.0..=255.).contains(&v))
+                        && min_ssim.is_none_or(|v| (-1.0..=1.).contains(&v)),
+                    "invalid comparison threshold"
+                );
+                let data =
+                    decode(&image).with_context(|| format!("decoding {}", image.display()))?;
+                let picture = view(&data)?;
+                let diff = if let Some(path) = reference {
+                    let reference =
+                        decode(&path).with_context(|| format!("decoding {}", path.display()))?;
+                    Some(picture.compare(view(&reference)?, mask_background)?)
+                } else {
+                    None
+                };
+                let passed = diff.as_ref().is_none_or(|d| {
+                    max_mae.is_none_or(|m| d.mae <= m) && min_ssim.is_none_or(|s| d.block_ssim >= s)
+                });
+                println!(
+                    "{}",
+                    json!({"metrics":picture.measure(),"difference":diff,"pass":passed})
+                );
+                ensure!(passed, "comparison exceeded thresholds");
+            }
+            Self::Qa {
+                directory,
+                looping,
+                max_step,
+                max_pop,
+                frozen,
+            } => {
+                ensure!(
+                    [max_step, max_pop]
+                        .into_iter()
+                        .flatten()
+                        .all(|v| (0.0..=255.).contains(&v)),
+                    "invalid luma threshold"
+                );
+                let mut files = Vec::new();
+                for file in fs::read_dir(directory)? {
+                    let path = file?.path();
+                    if path.is_file()
+                        && let Some((id, prefix)) = numbered(&path)
+                    {
+                        files.push((id, prefix, path));
+                    }
+                }
+                files.sort_unstable();
+                ensure!(!files.is_empty(), "no numbered PNG or JPEG frames");
+                ensure!(
+                    !looping || files.len() > 1,
+                    "a loop needs at least two frames"
+                );
+                let mut history = History::default();
+                let mut first = None;
+                let mut problems = Vec::new();
+                let stdout = std::io::stdout();
+                let mut out = BufWriter::new(stdout.lock());
+                for (i, (id, prefix, path)) in files.iter().enumerate() {
+                    ensure!(prefix == &files[0].1, "ambiguous filename prefixes");
+                    if i > 0 && files[i - 1].0.checked_add(1) != Some(*id) {
+                        problems.push((*id, "nonconsecutive"));
+                    }
+                    let data =
+                        decode(path).with_context(|| format!("decoding {}", path.display()))?;
+                    let picture = view(&data)?;
+                    let metrics = picture.measure();
+                    let changes = history.push(picture)?;
+                    let original = first.get_or_insert_with(|| metrics.rgba_sha256.clone());
+                    if frozen && original != &metrics.rgba_sha256 {
+                        problems.push((*id, "changed"));
+                    }
+                    if changes.luma_step.zip(max_step).is_some_and(|(v, m)| v > m) {
+                        problems.push((*id, "jump"));
+                    }
+                    if changes
+                        .previous_pop
+                        .zip(max_pop)
+                        .is_some_and(|(v, m)| v > m)
+                    {
+                        problems.push((files[i - 1].0, "pop"));
+                    }
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"frame":id,"metrics":metrics,"changes":changes})
+                    )?;
+                }
+                let seam = if looping { history.seam() } else { None };
+                if seam.zip(max_step).is_some_and(|(v, m)| v > m) {
+                    problems.push((files[0].0, "seam"));
+                }
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"count":files.len(),"pass":problems.is_empty(),"problems":problems,"seam":seam})
+                )?;
+                out.flush()?;
+                ensure!(problems.is_empty(), "{} sequence issues", problems.len());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Report<'a> {
+    history: History,
+    file: tempfile::NamedTempFile,
+    path: &'a Path,
+    count: u64,
+}
+impl<'a> Report<'a> {
+    pub fn create(path: &'a Path) -> Result<Self> {
+        ensure!(
+            !path.exists(),
+            "QA report already exists: {}",
+            path.display()
+        );
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Ok(Self {
+            history: History::default(),
+            file: tempfile::NamedTempFile::new_in(parent)?,
+            path,
+            count: 0,
+        })
+    }
+    pub fn push(&mut self, frame: &Frame, index: u64) -> Result<()> {
+        let picture = Picture::from_frame(frame);
+        let changes = self.history.push(picture)?;
+        let parts = qa::parts(frame);
+        let edges = parts
+            .iter()
+            .filter_map(|(&id, p)| p.touches_edge.then_some(id))
+            .collect::<Vec<_>>();
+        writeln!(
+            self.file,
+            "{}",
+            json!({"frame":index,"metrics":picture.measure(),"changes":changes,"parts":parts,"edge_ids":edges})
+        )?;
+        self.count += 1;
+        Ok(())
+    }
+    pub fn finish(mut self) -> Result<()> {
+        writeln!(
+            self.file,
+            "{}",
+            json!({"count":self.count,"seam":self.history.seam()})
+        )?;
+        self.file.flush()?;
+        self.file.persist_noclobber(self.path)?;
+        Ok(())
+    }
+}

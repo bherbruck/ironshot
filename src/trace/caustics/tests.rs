@@ -145,19 +145,69 @@ fn area_source_focus_and_blockers() {
     assert_eq!(center(&dark, 1.), Vec3::ZERO);
 }
 
-/// Index-matched glass introduces no bending. Its area-light estimate
-/// should match the unobstructed panel, including when camera paths have
-/// enough bounces to traverse both interfaces and reach the same source.
 #[test]
 fn area_paths_are_not_counted_again_after_refraction() {
+    check_refraction(false);
+}
+
+#[test]
+fn mesh_paths_are_not_counted_again_after_refraction() {
+    check_refraction(true);
+}
+
+#[test]
+fn textured_mesh_photons_follow_the_emitting_stripe() {
+    let mut scene = studio(true, 1.5, 1.0);
+    scene.lighting.lights.clear();
+    // Transform just the bright red stripe of the textured panel over
+    // the lens. The remaining seven eighths contribute no photons.
+    let mut panel = crate::trace::tests::textured_emitter()
+        .instances
+        .pop()
+        .unwrap();
+    panel.material.emission = Vec3::splat(512.0);
+    panel.transform = Mat4::from_translation(Vec3::new(0.875, 0., 2.))
+        * Mat4::from_scale(Vec3::new(1., 0.125, 1.));
+    scene.push(panel);
+    let prepared = prepare(&scene, 4096, 0.22);
+    // Uniform area sampling would waste most of the budget on black.
+    assert!(prepared.caustic_photons() > 500);
+    let color = center(&prepared, 1.0);
+    assert!(color.x > 0.2 && color.y + color.z == 0.0, "{color:?}");
+}
+
+/// Index-matched glass introduces no bending. Its estimate should match
+/// the unobstructed panel, including when camera paths have enough bounces
+/// to traverse both interfaces and reach the same source.
+fn check_refraction(mesh: bool) {
     let mut scene = studio(false, 1.0, 1.0);
     scene.lighting.lights.clear();
-    scene.lighting.areas.push(AreaLight::new(
-        Vec3::Z * 4.,
-        Vec3::X * 1.5,
-        -Vec3::Y * 1.5,
-        Vec3::splat(8.),
-    ));
+    let panel = AreaLight::new(Vec3::Z * 4., Vec3::X * 1.5, -Vec3::Y * 1.5, Vec3::splat(8.));
+    if mesh {
+        let lamp = crate::Mesh::new(
+            [
+                glam::Vec2::ZERO,
+                glam::Vec2::X,
+                glam::Vec2::ONE,
+                glam::Vec2::Y,
+            ]
+            .map(|uv| panel.point(uv))
+            .to_vec(),
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        scene.push(Instance::new(
+            lamp,
+            Material {
+                emission: panel.radiance,
+                albedo: Vec3::ZERO,
+                base_ior: 1.0,
+                ..Default::default()
+            },
+        ));
+    } else {
+        scene.lighting.areas.push(panel);
+    }
     let camera = Camera {
         eye: Vec3::new(4.0, 0.0, 0.8),
         target: Vec3::ZERO,

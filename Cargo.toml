@@ -22,13 +22,13 @@ required-features = ["cli"]
 [features]
 graphics = ["dep:tiny-skia", "dep:rustybuzz", "dep:unicode-bidi", "dep:unicode-script"]
 default = ["cli"]
-cli = ["dep:clap", "dep:gif", "dep:png", "cycles", "graphics", "dep:serde"]
+cli = ["dep:clap", "dep:gif", "dep:png", "cycles", "graphics", "dep:serde", "dep:sha2"]
 cycles = ["import", "dep:anyhow", "dep:exr", "dep:tempfile"]
 import = ["dep:gltf", "dep:base64", "dep:image", "dep:serde_json"]
 
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
 
-browser = ["dep:gif", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+browser = ["gltf/names", "dep:gif", "import", "gpu", "wgpu/webgpu", "dep:web-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { version = "=0.2.129", optional = true }
@@ -36,6 +36,8 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 web-sys = { version = "0.3", features = ["HtmlCanvasElement","CanvasRenderingContext2d","ImageData"], optional = true }
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
+spade = "2.15.1"
 rustybuzz = { version = "0.20.1", optional = true }
 unicode-bidi = { version = "0.3", optional = true }
 unicode-script = { version = "0.5", optional = true }

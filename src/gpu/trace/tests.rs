@@ -461,18 +461,19 @@ fn repeated_banded_frames_are_identical() {
     crate::demo::animate(&mut scene, 0.22);
     // Non-aligned final band exercises the lower image boundary.
     let mut frame = Frame::new(521, 349).unwrap();
+    frame.enable_linear();
     let camera = crate::demo::camera(frame.aspect()).orbit(-20_f32.to_radians(), 0.);
     tracer.render_frame(&scene, &camera, &mut frame).unwrap();
-    let expected = frame.rgba().to_vec();
+    let expected = frame.clone();
     assert!(frame.ids.iter().any(|&id| id != 0));
     for i in 1..16 {
         tracer.render_frame(&scene, &camera, &mut frame).unwrap();
-        let changed = frame
-            .rgba()
-            .iter()
-            .zip(&expected)
-            .filter(|(a, b)| a != b)
-            .count();
-        assert_eq!(changed, 0, "frame {i}");
+        // Small changes in primary rays can alter picks or depth before
+        // half-float rounding and the display transform hide them.
+        assert!(frame.ids == expected.ids, "IDs in frame {i}");
+        assert!(frame.faces == expected.faces, "faces in frame {i}");
+        assert!(frame.depth == expected.depth, "depth in frame {i}");
+        assert!(frame.linear == expected.linear, "radiance in frame {i}");
+        assert!(frame.rgba == expected.rgba, "color in frame {i}");
     }
 }

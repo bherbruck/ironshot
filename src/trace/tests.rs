@@ -401,6 +401,64 @@ fn mesh_mis_and_direct_agree_with_independent_area_integral() {
 }
 
 #[test]
+fn hidden_mesh_light_illuminates_receiver_only_via_a_second_surface() {
+    let mut scene = dark();
+    scene.push(plane(0.5, 0.0));
+    // The lamp is behind the receiver. Only the ceiling above the eye
+    // can reflect its light onto the front of the receiver.
+    scene.push(plane(5.0, 4.0));
+    let mut lamp = plane(0.005, -1.0).with_transform(Mat4::from_translation(2.0 * Vec3::X));
+    lamp.material.emission = Vec3::Y * 1_000_000.0;
+    scene.push(lamp);
+    assert_eq!(sample_center(&scene, 64, 0), Vec3::ZERO);
+    let indirect = sample_center(&scene, 512, 1);
+    assert_eq!(indirect.x + indirect.z, 0.0);
+    assert!(indirect.y > 0.02, "{indirect:?}");
+    scene.instances[1].visible = false;
+    assert_eq!(sample_center(&scene, 64, 2), Vec3::ZERO);
+}
+
+#[test]
+fn volume_scattering_samples_embedded_mesh_light_with_beer_attenuation() {
+    let mut scene = dark();
+    let glass = Material {
+        base_ior: 1.0,
+        scattering: 1.0,
+        phase_g: 0.4,
+        absorption: Vec3::new(0.0, 0.5, 2.0),
+        ..Material::glass()
+    };
+    scene.push(Instance::new(
+        crate::geometry::cuboid(Vec3::splat(8.0)).unwrap(),
+        glass,
+    ));
+    // A tiny backlight of unit area times radiance is half a unit
+    // behind the eye. Both the camera and light are inside the volume.
+    let mut lamp = plane(0.005, 3.5);
+    lamp.material.emission = Vec3::splat(10_000.0);
+    scene.push(lamp);
+    // Integrate the single-scattering term down the seven-unit viewing
+    // segment, approximating the small panel by its point limit.
+    let mut reference = Vec3::ZERO;
+    let dt = 7.0 / 4096.0;
+    let phase =
+        (1.0 - glass.phase_g) / (4.0 * std::f32::consts::PI * (1.0 + glass.phase_g).powi(2));
+    for i in 0..4096 {
+        let t = (i as f32 + 0.5) * dt;
+        let d = t + 0.5;
+        let visibility = (-(glass.absorption + Vec3::ONE) * (t + d)).exp();
+        reference += visibility * (phase * dt / (d * d));
+    }
+    let actual = sample_center(&scene, 1024, 0);
+    assert!(
+        (actual / reference - Vec3::ONE).abs().max_element() < 0.01,
+        "{actual:?} vs {reference:?}"
+    );
+    scene.push(plane(1.0, 3.25));
+    assert_eq!(sample_center(&scene, 128, 0), Vec3::ZERO);
+}
+
+#[test]
 fn primary_mesh_emission_is_not_mis_weighted() {
     let mut scene = dark();
     let mut light = plane(3.0, 0.0);
@@ -412,7 +470,7 @@ fn primary_mesh_emission_is_not_mis_weighted() {
     );
 }
 
-fn textured_emitter() -> Scene {
+pub(super) fn textured_emitter() -> Scene {
     use crate::texture::{Filter, Texture, TextureMap, TextureSet};
     let mut scene = lit_square(1.0, Vec3::splat(10.0));
     let panel = &mut scene.instances[1];
