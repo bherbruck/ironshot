@@ -1,0 +1,60 @@
+// node web/tests/compare.mjs path/to/ironshot [comparison URL]
+// Install playwright-core and set CHROMIUM as described in docs/browser.md.
+import { chromium } from "playwright-core";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const binary = process.argv[2] ? resolve(process.argv[2]) : "ironshot";
+const url = process.argv[3] ?? pathToFileURL(resolve("docs/compare/index.html")).href;
+const browser = await chromium.launch({
+  executablePath: process.env.CHROMIUM,
+  args: ["--disable-gpu"],
+});
+try {
+  const page = await browser.newPage({ viewport: { width: 820, height: 800 } });
+  await page.goto(url + "#glass/query");
+  const menu = page.locator("#version");
+  const candidate = page.locator("#native");
+  const slider = page.locator("input");
+  assert.equal(await menu.inputValue(), "query");
+  for (const scene of ["bearing", "dial", "glass", "mesh", "layers"]) {
+    await page.click(`button[data-id="${scene}"]`);
+    await page.waitForSelector(`#native[src="${scene}-native.png"]`);
+    const keys = await menu.locator("option").evaluateAll(options => options.map(o => o.value));
+    assert.equal(keys.length, scene === "glass" ? 4 : 2);
+    for (const key of keys) {
+      await menu.selectOption(key);
+      const left = `${scene}-${key}.png`;
+      const right = `${scene}-cycles.png`;
+      await page.waitForSelector(`#native[src="${left}"]`);
+      await page.evaluate(() => Promise.all([...document.images].map(i => i.decode())));
+      assert.equal(await page.locator("#a").getAttribute("href"), left);
+      assert.equal(await page.locator("#b").getAttribute("href"), right);
+      const { difference: d } = JSON.parse(execFileSync(binary, [
+        "measure", "docs/compare/" + left, "docs/compare/" + right,
+      ]));
+      assert.equal(await page.locator("#metric b").textContent(), d.mae.toFixed(3));
+      const detail = await page.locator("#detail").textContent();
+      assert(detail.includes(d.rmse.toFixed(3)) && detail.includes(d.peak + " at (" + d.worst.join(", ") + ")"));
+      await page.click("#diff");
+      assert(await slider.isHidden());
+      assert.equal(await candidate.evaluate(n => getComputedStyle(n).mixBlendMode), "difference");
+      assert.equal(await page.locator("#images").evaluate(n => getComputedStyle(n).filter), "brightness(8)");
+      await page.click("#diff");
+      assert(await slider.isVisible());
+    }
+    await slider.press("End");
+    assert.equal(await slider.inputValue(), "100");
+    await slider.press("Home");
+    assert.equal(await slider.inputValue(), "0");
+  }
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto(url + "#glass/legacy");
+  await page.waitForSelector('#native[src="glass-legacy.png"]');
+  assert(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
+  console.log("Verified comparison controls and 12 sets of PNG measurements");
+} finally {
+  await browser.close();
+}

@@ -38,6 +38,15 @@ select{font:inherit;border:1px solid #394454;background:#141a21;color:white;bord
 output{font-variant-numeric:tabular-nums;font-size:14px;color:#c6ced9}
 output b{color:#ffb27b}
 figure{margin-top:14px}
+#images{position:absolute;inset:0;isolation:isolate}
+.difference #images{filter:brightness(8)}
+.difference #native{clip-path:none;mix-blend-mode:difference}
+.difference #handle,.difference input,.difference figcaption{display:none}
+#stats{display:flex;gap:4px 20px;flex-wrap:wrap;align-items:center;margin:12px 0 8px}
+#stats small{font-variant-numeric:tabular-nums}
+#stats strong{font-weight:600;color:#e6ebf3}
+#instruction{display:block}
+[hidden]{display:none!important}
 @media(max-width:640px){nav{margin-bottom:18px}button{padding:7px 10px}#handle:after{width:30px;line-height:30px}figcaption{inset:6px 6px auto}figcaption span{font-size:11px}}
 </style>
 <main>
@@ -50,17 +59,22 @@ figure{margin-top:14px}
 <button data-id="layers" aria-pressed="false">Cutouts</button>
 </div></header>
 <div id="versions">
-<label>Left image <select id="version"><option value="native">Current build</option><option value="previous">Film preview</option></select></label>
-<output id="metric" for="version"></output>
+<label>Left image <select id="version"><option value="native">GPU compute</option><option value="previous">Film preview</option></select></label>
+<button type="button" id="diff" aria-pressed="false">Difference ×8</button>
+</div>
+<div id="stats" aria-live="polite">
+<output id="metric" for="version"></output><small id="detail"></small>
 </div>
 <figure>
+<div id="images">
 <img id="cycles" src="bearing-cycles.png" alt="Cycles rendering">
 <img id="native" src="bearing-native.png" alt="Ironshot rendering">
+</div>
 <div id="handle"></div>
 <figcaption><span id="label">Ironshot · GPU</span><span>Cycles · OptiX</span></figcaption>
 <input type="range" aria-label="Ironshot image coverage" min="0" max="100" step=".1" value="50">
 </figure>
-<small>Drag the divider or focus it and use the arrow keys. Both images are 1280 × 720 with 128 samples per pixel and <span id="depth">eight</span> bounces.</small>
+<small><span id="instruction">Drag the divider or focus it and use the arrow keys.</span> Both images are 1280 × 720 with 128 samples per pixel and <span id="depth">eight</span> bounces.</small>
 <p id="note" aria-live="polite"></p>
 <footer><span><a id="a" href="bearing-native.png">Ironshot PNG</a> &nbsp; · &nbsp; <a id="b" href="bearing-cycles.png">Cycles PNG</a></span>
 <a id="guide" href="https://github.com/bherbruck/ironshot/blob/main/docs/cycles.md">How these were rendered ↗</a></footer>
@@ -71,37 +85,73 @@ const notes = {
  mesh:"Two triangular lights illuminate a steel sphere. Compare the reflected highlights and shadows at the foot of each light. Switch the left image between CPU and GPU.",
  bearing:"Strip lights reveal the edges of the races and reflections in the steel balls. Look closely at the bronze cage and the holes on the right.",
  dial:"The machined dial uses the same baked color, roughness, metalness and normal maps in both renderers. Compare the circular tooling marks.",
- glass:"The same dial in glass tests multi-bounce transmission and a ground shadow. Watch the inner rim and the contact with the floor."
+ glass:"The same dial in glass tests multi-bounce transmission and a ground shadow. Switch between Vulkan ray queries before and after the fix. Look at the inner rim and the floor seen through the dial."
 };
 const slider=document.querySelector("input");
 slider.oninput=()=>slider.parentElement.style.setProperty("--pos",slider.value+"%");
 const version=document.getElementById("version");
-const errors={layers:[1.502,1.421],mesh:[1.099,1.256],bearing:[0.775,0.919],dial:[2.126,2.130],glass:[1.538,4.310]};
-let selected="bearing";
-version.onchange=()=>select(selected);
-function select(id){
- const hasCPU=scene=>scene==="mesh"||scene==="layers";
- const compareCPU=hasCPU(id);
- if (compareCPU !== hasCPU(selected)) version.selectedIndex=0;
- selected=id;
- version.options[0].textContent=compareCPU?"GPU":"Current build";
- version.options[1].value=compareCPU?"cpu":"previous";
- version.options[1].textContent=compareCPU?"CPU":"Film preview";
- document.getElementById("depth").textContent=id==="mesh"?"two":"eight";
- document.getElementById("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+(id==="layers"?"compare/airflow.md":"cycles.md");
- const previous=version.selectedIndex===1;
- document.getElementById("label").textContent=previous?(compareCPU?"Ironshot · CPU":"Ironshot · Film preview"):"Ironshot · GPU";
- const error=errors[id][previous?1:0].toFixed(3);
- document.getElementById("metric").innerHTML="Mean RGB error vs Cycles &nbsp;<b>"+error+"</b> / 255";
- for(const button of document.querySelectorAll("button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));
- for (const [target,link] of [["native","a"],["cycles","b"]]){
-  const file=id+"-"+(target==="native"?version.value:target)+".png";
-  document.getElementById(target).src=file;
-  document.getElementById(link).href=file;
+// [mean absolute error, RMS error, peak absolute error, first peak x, first peak y]
+// Verified against the decoded PNG pairs by web/tests/compare.mjs.
+const errors={
+ "bearing": {
+  "native": [0.775,2.53,116,883,558],
+  "previous": [0.919,2.916,116,883,558]
+ },
+ "dial": {
+  "native": [2.126,5.587,70,569,178],
+  "previous": [2.13,5.596,70,569,178]
+ },
+ "glass": {
+  "legacy": [2.134,5.319,181,402,533],
+  "native": [1.538,4.694,181,402,533],
+  "previous": [4.31,8.488,181,402,533],
+  "query": [1.539,4.695,181,402,533]
+ },
+ "layers": {
+  "cpu": [1.421,3.256,149,319,489],
+  "native": [1.502,3.214,68,359,122]
+ },
+ "mesh": {
+  "cpu": [1.256,2.907,204,596,524],
+  "native": [1.099,2.465,133,207,118]
  }
- document.getElementById("note").textContent=notes[id];
+};
+const names={native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
+const byId=id=>document.getElementById(id);
+function select(scene,requested){
+ const id=Object.hasOwn(errors,scene)?scene:"bearing";
+ const options=errors[id];
+ const key=Object.hasOwn(options,requested)?requested:"native";
+ version.replaceChildren(...Object.keys(names).filter(k=>Object.hasOwn(options,k)).map(k=>new Option(names[k],k)));
+ version.value=key;
+ byId("depth").textContent=id==="mesh"?"two":"eight";
+ const guide=id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ byId("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+guide;
+ byId("label").textContent="Ironshot · "+names[key];
+ const [mean,rms,peak,x,y]=options[key];
+ byId("metric").innerHTML="Mean RGB error vs Cycles &nbsp;<b>"+mean.toFixed(3)+"</b> / 255";
+ byId("detail").innerHTML="RMS <strong>"+rms.toFixed(3)+"</strong> &nbsp; Peak <strong>"+peak+"</strong> at ("+x+", "+y+")";
+ for(const button of document.querySelectorAll("#choices button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));
+ for(const [target,link] of [["native","a"],["cycles","b"]]){
+  const file=id+"-"+(target==="native"?key:target)+".png";
+  byId(target).src=file;
+  byId(link).href=file;
+ }
+ byId("native").alt=names[key]+" rendering of "+id;
+ byId("cycles").alt="Cycles rendering of "+id;
+ byId("note").textContent=notes[id];
+ version.onchange=()=>location.hash=id+"/"+version.value;
 }
-for(const button of document.querySelectorAll("button")) button.onclick=()=>select(button.dataset.id);
-select(Object.hasOwn(notes,location.hash.slice(1))?location.hash.slice(1):"bearing");
+byId("diff").onclick=()=>{
+ const enabled=document.querySelector("figure").classList.toggle("difference");
+ byId("diff").setAttribute("aria-pressed",String(enabled));
+ byId("instruction").textContent=enabled?
+  "Absolute RGB differences from Cycles amplified 8×. Black means a match. Values above 31 saturate.":
+  "Drag the divider or focus it and use the arrow keys.";
+};
+for(const button of document.querySelectorAll("#choices button")) button.onclick=()=>location.hash=button.dataset.id;
+function restore(){select(...location.hash.slice(1).split("/"));}
+window.addEventListener("hashchange",restore);
+restore();
 </script>
 </html>
