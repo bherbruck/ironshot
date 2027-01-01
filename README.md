@@ -4,7 +4,7 @@
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
-**[Try Celadon](https://bherbruck.github.io/ironshot/#celadon)** · [Compare three frames with Bloodshot](https://bherbruck.github.io/ironshot/compare/celadon/) · [Denoising options](docs/denoising.md)
+**[Try Celadon](https://bherbruck.github.io/ironshot/#celadon)** · [Compare all 120 frames with Bloodshot](https://bherbruck.github.io/ironshot/compare/celadon/) · [Download all 240 PNGs](https://github.com/bherbruck/ironshot/releases/download/celadon-preview/celadon-frames.zip) · [Denoising options](docs/denoising.md)
 
 Celadon is a [direct Rust port](src/celadon.rs) of [Anomaly’s original Bloodshot film](https://github.com/anomalyco/bloodshot/blob/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2/src/examples/flagship/celadon.blood). The projection lens, thrust bearing and F6 coupling were created for Ironshot. The projects under [examples/bloodshot](examples/bloodshot/) exercise Bloodshot’s project format.
 
@@ -20,7 +20,7 @@ Pause the lens animation to refine the WebGPU image. Under **Camera & light path
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/fresnel-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/fresnel-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/fresnel-preview/ironshot.html) · [Watch Lens](https://github.com/bherbruck/ironshot/releases/download/fresnel-preview/lens.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/fresnel-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/fresnel-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/celadon-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/celadon-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/celadon-preview/ironshot.html) · [Watch Lens](https://github.com/bherbruck/ironshot/releases/download/fresnel-preview/lens.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/fresnel-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/celadon-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
