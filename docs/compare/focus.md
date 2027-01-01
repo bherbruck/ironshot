@@ -32,6 +32,48 @@ The loop transition into frame 0 had a temporal error of 0.5564. The largest sin
 
 This study uses one animated assembly. The Blender bridge imports each evaluated pose. These results do not establish support for arbitrary Blender lighting or animation graphs. The bearing is a useful test of highlights on machined metal, with little coverage of participating media or soft materials.
 
+## Choosing a preview budget
+
+For this assembly, use the raster preview to check pose and framing. For a quick look at reflections, try **16 samples with spatial denoising**. It averaged 1.123 levels of RGB error against the 64-sample denoised Cycles sequence. At 64 samples, spatial denoising improved that to 0.888.
+
+Each row covers all 96 poses at 960 × 540. The reference stays fixed as the Ironshot sample count changes. Follow a filter link to see frame 17 at full size, or open the [Cycles reference](focus/cycles/f000017.png). The [864 per-frame measurements](focus-samples.csv) include the last-to-first transition in row 0 of each run.
+
+| Samples | Filter · frame 17 | Mean RGB error | Mean change error | Change at loop | Mean block SSIM |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | [None](focus/samples/raw4.png) | 3.685 | 3.096 | 1.455 | 0.90528 |
+| 4 | [Spatial](focus/samples/denoised4.png) | 2.196 | 2.257 | 1.145 | 0.95027 |
+| 4 | [Temporal](focus/samples/temporal4.png) | 2.116 | 2.079 | 3.269 | 0.97256 |
+| 16 | [None](focus/samples/raw16.png) | 1.808 | 1.701 | 0.860 | 0.95732 |
+| 16 | [Spatial](focus/samples/denoised16.png) | 1.123 | 1.225 | 0.703 | 0.98493 |
+| 16 | [Temporal](focus/samples/temporal16.png) | 1.580 | 1.574 | 1.866 | 0.98314 |
+| 64 | [None](focus/samples/raw64.png) | 1.034 | 1.001 | 0.553 | 0.98440 |
+| 64 | [Spatial](focus/query/f000017.png) | 0.888 | 0.925 | 0.556 | 0.99241 |
+| 64 | [Temporal](focus/samples/temporal64.png) | 1.333 | 1.364 | 1.355 | 0.98661 |
+
+Temporal filtering helped the four-sample mean, but its worst change error was at the loop. Each run begins at frame 0 with empty history. Temporal mode varies the seed each frame, so both history and noise differ from the spatial runs. The 16- and 64-sample spatial runs had lower errors than their temporal counterparts. This result applies to this moving, reflective assembly and the specific reference above.
+
+To repeat the sweep, render the `cycles` directory once using the command below. Set the Ironshot `--trace` count to 4, 16 or 64. Omit `--denoise` for unfiltered output or replace it with `--temporal` to accumulate history. Use a fresh output directory for each run, then compare it against `cycles` with `qa --reference` and `--loop`.
+
+## Render time
+
+The Windows x64 build ran on an RTX 4090 with Vulkan, driver 621.01 and ten Rayon threads. Each entry reports the median of three full-sequence frame averages from the CLI. The timer includes pose evaluation, rendering and any requested denoising. It excludes file encoding, display and host application work. Shader caches and device load can affect the first frame.
+
+| Scene | Frame size | Settings | Mean time per frame |
+| --- | --- | --- | ---: |
+| F6 coupling, 144 frames | 1280 × 720 | GPU raster preview | 2.71 ms |
+| Bearing, 96 frames | 960 × 540 | GPU raster preview | 1.66 ms |
+| Bearing, 96 frames | 960 × 540 | Vulkan ray queries, 64 samples, eight bounces, spatial denoising | 154.03 ms |
+
+In single extra passes over the bearing, four samples took 11.35 ms/frame unfiltered and 21.95 ms/frame with spatial denoising. At 16 samples those times were 31.87 and 45.01 ms/frame. At 64 samples the unfiltered pass took 141.78 ms/frame. To measure another budget, change `--trace` in the last command. Remove `--denoise` for the unfiltered pass.
+
+The GPU tracer checks each visible part's bounds against the light's beam before choosing a sampler. It can skip the extra sampling code when the beam footprint will always be larger in area than the panel. The optimized build reproduced every pixel of the 96 original Ironshot frames on this device. The [test](../../src/gpu/trace/world.rs) covers all 96 poses, volume events and narrow beams.
+
+```sh
+ironshot examples/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --studio focus --gpu --width 1280 --height 720 --bench
+ironshot --gpu --studio focus --width 960 --height 540 --frames 96 --fps 24 --bench
+ironshot --gpu --ray-query --studio focus --width 960 --height 540 --trace 64 --bounces 8 --denoise --frames 96 --fps 24 --bench
+```
+
 ## Reproduce
 
 Build with the GPU feature. Install Blender for the reference, and point `IRONSHOT_BLENDER` at its executable if needed.
