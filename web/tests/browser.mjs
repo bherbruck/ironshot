@@ -1003,7 +1003,14 @@ try {
     const layerBytes = await readFile(await (await layersEvent).path());
     await page.click("#deleteShot");
     await model("layers.ironshot", layerBytes);
-    await page.waitForFunction(() => document.querySelectorAll("#strip button").length === 2);
+    // Observe the restored seek without issuing another seek.
+    await page.waitForFunction(() => {
+      const canvas = document.getElementById("program");
+      return document.querySelectorAll("#strip button").length === 2 &&
+        document.getElementById("frame").value === "006" &&
+        document.getElementById("opacity").value === "40" &&
+        canvas.width > 1;
+    });
     if (mode === "cpu")
       assert.ok(beforeLayers === (await programPixels()), "Layered project restores all pixels");
     const pngEvent = page.waitForEvent("download");

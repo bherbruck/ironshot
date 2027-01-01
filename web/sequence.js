@@ -172,7 +172,10 @@ class SequenceRenderer {
     const canvas = this.output;
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
-    const output = canvas.getContext("2d", { alpha: true });
+    // Keep the CPU timeline on a software canvas. Switching its backing
+    // store after frequent reads changes rounding of partially covered RGB
+    // when the browser unpremultiplies a saved PNG.
+    const output = canvas.getContext("2d", { alpha: true, willReadFrequently: !device });
     // No copy or readback for ordinary GPU cuts. Composite only when needed.
     const direct = layers.length === 1 && layers[0].opacity === 1 && !layers[0].shot.transparent;
     if (!direct) {
