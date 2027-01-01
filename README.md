@@ -4,9 +4,11 @@
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
+**[Try the Focus studio](https://bherbruck.github.io/ironshot/#focus)** · [Compare all 96 animation frames](https://bherbruck.github.io/ironshot/compare/focus/) · [Desktop and browser stills](https://bherbruck.github.io/ironshot/compare/#focus/query) · [Area lighting guide](docs/area-lights.md)
+
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/pins-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/pins-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/pins-preview/ironshot.html) · [Watch Weave](https://github.com/bherbruck/ironshot/releases/download/pins-preview/weave.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/pins-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/pins-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/focus-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/focus-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/focus-preview/ironshot.html) · [Watch Focus](https://github.com/bherbruck/ironshot/releases/download/focus-preview/focus.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/focus-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/focus-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
@@ -49,6 +51,10 @@ Across those same eight frames, Chrome exports from the original MP4 edit differ
 **[Edit a Blender material in your browser](https://bherbruck.github.io/ironshot/#patina)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#patina/query) · [Export a material](docs/blender-shaders.md)
 
 Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Static maps are shared across frames. Animated inputs update at the clip time. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
+
+[Editable Focus shot](https://github.com/bherbruck/ironshot/releases/download/focus-preview/focus.ironshot) · [Both PNG sequences and measurements](https://github.com/bherbruck/ironshot/releases/download/focus-preview/focus-frames.zip) · [Filter and sample settings](docs/compare/focus.md#choosing-a-preview-budget) · [Render settings and results](docs/compare/focus.md)
+
+The 96-frame bearing study compares Vulkan ray queries against Blender Cycles. Across the animation, the average absolute RGB error was 0.888 levels out of 255. One channel differed by as much as 140 at a single pixel. Extract the paired sequences and run `ironshot qa query --reference cycles --loop` to reproduce the measurements.
 
 **[Move a coupling drawing in perspective](https://bherbruck.github.io/ironshot/#pin)** · [Bend artwork on a mesh](https://bherbruck.github.io/ironshot/#weave) · [Tracking guide](docs/project-pins.md) · [Measurements across 240 frames](docs/compare/tracking.md)
 
