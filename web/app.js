@@ -246,11 +246,28 @@
       notify(error);
     }
   }
+  function syncPanels() {
+    const enabled = ["focus", "strip", "catalog", "film-softbox"].includes($("light").value);
+    for (const id of ["spread", "lightShape"]) {
+      $(id).closest("label").hidden = !enabled;
+      $(id).disabled = !enabled;
+    }
+  }
+  function panels() {
+    if ($("spread").disabled) return {};
+    const field = $("spread");
+    return ViewerProject.panelSettings($("light").value, {
+      spread: field.value || field.validity.badInput ? field.valueAsNumber : undefined,
+      light_shape: $("lightShape").value || undefined,
+    });
+  }
   function applyLook() {
+    syncPanels();
     $("degrees").value = $("angle").value + "°";
     $("gain").value = Number($("strength").value).toFixed(2) + "×";
     $("stops").value = Number($("ev").value).toFixed(1) + " EV";
     try {
+      const panel = panels();
       engine.look(
         baseFinish,
         $("light").value,
@@ -258,6 +275,8 @@
         Number($("angle").value),
         $("floor").checked,
         Number($("strength").value),
+        panel.spread,
+        panel.light_shape,
       );
       document.body.toggleAttribute(
         "data-bright",
@@ -625,6 +644,7 @@
     localHdr = null;
     showProjectAssets();
     $("appearance").reset();
+    syncPanels();
     baseFinish = "original";
     resetPartMenu();
     $("optics").reset();
@@ -834,6 +854,7 @@
       otherTracks,
       studio: {
         light: $("light").value,
+        ...panels(),
         strength: Number($("strength").value),
         angle: Number($("angle").value),
         ev: Number($("ev").value),
@@ -993,7 +1014,16 @@
         others.set(index, CameraTrack.fromObject(data, data.lastFrame));
       }
       const look = state.studio;
-      player.look(look.finish, look.light, look.ev, look.angle, look.floor, look.strength);
+      player.look(
+        look.finish,
+        look.light,
+        look.ev,
+        look.angle,
+        look.floor,
+        look.strength,
+        look.spread,
+        look.light_shape,
+      );
       player.part_finishes(JSON.stringify(look.parts));
       const camera = state.draft ? state.camera : (activeTrack.sample(t.frame) ?? state.camera);
       player.framing(
@@ -1123,6 +1153,8 @@
     part.value = String(studio.part);
     syncFinish();
     $("floor").checked = studio.floor;
+    $("spread").value = studio.spread ?? "";
+    $("lightShape").value = studio.light_shape ?? "";
     $("guiding").value = String(studio.guiding ?? 0);
     for (const field of ["light", "angle", "ev", "strength", "bounces"])
       $(field).value = studio[field];
@@ -1853,6 +1885,11 @@
       }
     } else disableGpu();
     backend.disabled = false;
+    if (location.hash === "#focus") {
+      $("light").value = "focus";
+      applyLook();
+      jump(19);
+    }
     if (["#coupling", "#coated", "#patina", "#flux"].includes(location.hash)) openExample(location.hash.slice(1));
     draw();
     if (["#titles", "#motion", "#shutter", "#retime", "#events", "#pin", "#weave"].includes(location.hash)) await openStudy(location.hash.slice(1));

@@ -626,6 +626,17 @@ try {
     await page.selectOption("#scene", "bearing");
     assert.ok(await page.isHidden("#clipControls"));
     await page.click("#studio summary");
+    await page.selectOption("#light", "focus");
+    assert.equal(await page.textContent("#light option:checked"), "Focus");
+    assert.equal(await page.inputValue("#spread"), "");
+    assert.equal(await page.inputValue("#lightShape"), "");
+    const defaultFocus = mode === "cpu" ? await rasterSnapshot() : null;
+    await page.selectOption("#lightShape", "ellipse");
+    await page.fill("#spread", "82.5");
+    await page.locator("#spread").blur();
+    const customFocus = mode === "cpu" ? await rasterSnapshot() : null;
+    if (mode === "cpu")
+      assert.ok(customFocus !== defaultFocus, "Beam controls change the render");
     const builtInDownload = page.waitForEvent("download");
     await page.click("#saveProject");
     const builtIn = await readFile(await (await builtInDownload).path());
@@ -635,6 +646,14 @@ try {
     await model("bearing.ironshot", builtIn);
     await page.waitForFunction(() => document.querySelector("#scene").value === "bearing");
     assert.equal(await page.textContent("#parts"), "56 parts");
+    assert.equal(await page.inputValue("#light"), "focus");
+    assert.equal(await page.inputValue("#spread"), "82.5");
+    assert.equal(await page.inputValue("#lightShape"), "ellipse");
+    if (mode === "cpu")
+      assert.ok(
+        customFocus === (await rasterSnapshot()),
+        "The saved panel lighting must reproduce the scene",
+      );
     await page.waitForTimeout(200);
     assert.equal(await active(), mode);
     if (mode === "gpu") {
@@ -787,7 +806,9 @@ try {
             orbit: [-20, 20],
             pitch: [8, -12],
             zoom: [1, 1.2],
-            studio: "strip",
+            studio: "focus",
+            spread: 95,
+            light_shape: "rectangle",
             keys: [
               [0, 0],
               [8, 0.6],
@@ -849,6 +870,11 @@ try {
     const nativeBytes = await readFile(await (await nativeDownload).path());
     const nativeDoc = JSON.parse(nativeBytes);
     assert.equal(nativeDoc.fps, 30);
+    assert.equal(nativeDoc.tracks[0][0].studio, "focus");
+    assert.equal(nativeDoc.tracks[0][0].spread, 95);
+    assert.equal(nativeDoc.tracks[0][0].light_shape, "rectangle");
+    assert.equal(nativeDoc.tracks[0][1].spread, undefined);
+    assert.equal(nativeDoc.tracks[0][1].light_shape, undefined);
     assert.equal(nativeDoc.tracks[0][1].input, asset.name);
     assert.equal(nativeDoc.tracks[0][1].transition, "wipe");
     assert.equal(nativeDoc.tracks[0][1].clip, 1);

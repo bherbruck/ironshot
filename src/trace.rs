@@ -5,14 +5,16 @@
 //! All sample accumulation takes place before exposure and tone mapping.
 //!
 //! The path tracer combines anisotropic GGX sampling with direct samples
-//! of rectangular lights, HDR environments and two-sided emissive meshes.
+//! of rectangular and elliptical lights, HDR environments and two-sided
+//! emissive meshes. [AreaLight::spread](crate::shading::AreaLight::spread)
+//! controls the emission angle on both direct and indirect paths.
 //! Emissive triangles block other lights and cast shadows. Analytic cards
 //! are visible in reflections and do not block other sources. Camera misses
 //! use the backdrop unless [PreparedScene::with_transparent_background]
 //! is set. [AlphaMode](crate::AlphaMode) controls surface coverage for
 //! camera, shadow and secondary rays independently of glass transmission.
 //! Even zero-bounce renders sample direct mesh lighting.
-//! At volume collisions, explicit samples of embedded mesh and rectangular
+//! At volume collisions, explicit samples of embedded mesh and area
 //! lights are combined with phase-function samples.
 //!
 //! For glass with uniform interior media use closed, consistently wound shells.
@@ -21,7 +23,7 @@
 //! [PathTracer::bounces] to cover every crossed interface and volume event.
 //! The medium stack assumes nested solids. It does not resolve overlapping
 //! boundaries. Use [PreparedScene::with_caustics] to focus directional,
-//! point, spot, rectangular and mesh lights through glass onto opaque surfaces.
+//! point, spot, area and mesh lights through glass onto opaque surfaces.
 //! A positive [Material::abbe](crate::Material::abbe) enables Cauchy
 //! dispersion in both camera and photon paths. Each affected camera path
 //! samples one wavelength per RGB band, reusing its lens and BSDF draws.

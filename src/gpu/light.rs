@@ -1,10 +1,10 @@
 //! Packed light buffers shared by preview and path tracing.
-use crate::Lighting;
+use crate::{Lighting, shading::AreaShape};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
-// direction.w distinguishes directional (0), area (+1) and punctual (-1).
-// Only rectangle lights are considered during direct hit tests.
+// direction.w distinguishes directional (0), rectangle (1), ellipse (2)
+// and punctual (-1). Only the two positive tags participate in ray hits.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Light {
@@ -15,8 +15,9 @@ pub(super) struct Light {
 }
 
 impl Light {
-    pub(super) fn delta(scene: &Lighting) -> Vec<Self> {
-        let mut lights = Vec::with_capacity(scene.lights.len() + scene.punctual.len());
+    pub(super) fn all(scene: &Lighting) -> Vec<Self> {
+        let mut lights =
+            Vec::with_capacity(scene.lights.len() + scene.punctual.len() + scene.areas.len());
         lights.extend(scene.lights.iter().map(|l| Self {
             direction: l.direction.extend(0.).into(),
             radiance: l.radiance.extend(0.).into(),
@@ -38,16 +39,18 @@ impl Light {
                 v: [width, 0., 0., 0.],
             }
         }));
-        lights
-    }
-
-    pub(super) fn all(scene: &Lighting) -> Vec<Self> {
-        let mut lights = Self::delta(scene);
-        lights.extend(scene.areas.iter().map(|l| Self {
-            direction: l.center.extend(1.).into(),
-            radiance: l.radiance.extend(if l.two_sided { 1. } else { 0. }).into(),
-            u: l.u.extend(0.).into(),
-            v: l.v.extend(0.).into(),
+        lights.extend(scene.areas.iter().map(|l| {
+            let tag = match l.shape {
+                AreaShape::Rectangle => 1.,
+                AreaShape::Ellipse => 2.,
+            };
+            let (cotangent, normalization) = l.spread_coefficients();
+            Self {
+                direction: l.center.extend(tag).into(),
+                radiance: l.radiance.extend(if l.two_sided { 1. } else { 0. }).into(),
+                u: l.u.extend(cotangent).into(),
+                v: l.v.extend(normalization).into(),
+            }
         }));
         lights
     }

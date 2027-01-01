@@ -98,9 +98,10 @@ pub(super) fn snapshot(
     aspect: f32,
 ) -> Result<(wgpu::BindGroup, [wgpu::Buffer; 4]), GpuError> {
     let light = &scene.lighting;
+    let light_count = light.lights.len() + light.punctual.len() + light.areas.len();
     let limit = device.limits().max_storage_buffer_binding_size as usize;
     if scene.instances.len().max(1) > limit / size_of::<Object>()
-        || (light.lights.len() + light.punctual.len()).max(1) > limit / size_of::<Light>()
+        || light_count.max(1) > limit / size_of::<Light>()
     {
         return Err(GpuError::Limit("storage buffer binding size"));
     }
@@ -124,7 +125,7 @@ pub(super) fn snapshot(
             profile,
             0.,
         ],
-        counts: [(light.lights.len() + light.punctual.len()) as u32, 0, 0, 0],
+        counts: [light_count as u32, 0, 0, 0],
         background: light.background.extend(1.).to_array(),
     };
     let mut objects: Vec<_> = scene
@@ -147,7 +148,7 @@ pub(super) fn snapshot(
             }
         })
         .collect();
-    let mut lights = Light::delta(light);
+    let mut lights = Light::all(light);
     // A runtime-sized WGSL array must bind at least one element.
     if objects.is_empty() {
         objects.push(Object::zeroed())

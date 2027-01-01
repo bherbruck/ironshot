@@ -50,30 +50,6 @@ fn phase_density(forward:vec3f,dir:vec3f,g:f32)->f32 {
     return 0.25*INV_PI*(1.-g*g)/(d*sqrt(d));
 }
 
-// A point or spot cannot be reached by phase-function sampling. Connect
-// it explicitly inside the current medium. A boundary between the point
-// and the collision blocks this straight connection as it would refract.
-fn punctual_in_scatter(point:vec3f,forward:vec3f,g:f32,extinction:vec3f)->vec3f {
-    var sum=vec3f(0.);
-    for (var i=0u;i<globals.counts.x;i++) {
-        let light=lights[i];
-        if light.direction.w>=0. {continue;}
-        let delta=light.direction.xyz-point;
-        let distance_to_light=length(delta);
-        if distance_to_light<=1e-10 {continue;}
-        let l=delta/distance_to_light;
-        let gain=punctual_gain(light,l,distance_to_light);
-        if gain<=0. || intersect(Ray(point,l),0.,distance_to_light,true).index!=MISS {
-            continue;
-        }
-        let value=light.radiance.rgb*exp(-extinction*distance_to_light)*
-            (gain*phase_density(forward,l,g));
-        sum+=value;
-        // @capture aov_light(2u+i,value);
-    }
-    return sum;
-}
-
 struct BoundaryEvent {
     direction:vec3f, factor:vec3f, transmitted:bool, pdf:f32, reflection:vec3f,
 }

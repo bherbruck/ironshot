@@ -2,7 +2,7 @@
 use super::Shot;
 use crate::{
     Instance, Material, Mesh, Studio,
-    shading::{AreaLight, Hdri},
+    shading::{AreaLight, AreaShape, Hdri},
 };
 use glam::{Mat4, Quat, Vec3, vec3};
 
@@ -11,6 +11,23 @@ pub(super) struct Materials {
     base: Option<Material>,
     // A present entry containing None explicitly preserves authored PBR maps.
     parts: std::collections::HashMap<u32, Option<Material>>,
+}
+
+/// Leave either field unset to keep each panel's authored shape or spread.
+pub(super) struct StudioLook<'a> {
+    pub name: &'a str,
+    pub spread: Option<f32>,
+    pub light_shape: Option<&'a str>,
+}
+
+impl<'a> From<&'a str> for StudioLook<'a> {
+    fn from(name: &'a str) -> Self {
+        Self {
+            name,
+            spread: None,
+            light_shape: None,
+        }
+    }
 }
 
 fn preset(finish: &str) -> Result<Option<Material>, String> {
@@ -111,15 +128,36 @@ impl Shot {
         self.environment = Some(Hdri::decode(bytes).map_err(|e| e.to_string())?);
         Ok(())
     }
-    pub(super) fn look(
+    pub(super) fn look<'a>(
         &mut self,
         finish: &str,
-        studio: &str,
+        studio: impl Into<StudioLook<'a>>,
         exposure: f32,
         angle: f32,
         floor: bool,
         strength: f32,
     ) -> Result<(), String> {
+        let StudioLook {
+            name: studio,
+            spread,
+            light_shape,
+        } = studio.into();
+        let shape = match light_shape {
+            Some("ellipse") => Some(AreaShape::Ellipse),
+            Some("rectangle") => Some(AreaShape::Rectangle),
+            None => None,
+            _ => return Err("Use ellipse or rectangle for the light shape.".into()),
+        };
+        let product_rig = match studio {
+            "strip" => Some(crate::product::Rig::Strip),
+            "focus" => Some(crate::product::Rig::Focus),
+            "catalog" => Some(crate::product::Rig::Catalog),
+            "film-softbox" => Some(crate::product::Rig::Softbox),
+            _ => None,
+        };
+        if product_rig.is_none() && (spread.is_some() || shape.is_some()) {
+            return Err("Choose a native film studio to adjust light panels.".into());
+        }
         if !(0.0..=8.0).contains(&strength) {
             return Err("Invalid environment strength".into());
         }
@@ -153,15 +191,9 @@ impl Shot {
                 radiance,
             )
         };
-        match studio {
-            "original" => {}
-            "strip" | "catalog" | "film-softbox" => {
-                use crate::product::Rig;
-                let rig = match studio {
-                    "strip" => Rig::Strip,
-                    "catalog" => Rig::Catalog,
-                    _ => Rig::Softbox,
-                };
+        match (studio, product_rig) {
+            ("original", _) => {}
+            (_, Some(rig)) => {
                 let mut staging = self.original.clone();
                 if let Some(clip) = self.animation() {
                     clip.motion
@@ -172,13 +204,16 @@ impl Shot {
                     return Err("Studio requires nondegenerate bounds.".into());
                 }
                 light = staging.lighting;
+                if !crate::product::override_panels(&mut light, spread, shape) {
+                    return Err("Use a light spread above 0° and at most 180°.".into());
+                }
                 for card in &mut light.areas {
                     card.center = center + rotate * (card.center - center);
                     card.u = rotate * card.u;
                     card.v = rotate * card.v;
                 }
             }
-            "hdri" => {
+            ("hdri", _) => {
                 let image = self.environment.clone().ok_or("Open an HDR file first.")?;
                 light.hdri = Some(
                     image
@@ -194,7 +229,7 @@ impl Shot {
                     key.radiance *= 0.12;
                 }
             }
-            "strips" => {
+            ("strips", _) => {
                 // Two tall cards produce narrow reflections along rounded
                 // edges. Counterbalance cool rim light with a warm key.
                 light.background = vec3(0.007, 0.009, 0.015);
@@ -211,7 +246,7 @@ impl Shot {
                     card(vec3(1.25, 0.45, -1.1), 0.36, 2.5, vec3(4.8, 7.5, 11.)),
                 ];
             }
-            "softbox" | "warm" => {
+            ("softbox" | "warm", _) => {
                 let warm = studio == "warm";
                 light.background = if warm {
                     vec3(0.067, 0.037, 0.027)
@@ -403,6 +438,62 @@ mod tests {
         ] {
             assert!(shot.part_finishes(invalid).is_err());
             assert_eq!(shot.scene.instances[0].material, Material::copper());
+        }
+    }
+
+    #[test]
+    fn product_panels_rotate_with_the_rig_and_restore_preset_defaults() {
+        let mut shot = Shot::example("bearing").unwrap();
+        let (lo, hi) = shot.original.bounds().unwrap();
+        let center = (lo + hi) * 0.5;
+        for name in ["focus", "strip", "catalog", "film-softbox"] {
+            shot.look("original", name, 0., 0., false, 1.).unwrap();
+            let preset = shot.scene.lighting.clone();
+            assert_eq!(preset.areas.len(), 3);
+            if name == "focus" {
+                assert_eq!(preset.areas[0].shape, AreaShape::Ellipse);
+                assert_ne!(preset.areas[0].spread, preset.areas[2].spread);
+            }
+            let panels = StudioLook {
+                name,
+                spread: Some(75.),
+                light_shape: Some("ellipse"),
+            };
+            shot.look("original", panels, 0., 90., false, 1.).unwrap();
+            shot.sample(0.3, VIEW);
+            let rotation = Quat::from_rotation_y(90_f32.to_radians());
+            for (panel, original) in shot.scene.lighting.areas.iter().zip(&preset.areas) {
+                assert_eq!(panel.shape, AreaShape::Ellipse);
+                assert!((panel.spread.to_degrees() - 75.).abs() < 1e-4);
+                let expected = center + rotation * (original.center - center);
+                assert!((panel.center - expected).length() < 1e-5);
+            }
+            shot.look("original", name, 0., 0., false, 1.).unwrap();
+            assert_eq!(shot.scene.lighting, preset);
+        }
+    }
+
+    #[test]
+    fn invalid_panel_controls_preserve_the_last_valid_look() {
+        let mut shot = Shot::example("bearing").unwrap();
+        shot.look("steel", "focus", 0., 0., false, 1.).unwrap();
+        let original = shot.scene.lighting.clone();
+        for (name, spread, light_shape) in [
+            ("original", Some(45.), None),
+            ("softbox", None, Some("ellipse")),
+            ("focus", Some(0.), None),
+            ("strip", Some(181.), None),
+            ("catalog", Some(f32::NAN), None),
+            ("film-softbox", None, Some("circle")),
+        ] {
+            let panels = StudioLook {
+                name,
+                spread,
+                light_shape,
+            };
+            assert!(shot.look("copper", panels, 0., 0., false, 1.).is_err());
+            assert_eq!(shot.scene.lighting, original);
+            assert_eq!(shot.scene.instances[0].material, Material::steel());
         }
     }
 

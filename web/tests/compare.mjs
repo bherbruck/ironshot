@@ -26,6 +26,7 @@ try {
   let pairs = 0;
   for (const scene of [
     "bearing",
+    "focus",
     "coupling",
     "patina",
     "flux",
@@ -55,10 +56,16 @@ try {
     const cpuReference = ["volume", "rings", "coated"].includes(scene);
     await page.click(`button[data-id="${scene}"]`);
     await page.waitForSelector(
-      `#native[src="${scene}-${study ? "frame" + study.initial : flux ? "frame72-native" : sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
+      `#native[src="${scene}-${scene === "focus" ? "query" : study ? "frame" + study.initial : flux ? "frame72-native" : sweep ? "frame26-guided" : retime ? "frame48" : shutter ? "frame37" : title ? "frame26" : motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`,
     );
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
-    if (study) {
+    if (scene === "focus") {
+      assert.equal(await page.getAttribute("nav a", "href"), "../#focus");
+      assert.deepEqual(keys, ["query", "gpu", "cpu", "web"]);
+      assert.equal(await page.textContent("#settings"), "1280 × 720 with 256");
+      assert.equal(await page.textContent("#depth"), "eight");
+      assert.match(await page.textContent("#note"), /frame 19/);
+    } else if (study) {
       assert.deepEqual(keys, study.frames.map((frame) => "frame" + frame));
       assert.match(await page.getAttribute("#guide", "href"), /\/docs\/compare\/tracking\.md$/);
       assert.equal(await page.getAttribute("nav a", "href"), "../#" + scene);
@@ -90,6 +97,12 @@ try {
         await page.evaluate(() => Promise.all([...document.images].map((i) => i.decode())));
         assert.equal(await page.locator("#a").getAttribute("href"), left);
         assert.equal(await page.locator("#b").getAttribute("href"), right);
+        if (scene === "focus") {
+          assert.match(await page.getAttribute("#guide", "href"), /\/docs\/compare\/focus\.md$/);
+          assert(await page.evaluate(() =>
+            [...document.images].every((i) => i.naturalWidth === 1280 && i.naturalHeight === 720),
+          ));
+        }
         const { difference: d } = JSON.parse(
           execFileSync(binary, ["measure", "docs/compare/" + left, "docs/compare/" + right]),
         );

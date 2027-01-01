@@ -35,6 +35,72 @@ const read = (doc, assets = [], loader = FilmProject) =>
   });
 const parse = (output) => JSON.parse(new TextDecoder().decode(output.bytes));
 
+test("film studios preserve per-panel defaults and explicit controls in scenes and edits", async () => {
+  const setups = [
+    { studio: "focus" },
+    { studio: "focus", spread: 72.5, light_shape: "rectangle" },
+    { studio: "strip", spread: 180 },
+    { studio: "catalog", light_shape: "ellipse" },
+    { studio: "softbox", spread: 0.5, light_shape: "ellipse" },
+  ];
+  const tracks = [
+    setups.map((settings, i) => ({
+      start: i * 12,
+      end: (i + 1) * 12,
+      ground: true,
+      ...settings,
+    })),
+  ];
+  const project = await read({ fps: 24, tracks });
+  const restored = await ViewerProject.unpack(
+    ViewerProject.packSequence(project, project.sequence, project.edit),
+  );
+  const output = FilmProject.write(restored.sequence);
+  assert.equal(output.notices.length, 0);
+  const native = parse(output);
+  for (const [i, { studio, ...options }] of setups.entries()) {
+    const { state } = restored.sequence.items[i].project;
+    const scene = await ViewerProject.unpack(ViewerProject.pack(state));
+    const light = studio === "softbox" ? "film-softbox" : studio;
+    const shot = native.tracks[0][i];
+    assert.equal(shot.studio, studio);
+    assert.equal(shot.ground, true);
+    assert.equal(scene.state.studio.light, light);
+    for (const key of ["light_shape", "spread"]) {
+      for (const actual of [scene.state.studio, shot]) {
+        assert.equal(Object.hasOwn(actual, key), Object.hasOwn(options, key));
+        assert.equal(actual[key], options[key]);
+      }
+    }
+  }
+  const again = await read(native);
+  assert.deepEqual(parse(FilmProject.write(again.sequence)), native);
+});
+
+test("lighting controls reject invalid bounds and unrelated presets in either project format", async () => {
+  const tracks = [[{ start: 0, end: 4, studio: "focus" }]];
+  const { state } = await read({ fps: 24, tracks });
+  for (const [patch, pattern] of [
+    [{ spread: 0 }, /spread/],
+    [{ spread: -1 }, /spread/],
+    [{ spread: 180.1 }, /spread/],
+    [{ spread: null }, /spread/],
+    [{ spread: "45" }, /spread/],
+    [{ light_shape: "round" }, /shape/],
+    [{ light_shape: null }, /shape/],
+  ]) {
+    const invalid = { fps: 24, tracks: [[{ ...tracks[0][0], ...patch }]] };
+    await assert.rejects(read(invalid), pattern);
+    const changed = { ...state, studio: { ...state.studio, ...patch } };
+    await assert.rejects(ViewerProject.unpack(ViewerProject.pack(changed)), pattern);
+  }
+  await assert.rejects(read({ tracks: [[{ start: 0, end: 1, spread: 85 }]] }), /studio/);
+  for (const light of ["softbox", "warm", "strips", "original"]) {
+    const changed = { ...state, studio: { ...state.studio, light, spread: 85 } };
+    await assert.rejects(ViewerProject.unpack(ViewerProject.pack(changed)), /studio/);
+  }
+});
+
 test("fractional film clocks survive native JSON, retiming and portable projects", async () => {
   const tracks = [[{ start: 0, end: 120, demo: "planetary" }]];
   const project = await read({ rate: [60000, 1001], tracks });

@@ -88,6 +88,230 @@ fn numbered_frames_sort_numerically_and_detect_missing_frames() {
     fs::remove_file(dir.join("a10.png")).unwrap();
     run(dir, &["qa", "."], false);
 }
+
+// Different prefixes and padding. The sequences cross the 9 -> 10 boundary
+// so matching by lexical filename order would pair the wrong frames.
+fn sequences(dir: &Path, frames: &[(u8, u8)]) {
+    fs::create_dir(dir.join("preview")).unwrap();
+    fs::create_dir(dir.join("baseline")).unwrap();
+    for (i, &(actual, target)) in frames.iter().enumerate() {
+        let n = i + 9;
+        for (name, gray) in [
+            (format!("preview/shot{n:06}.png"), actual),
+            (format!("baseline/ref{n}.png"), target),
+        ] {
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([gray, gray, gray, 255]))
+                .save(dir.join(name))
+                .unwrap();
+        }
+    }
+}
+
+fn compare(dir: &Path, options: &[&str], pass: bool) -> Vec<Value> {
+    let mut args = vec!["qa", "preview", "--reference", "baseline"];
+    args.extend_from_slice(options);
+    let rows = lines(&run(dir, &args, pass).stdout);
+    assert_eq!(rows.last().unwrap()["pass"], pass);
+    rows
+}
+
+fn near(value: &Value, expected: f64) {
+    assert!(
+        (value.as_f64().unwrap() - expected).abs() < 1e-9,
+        "{value} vs {expected}"
+    );
+}
+
+#[test]
+fn comparison_tracks_signed_motion_and_ignores_constant_bias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sequences(dir, &[(0, 200), (200, 0), (230, 30), (200, 200)]);
+    let rows = compare(
+        dir,
+        &["--max-mae", "200", "--max-temporal-mae", "400"],
+        true,
+    );
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["frame"], 9);
+    assert_eq!(rows[0].get("temporal_mae"), Some(&Value::Null));
+    // Equal and opposite changes add. Equal forward changes cancel despite
+    // the visible 200 level offset persisting between frames 10 and 11.
+    for (row, expected) in rows[1..4].iter().zip([400., 0., 200.]) {
+        near(&row["temporal_mae"], expected);
+    }
+    let still = run(
+        dir,
+        &["measure", "preview/shot000011.png", "baseline/ref11.png"],
+        true,
+    );
+    assert_eq!(rows[2]["difference"], lines(&still.stdout)[0]["difference"]);
+    let summary = &rows[4]["comparison"];
+    near(&summary["mean_mae"], 150.);
+    near(&summary["max_mae"], 200.);
+    assert_eq!(summary["max_mae_frame"], 9);
+    near(&summary["mean_temporal_mae"], 200.);
+    near(&summary["max_temporal_mae"], 400.);
+    assert_eq!(summary["max_temporal_mae_frame"], 10);
+    assert_eq!(summary.get("seam_temporal_mae"), Some(&Value::Null));
+    let ssim = rows[..4]
+        .iter()
+        .map(|r| r["difference"]["block_ssim"].as_f64().unwrap());
+    near(&summary["mean_block_ssim"], ssim.sum::<f64>() / 4.);
+    near(
+        &summary["min_block_ssim"],
+        2.55_f64.powi(2) / (40000. + 2.55_f64.powi(2)),
+    );
+    assert_eq!(summary["min_block_ssim_frame"], 9);
+    let failed = compare(dir, &["--max-temporal-mae", "399"], false);
+    assert_eq!(
+        failed[4]["problems"],
+        serde_json::json!([[10, "temporal_mae"]])
+    );
+}
+
+#[test]
+fn loop_gate_includes_return_to_first_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sequences(dir, &[(0, 0), (20, 10), (40, 20)]);
+    compare(dir, &["--max-temporal-mae", "10"], true);
+    let rows = compare(dir, &["--loop", "--max-temporal-mae", "10"], false);
+    assert_eq!(rows[0].get("temporal_mae"), Some(&Value::Null));
+    let summary = &rows[3]["comparison"];
+    near(&summary["mean_temporal_mae"], 40. / 3.);
+    near(&summary["seam_temporal_mae"], 20.);
+    near(&summary["max_temporal_mae"], 20.);
+    assert_eq!(summary["max_temporal_mae_frame"], 9);
+    assert_eq!(
+        rows[3]["problems"],
+        serde_json::json!([[9, "seam_temporal_mae"]])
+    );
+}
+
+#[test]
+fn a_single_bad_frame_fails_each_spatial_gate_even_when_the_mean_passes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sequences(dir, &[(0, 0), (100, 0), (0, 0)]);
+    for (flag, threshold, problem) in [("--max-mae", "50", "mae"), ("--min-ssim", "0.5", "ssim")] {
+        let rows = compare(dir, &[flag, threshold], false);
+        assert_eq!(rows[3]["problems"], serde_json::json!([[10, problem]]));
+    }
+}
+
+#[test]
+fn temporal_error_uses_visible_rgb_per_pixel_and_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sequences(dir, &[]);
+    let hidden = [255, 85, 212, 0];
+    let black = [0, 0, 0, 255];
+    let red = [255, 0, 0, 128];
+    let green = [0, 255, 0, 128];
+    for (name, pixels) in [
+        ("preview/shot9.png", [hidden, hidden]),
+        ("baseline/ref9.png", [black, black]),
+        ("preview/shot10.png", [red, green]),
+        ("baseline/ref10.png", [green, red]),
+        ("preview/shot11.png", [red, green]),
+        ("baseline/ref11.png", [[128, 0, 0, 255], [0, 128, 0, 255]]),
+    ] {
+        image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(pixels[x as usize]))
+            .save(dir.join(name))
+            .unwrap();
+    }
+    let rows = compare(dir, &[], true);
+    near(&rows[0]["difference"]["mae"], 0.);
+    near(&rows[0]["difference"]["alpha_mae"], 255.);
+    near(&rows[2]["difference"]["mae"], 0.);
+    near(&rows[2]["difference"]["alpha_mae"], 127.);
+    // Swapping the two colors changes four of six channels by 128, even
+    // though both frames have identical mean RGB.
+    near(&rows[1]["temporal_mae"], 512. / 6.);
+    near(&rows[2]["temporal_mae"], 512. / 6.);
+}
+
+#[test]
+fn reference_requires_identical_indices_and_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sequences(dir, &[(1, 1), (2, 2)]);
+    let reject = |message: &str| {
+        let out = run(dir, &["qa", "preview", "--reference", "baseline"], false);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(message), "{error}");
+    };
+    let target = dir.join("baseline/ref9.png");
+    let shifted = dir.join("baseline/ref11.png");
+    fs::rename(&target, &shifted).unwrap();
+    reject("sequence frame indices differ");
+    fs::remove_file(shifted).unwrap();
+    reject("sequence frame indices differ");
+    image::RgbaImage::new(1, 2).save(target).unwrap();
+    reject("pictures have different dimensions");
+}
+
+#[test]
+fn a_corrupt_late_reference_preserves_completed_rows_without_a_pass_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sequences(dir, &[(0, 0), (50, 30), (100, 60)]);
+    fs::write(dir.join("baseline/ref11.png"), b"truncated").unwrap();
+    let output = run(dir, &["qa", "preview", "--reference", "baseline"], false);
+    let rows = lines(&output.stdout);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["frame"], 9);
+    assert_eq!(rows[1]["frame"], 10);
+    near(&rows[1]["temporal_mae"], 20.);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ref11.png"));
+}
+
+#[test]
+fn reference_thresholds_require_a_reference_and_finite_values_in_range() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sequences(dir, &[(0, 0)]);
+    let rows = compare(
+        dir,
+        &["--max-mae=255", "--max-temporal-mae=510", "--min-ssim=-1"],
+        true,
+    );
+    for field in [
+        "mean_temporal_mae",
+        "max_temporal_mae",
+        "max_temporal_mae_frame",
+        "seam_temporal_mae",
+    ] {
+        assert_eq!(rows[1]["comparison"].get(field), Some(&Value::Null));
+    }
+    for (flag, invalid) in [
+        ("--max-mae", ["NaN", "-0.1", "256"]),
+        ("--max-temporal-mae", ["inf", "-1", "511"]),
+        ("--min-ssim", ["NaN", "-1.1", "1.1"]),
+    ] {
+        let missing = run(dir, &["qa", "preview", flag, "0"], false);
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("--reference"));
+        for value in invalid {
+            let out = run(
+                dir,
+                &[
+                    "qa",
+                    "preview",
+                    "--reference",
+                    "baseline",
+                    &format!("{flag}={value}"),
+                ],
+                false,
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "invalid limit reached frame comparison"
+            );
+        }
+    }
+}
+
 #[test]
 fn exr_sequences_keep_linear_alpha_and_frame_numbers() {
     let tmp = tempfile::tempdir().unwrap();

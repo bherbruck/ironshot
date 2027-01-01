@@ -238,6 +238,81 @@ pub struct History {
     last: Vec<u8>,
 }
 
+/// Compare motion against a reference in display-space RGB over black.
+/// Stores only the last signed RGB residual and, optionally, the first.
+#[derive(Default)]
+pub struct TemporalHistory {
+    size: (usize, usize),
+    last: Vec<[i16; 3]>,
+    first: Option<Vec<[i16; 3]>>,
+    has_step: bool,
+}
+
+impl TemporalHistory {
+    /// Enable `looping` to measure the last-to-first transition with [Self::seam].
+    pub fn new(looping: bool) -> Self {
+        Self {
+            first: looping.then(Vec::new),
+            ..Self::default()
+        }
+    }
+
+    /// Mean absolute difference between signed interframe changes, in byte
+    /// levels (0 to 510). The first pair establishes the baseline and returns
+    /// `None`. A size mismatch leaves the previous pair intact.
+    pub fn push(
+        &mut self,
+        picture: Picture<'_>,
+        reference: Picture<'_>,
+    ) -> Result<Option<f64>, Error> {
+        let size = (picture.width, picture.height);
+        if size != (reference.width, reference.height)
+            || (!self.last.is_empty() && size != self.size)
+        {
+            return Err(Error::Size);
+        }
+        // (A_now - A_prev) - (B_now - B_prev) = (A_now - B_now) - (A_prev - B_prev).
+        let residuals = picture.pixels.iter().zip(reference.pixels).map(|(a, b)| {
+            std::array::from_fn(|c| i16::from(visible(a, c)) - i16::from(visible(b, c)))
+        });
+        if self.last.is_empty() {
+            self.size = size;
+            self.last.extend(residuals);
+            if let Some(first) = &mut self.first {
+                first.clone_from(&self.last);
+            }
+            return Ok(None);
+        }
+        self.has_step = true;
+        let mut sum = 0u64;
+        for (last, current) in self.last.iter_mut().zip(residuals) {
+            sum += residual_distance(*last, current);
+            *last = current;
+        }
+        Ok(Some(sum as f64 / (3. * self.last.len() as f64)))
+    }
+
+    /// Temporal MAE for the loop seam, if enabled and at least two pairs were supplied.
+    pub fn seam(&self) -> Option<f64> {
+        let first = self.first.as_ref()?;
+        self.has_step.then(|| {
+            let sum: u64 = first
+                .iter()
+                .zip(&self.last)
+                .map(|(&a, &b)| residual_distance(a, b))
+                .sum();
+            sum as f64 / (3. * first.len() as f64)
+        })
+    }
+}
+
+fn residual_distance(a: [i16; 3], b: [i16; 3]) -> u64 {
+    a.into_iter()
+        .zip(b)
+        .map(|(x, y)| u64::from(x.abs_diff(y)))
+        .sum()
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Changes {
     pub luma_step: Option<f64>,
@@ -329,5 +404,34 @@ mod tests {
         assert_eq!(h.seam(), Some(0.));
         assert!(h.push(Picture::new(2, 1, &[0; 8]).unwrap()).is_err());
         assert_eq!(h.seam(), Some(0.));
+    }
+
+    #[test]
+    fn temporal_errors_keep_sign_and_skip_invalid_pairs() {
+        let black = Picture::new(1, 1, &[0, 0, 0, 255]).unwrap();
+        let white = Picture::new(1, 1, &[255; 4]).unwrap();
+        let wrong_size = Picture::new(2, 1, &[0; 8]).unwrap();
+        let mut history = TemporalHistory::new(true);
+        assert_eq!(history.push(black, white).unwrap(), None);
+        assert_eq!(history.seam(), None);
+        assert!(history.push(white, wrong_size).is_err());
+        assert!(history.push(wrong_size, wrong_size).is_err());
+        assert_eq!(history.push(white, black).unwrap(), Some(510.));
+        assert_eq!(history.push(white, black).unwrap(), Some(0.));
+        assert_eq!(history.seam(), Some(510.));
+        assert_eq!(history.push(white, white).unwrap(), Some(255.));
+        assert_eq!(history.seam(), Some(255.));
+    }
+
+    #[test]
+    fn temporal_errors_composite_each_channel_before_subtraction() {
+        let invisible = Picture::new(1, 1, &[255, 128, 32, 0]).unwrap();
+        let red = Picture::new(1, 1, &[255, 0, 0, 128]).unwrap();
+        let green = Picture::new(1, 1, &[0, 255, 0, 64]).unwrap();
+        let black = Picture::new(1, 1, &[0, 0, 0, 255]).unwrap();
+        let mut history = TemporalHistory::default();
+        assert_eq!(history.push(black, invisible).unwrap(), None);
+        assert_eq!(history.push(red, green).unwrap(), Some(64.));
+        assert_eq!(history.seam(), None);
     }
 }

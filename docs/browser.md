@@ -34,10 +34,10 @@ The viewer starts paused at the first frame. Choose a scene and press Space to p
 | Studio → Film JSON · Bloodshot v1 | Open a Bloodshot edit or native film, package local media and change the frame rate |
 | Pick part | Select one visible instance to edit its finish |
 | HDR | Load a local Radiance panorama, up to 16 MiB and 4,194,304 pixels |
-| Quality | Choose 32, 128 or 512 paths per pixel, or turn refinement off |
+| Quality | Choose 32, 64, 128, 256 or 512 paths per pixel, or turn refinement off |
 | Camera & light paths | Set secondary bounces, aperture and focus distance |
 | Pick focus on model | Click or tap a visible model surface to set the focal plane |
-| PNG size | Use the current view or request a long edge of 1920, 2560 or 3840 pixels |
+| PNG size | Use the current view or request a long edge of 960, 1280, 1920, 2560 or 3840 pixels |
 | Export PNG | Save an image without the controls |
 | Looping GIF or WebM movie | Render one complete animation from frame zero |
 | Escape | Cancel a pick, cancel an export or close Studio |
@@ -45,6 +45,8 @@ The viewer starts paused at the first frame. Choose a scene and press Space to p
 The WebGPU path submits the same Rust preview pipeline and WGSL shaders as the desktop renderer. A fullscreen triangle transfers the color attachment to the browser surface. A separate Canvas2D surface uses the Rust CPU rasterizer compiled to Wasm when WebGPU is unavailable, initialization times out, or the device is lost. CPU playback uses a smaller image budget to keep interaction responsive. Browser playback samples absolute time and can skip frames on slower devices.
 
 On a supported WebGPU device the image starts refining after 280 ms of stillness. Moving the view or playing the animation returns to rasterization. GPU preview samples material maps. Refraction, area-light shadows and indirect reflections resolve during path tracing. CPU fallback uses rasterization only.
+
+[Try Focus](https://bherbruck.github.io/ironshot/#focus) to start at frame 19. Under **Studio**, adjust **Panel shape** and **Beam spread**. [Area lighting](area-lights.md) explains these settings and how to carry them into native renders.
 
 ## Save and reopen a project
 
@@ -213,7 +215,7 @@ Each scene and each clip has its own track in the current tab. Use **Save JSON**
 
 ## Save a still
 
-With **Current view**, **Export PNG** saves the image at its current refinement level. For a larger still, choose a long edge under **PNG size**. The dimensions below the menu preserve the viewport proportions within a budget of 8,388,608 pixels. A 16:9 view can reach 3840 × 2160. Square views use a shorter edge.
+With **Current view**, **Export PNG** saves the image at its current refinement level. To finish all the selected samples, choose a fixed long edge under **PNG size**. The dimensions below the menu preserve the viewport proportions within a budget of 8,388,608 pixels. A 16:9 view can reach 3840 × 2160. Square views use a shorter edge.
 
 The larger sizes pause playback. With WebGPU path tracing enabled, the renderer starts a fresh accumulation at the requested resolution and downloads the PNG when it reaches the selected sample count. **Cancel render**, Escape or a view change stops the export. The preview resolution returns after completion or cancellation. With tracing off, the renderer saves a rasterized still directly.
 

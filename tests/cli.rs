@@ -20,6 +20,51 @@ fn render(dir: &Path, args: &[&str]) {
 }
 
 #[test]
+fn studio_panel_overrides_affect_preview_and_require_a_valid_rig() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    for (shape, angle, file) in [
+        ("ellipse", "82", "round.png"),
+        ("rectangle", "82", "rect.png"),
+        ("ellipse", "180", "wide.png"),
+    ] {
+        render(
+            dir,
+            &[
+                "--studio",
+                "focus",
+                "--light-shape",
+                shape,
+                "--spread",
+                angle,
+                "-o",
+                file,
+            ],
+        );
+    }
+    let round = fs::read(dir.join("round.png")).unwrap();
+    for file in ["rect.png", "wide.png"] {
+        assert!(fs::read(dir.join(file)).unwrap() != round);
+    }
+    for args in [
+        &["--spread", "40"][..],
+        &["--studio", "focus", "--spread", "0"],
+        &["--studio", "focus", "--spread", "NaN"],
+        &["--studio", "catalog", "--spread", "181"],
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_ironshot"))
+            .current_dir(dir)
+            .args(args)
+            .args(["-o", "bad.png"])
+            .output()
+            .unwrap();
+        assert!(!status.status.success());
+        assert!(String::from_utf8_lossy(&status.stderr).contains("spread"));
+        assert!(!dir.join("bad.png").exists());
+    }
+}
+
+#[test]
 fn path_guiding_checks_the_training_budget_and_backend_before_rendering() {
     let dir = tempfile::tempdir().unwrap();
     let reject = |args: &[&str], expected: &str| {

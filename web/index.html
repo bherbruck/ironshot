@@ -84,7 +84,7 @@
       </div>
       <label>Path tracing
         <select id="quality" disabled>
-          <option value="0">Off</option><option value="32">32 samples</option><option value="128" selected>128 samples</option><option value="512">512 samples</option>
+          <option value="0">Off</option><option value="32">32 samples</option><option value="64">64 samples</option><option value="128" selected>128 samples</option><option value="256">256 samples</option><option value="512">512 samples</option>
         </select>
       </label>
       <label class="resolution">Export
@@ -93,6 +93,8 @@
       <label class="resolution" id="pngOptions">PNG size
         <select id="resolution" aria-describedby="imageSize">
           <option value="0">Current view</option>
+          <option value="960">960 px long edge</option>
+          <option value="1280">1280 px long edge</option>
           <option value="1920">1920 px long edge</option>
           <option value="2560">2560 px long edge</option>
           <option value="3840">3840 px long edge</option>
@@ -177,7 +179,14 @@
         <button type="button" id="clearParts" hidden>Clear part finishes</button>
         <label>Lighting
           <select id="light"><option value="original">As modeled</option><option value="softbox">Softbox</option><option value="warm">Warm studio</option><option value="strips">Strip lights</option><option id="environment" value="hdri" disabled>HDR panorama</option>
-          <optgroup label="Native film"><option value="strip">Strip</option><option value="film-softbox">Film softbox</option><option value="catalog">Catalog</option></optgroup></select>
+          <optgroup label="Native film"><option value="strip">Strip</option><option value="focus">Focus</option><option value="film-softbox">Film softbox</option><option value="catalog">Catalog</option></optgroup></select>
+        </label>
+        <label hidden>Panel shape
+          <select id="lightShape"><option value="">Studio default</option><option value="ellipse">Ellipse</option><option value="rectangle">Rectangle</option></select>
+        </label>
+        <label hidden>Beam spread
+          <input id="spread" type="number" min="0" max="180" step="any" placeholder="Studio default" title="Full angle up to 180°. Clear to restore the studio settings.">
+          <span>°</span>
         </label>
         <button id="loadHdr" type="button" title="Open a local Radiance HDR panorama">Load HDR lighting…</button>
         <label>Environment<input type="range" id="strength" min="0" max="4" step=".05" value="1"><output for="strength" id="gain">1.00×</output></label>

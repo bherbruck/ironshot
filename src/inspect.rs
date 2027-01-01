@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod reference;
 mod shader;
 mod topology;
 
@@ -64,7 +65,7 @@ pub(super) enum Command {
         #[arg(long, requires = "reference")]
         min_ssim: Option<f64>,
     },
-    /// Inspect a directory of numbered PNG/JPEG frames, in numeric order.
+    /// Inspect numbered PNG/JPEG frames and optionally compare a reference sequence.
     Qa {
         directory: PathBuf,
         /// Include a last-to-first seam measurement.
@@ -79,6 +80,18 @@ pub(super) enum Command {
         /// Fail if any frame differs from the first one.
         #[arg(long)]
         frozen: bool,
+        /// Compare with a directory of matching frame indices and dimensions.
+        #[arg(long, value_name = "DIRECTORY")]
+        reference: Option<PathBuf>,
+        /// Maximum RGB mean absolute error on every frame (0 to 255).
+        #[arg(long, requires = "reference")]
+        max_mae: Option<f64>,
+        /// Maximum error in signed RGB changes (0 to 510), including the seam with --loop.
+        #[arg(long, requires = "reference")]
+        max_temporal_mae: Option<f64>,
+        /// Minimum block SSIM on every frame (-1 to 1).
+        #[arg(long, requires = "reference", allow_negative_numbers = true)]
+        min_ssim: Option<f64>,
     },
 }
 
@@ -110,6 +123,29 @@ fn numbered(path: &Path) -> Option<(u64, String)> {
     let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
     let id = stem[prefix.len()..].parse().ok()?;
     Some((id, prefix.to_owned()))
+}
+
+fn frames(directory: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut files = Vec::new();
+    let mut common = None;
+    for file in
+        fs::read_dir(directory).with_context(|| format!("reading {}", directory.display()))?
+    {
+        let path = file?.path();
+        if path.is_file()
+            && let Some((id, prefix)) = numbered(&path)
+        {
+            ensure!(
+                common.as_ref().is_none_or(|p| p == &prefix),
+                "ambiguous filename prefixes"
+            );
+            common = Some(prefix);
+            files.push((id, path));
+        }
+    }
+    ensure!(!files.is_empty(), "no numbered PNG or JPEG frames");
+    files.sort_unstable();
+    Ok(files)
 }
 
 fn scene_at(file: &Path, clip: Option<usize>, time: Option<f32>) -> Result<ironshot::Scene> {
@@ -204,6 +240,10 @@ impl Command {
                 max_step,
                 max_pop,
                 frozen,
+                reference,
+                max_mae,
+                max_temporal_mae,
+                min_ssim,
             } => {
                 ensure!(
                     [max_step, max_pop]
@@ -212,28 +252,29 @@ impl Command {
                         .all(|v| (0.0..=255.).contains(&v)),
                     "invalid luma threshold"
                 );
-                let mut files = Vec::new();
-                for file in fs::read_dir(directory)? {
-                    let path = file?.path();
-                    if path.is_file()
-                        && let Some((id, prefix)) = numbered(&path)
-                    {
-                        files.push((id, prefix, path));
-                    }
-                }
-                files.sort_unstable();
-                ensure!(!files.is_empty(), "no numbered PNG or JPEG frames");
+                let files = frames(&directory)?;
                 ensure!(
                     !looping || files.len() > 1,
                     "a loop needs at least two frames"
                 );
+                let mut comparison = reference
+                    .map(|dir| {
+                        reference::Comparison::open(
+                            &dir,
+                            &files,
+                            looping,
+                            max_mae,
+                            max_temporal_mae,
+                            min_ssim,
+                        )
+                    })
+                    .transpose()?;
                 let mut history = History::default();
                 let mut first = None;
                 let mut problems = Vec::new();
                 let stdout = std::io::stdout();
                 let mut out = BufWriter::new(stdout.lock());
-                for (i, (id, prefix, path)) in files.iter().enumerate() {
-                    ensure!(prefix == &files[0].1, "ambiguous filename prefixes");
+                for (i, (id, path)) in files.iter().enumerate() {
                     if i > 0 && files[i - 1].0.checked_add(1) != Some(*id) {
                         problems.push((*id, "nonconsecutive"));
                     }
@@ -256,21 +297,22 @@ impl Command {
                     {
                         problems.push((files[i - 1].0, "pop"));
                     }
-                    writeln!(
-                        out,
-                        "{}",
-                        json!({"frame":id,"metrics":metrics,"changes":changes})
-                    )?;
+                    let mut record = json!({"frame":id,"metrics":metrics,"changes":changes});
+                    if let Some(c) = &mut comparison {
+                        c.frame(i, picture, &mut record, &mut problems)?;
+                    }
+                    writeln!(out, "{record}")?;
                 }
                 let seam = if looping { history.seam() } else { None };
                 if seam.zip(max_step).is_some_and(|(v, m)| v > m) {
                     problems.push((files[0].0, "seam"));
                 }
-                writeln!(
-                    out,
-                    "{}",
-                    json!({"count":files.len(),"pass":problems.is_empty(),"problems":problems,"seam":seam})
-                )?;
+                let statistics = comparison.map(|c| c.finish(&mut problems));
+                let mut summary = json!({"count":files.len(),"pass":problems.is_empty(),"problems":problems,"seam":seam});
+                if let Some(stats) = statistics {
+                    summary["comparison"] = stats;
+                }
+                writeln!(out, "{summary}")?;
                 out.flush()?;
                 ensure!(problems.is_empty(), "{} sequence issues", problems.len());
             }

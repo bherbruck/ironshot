@@ -177,7 +177,6 @@ var<private> grid_probability:f32;
 var<private> grid_forced:bool;
 var<private> grid_alpha:f32;
 var<private> grid_terminal:bool;
-var<private> grid_g:f32;
 
 fn grid_leg(ray:Ray,far:f32,solid:vec3f,primary_leg:bool,inside:bool)->GridLeg {
     var near=0.;
@@ -213,14 +212,3 @@ fn grid_leg(ray:Ray,far:f32,solid:vec3f,primary_leg:bool,inside:bool)->GridLeg {
     return leg;
 }
 var<private> grid_camera_depth:f32;
-
-// Volume interactions use the same source proposals as a surface, without
-// a surface cosine. The conditional phase density is the competing PDF.
-fn grid_transfer(s:Surface,l:vec3f,t:f32,pdf:f32,skip:u32)->vec3f {
-    let shadow=Ray(s.origin,l);
-    if trace_except(shadow,0.,t,true,skip).index!=MISS {return vec3f(0.);}
-    let density=phase_density(s.geo,l,grid_g);
-    let value=density*grid_shadow(shadow,t,true)*exp(-s.extinction*t);
-    if pdf==0. {return value;}
-    return value*(mis(pdf,density)/pdf);
-}

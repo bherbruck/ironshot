@@ -324,7 +324,8 @@ impl PreparedScene<'_> {
         if cards != 0 {
             let index = ((sample.draw(dimension + 3) * cards as f32) as usize).min(cards - 1);
             if let Some((dir, distance, radiance, pdf)) =
-                lights.areas[index].sample(origin, sample.pair(dimension + 1))
+                lights.areas[index].sample_towards(origin, sample.pair(dimension + 1))
+                && radiance.max_element() > 0.0
             {
                 sum += incident(
                     LightSource::Area(index),
@@ -463,17 +464,25 @@ impl PreparedScene<'_> {
             let photon_path = chain.is_some_and(|n| n >= 2) && !media.inside();
             if depth != 0 && !photon_path {
                 let limit = boundary.min(flight);
+                // A focused beam's proposal depends on distance to the card
+                // plane. Evaluate it at the original fibre scattering point.
+                let origin = ray.origin - ray.direction * chord;
                 for (index, light) in lights.areas.iter().enumerate() {
-                    if let Some((distance, pdf)) = light.intersect(ray.origin, ray.direction)
-                        && distance < limit
+                    if let Some((travel, pdf)) = light.intersect_towards(origin, ray.direction)
+                        && travel > chord
+                        && travel - chord < limit
                     {
-                        let pdf = finite_pdf(distance, pdf);
+                        let distance = travel - chord;
+                        let emission = light.emission(-ray.direction);
+                        if emission.max_element() <= 0.0 {
+                            continue;
+                        }
                         let w =
                             continuation.map_or(1.0, |p| mis(p, pdf / lights.areas.len() as f32));
                         let value = weight
                             * media.attenuation(distance)
                             * self.grid_transmission(&ray, 0., distance, false)
-                            * light.radiance
+                            * emission
                             * w;
                         sum += value;
                         if let Some(out) = passes.as_deref_mut() {

@@ -3,7 +3,7 @@
 
 mod area;
 
-pub use area::AreaLight;
+pub use area::{AreaLight, AreaShape};
 use glam::{DVec3, Vec2, Vec3};
 use std::{
     f64::consts::{PI, TAU},

@@ -202,6 +202,120 @@ fn punctual_gain(light: Light, l: vec3f, r: f32) -> f32 {
     return gain;
 }
 
+// Concentric square-to-disk mapping. Keep the radial coordinate separate
+// so that the same azimuth can be used with either radial distribution.
+fn card_disk(uv: vec2f) -> vec3f {
+    let p = 2. * uv - 1.;
+    if all(p == vec2f(0.)) { return vec3f(1., 0., 0.); }
+    var r: f32;
+    var angle: f32;
+    if abs(p.x) > abs(p.y) {
+        r = p.x;
+        angle = (TURN / 8.) * (p.y / p.x);
+    } else {
+        r = p.y;
+        angle = TURN / 4. - (TURN / 8.) * (p.x / p.y);
+    }
+    return vec3f(sign(r) * vec2f(cos(angle), sin(angle)), abs(r));
+}
+
+fn card_fraction(light: Light) -> f32 {
+    return select(1., TURN / 8., light.direction.w == 2.);
+}
+
+// Coordinates in the dual basis account for skewed diameters.
+fn card_contains(light: Light, area: vec3f, offset: vec3f) -> bool {
+    let limit = 0.5 * dot(area, area);
+    let coords = vec2f(dot(cross(offset, light.v.xyz), area),
+                       dot(cross(light.u.xyz, offset), area));
+    if light.direction.w == 2. {
+        let disk = coords / limit;
+        // Match the CPU's eight-ulp tolerance at the rim.
+        return dot(disk,disk) <= 1.0000009536743164;
+    }
+    return all(abs(coords) <= vec2f(limit));
+}
+
+// A narrow beam illuminates the receiver from a disk on the emitter's
+// plane. Return its normal and signed height when the disk is smaller
+// than the card. Otherwise draw from the full aperture.
+fn card_footprint(light: Light, area: vec3f, offset: vec3f) -> vec4f {
+    if light.u.w <= 0. { return vec4f(0.); }
+    let size = length(area);
+    let n = area / size;
+    let h = dot(offset, n);
+    let radius = abs(h) / light.u.w;
+    if (TURN / 2.) * radius * radius < size * card_fraction(light) {
+        return vec4f(n, h);
+    }
+    return vec4f(0.);
+}
+
+// Return (density per steradian, radiance gain). Normalizing radius by
+// the footprint radius cancels the squared distance in the Jacobian.
+fn beam_density(light: Light, cosine: f32, s: f32) -> vec2f {
+    let weight = max(0., 1. - s);
+    let amplitude = min(3. * light.u.w * light.u.w, 3.4028234e38);
+    let pdf = (amplitude * INV_PI) * weight / (cosine * cosine * cosine);
+    return vec2f(pdf, light.v.w * weight);
+}
+
+fn card_density(light: Light, area: vec3f, dir: vec3f, r2: f32) -> vec2f {
+    let facing = dot(area, -dir);
+    let projected = select(facing, abs(facing), light.radiance.w > 0.);
+    if projected <= 0. { return vec2f(0.); }
+    var gain = 1.;
+    if light.u.w > 0. {
+        let normal = normalize(area);
+        let tangent = length(cross(normal, dir)) / abs(dot(normal, dir));
+        gain = light.v.w * max(0., 1. - light.u.w * tangent);
+    }
+    return vec2f(r2 / (projected * card_fraction(light)), gain);
+}
+
+struct CardSample { dir: vec3f, distance: f32, pdf: f32, gain: f32 }
+
+fn sample_card(light: Light, origin: vec3f, uv: vec2f) -> CardSample {
+    let area = cross(light.u.xyz, light.v.xyz);
+    let offset = origin - light.direction.xyz;
+    let plane = card_footprint(light, area, offset);
+    if any(plane.xyz != vec3f(0.)) {
+        if plane.w == 0. || (plane.w < 0. && light.radiance.w == 0.) { return CardSample(); }
+        let disk = card_disk(uv);
+        // Invert F(s) = 3s² - 2s³. Use the expansion at the origin to
+        // avoid cancellation and stay inside the zero-density outer rim.
+        let x = min(disk.z * disk.z, 0.99999994);
+        var s = sqrt(x / 3.) + x / 9.;
+        if x >= 0.0001 { s = min(0.99999994, 0.5 - sin(asin(1. - 2. * x) / 3.)); }
+        let axis = normalize(light.u.xyz);
+        let radial = axis * disk.x + cross(plane.xyz, axis) * disk.y;
+        let radius = abs(plane.w) / light.u.w;
+        let point = (offset - plane.xyz * plane.w) + radial * (radius * s);
+        if !card_contains(light, area, point) { return CardSample(); }
+        // Construct the direction locally. A subpixel footprint may be
+        // smaller than the precision of either world-space endpoint.
+        let slope = s / light.u.w;
+        let c = inverseSqrt(1. + slope * slope);
+        let dir = (-sign(plane.w) * plane.xyz + radial * slope) * c;
+        let density = beam_density(light, c, s);
+        return CardSample(dir, abs(plane.w) / c, density.x, density.y);
+    }
+
+    var p = uv - 0.5;
+    if light.direction.w == 2. {
+        let disk = card_disk(uv);
+        p = disk.xy * (0.5 * disk.z);
+    }
+    let point = light.direction.xyz + light.u.xyz * p.x + light.v.xyz * p.y;
+    let delta = point - origin;
+    let r2 = dot(delta, delta);
+    if r2 <= 1e-20 { return CardSample(); }
+    let r = sqrt(r2);
+    let dir = delta / r;
+    let density = card_density(light, area, dir, r2);
+    return CardSample(dir, r, density.x, density.y);
+}
+
 fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f, layer: vec3f) -> vec3f {
     let f = dielectric(m.surface.x);
     let f0 = mix(vec3f(f), m.albedo.rgb, m.albedo.w);
@@ -229,6 +343,19 @@ fn shade(m: Material, n: vec3f, v: vec3f, transmission: f32, position: vec3f, la
     var rgb = m.emission.rgb + indirect;
     for (var i = 0u; i < globals.counts.x; i++) {
         let light = lights[i];
+        if light.direction.w > 0. {
+            // Same two-point quadrature on each axis as Lighting::shade_at.
+            for (var j = 0u; j < 4u; j++) {
+                let uv = select(vec2f(0.21132487), vec2f(0.7886751), (vec2u(j) & vec2u(2u, 1u)) != vec2u(0u));
+                let card = sample_card(light, position, uv);
+                if card.pdf <= 0. || card.gain <= 0. { continue; }
+                let cosine = dot(n, card.dir);
+                if cosine <= 0. { continue; }
+                let radiance = light.radiance.rgb * card.gain;
+                rgb += brdf(m,n,v,card.dir,f0,transmission,layer) * radiance * (0.25 * cosine / card.pdf);
+            }
+            continue;
+        }
         var l = light.direction.xyz;
         var intensity = light.radiance.rgb;
         if light.direction.w < 0. {

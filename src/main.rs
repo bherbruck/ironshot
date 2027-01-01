@@ -38,6 +38,23 @@ enum Set {
     Softbox,
     Strip,
     Catalog,
+    Focus,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LightShape {
+    Rectangle,
+    Ellipse,
+}
+
+impl From<LightShape> for ironshot::shading::AreaShape {
+    fn from(value: LightShape) -> Self {
+        match value {
+            LightShape::Rectangle => Self::Rectangle,
+            LightShape::Ellipse => Self::Ellipse,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize)]
@@ -236,6 +253,12 @@ struct Args {
     /// Place a three-panel studio around the model.
     #[arg(long, value_enum)]
     studio: Option<Set>,
+    /// Full emission cone in degrees for each studio panel (0 < degrees <= 180).
+    #[arg(long, requires = "studio", value_name = "DEGREES")]
+    spread: Option<f32>,
+    /// Change the studio panels' outline, preserving their flux.
+    #[arg(long, requires = "studio", value_enum)]
+    light_shape: Option<LightShape>,
     /// Load a Radiance HDR panorama for lighting and reflections.
     #[arg(long)]
     hdri: Option<PathBuf>,
@@ -534,8 +557,12 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
         "glossy filtering, caustics, adaptive, aperture, shadow catcher and bevel need --trace N with N > 0"
     );
     ensure!(
-        !(args.gpu && args.trace == 0 && (args.studio.is_some() || args.hdri.is_some())),
-        "area lights and HDRI require --trace N on GPU"
+        !(args.gpu && args.trace == 0 && args.hdri.is_some()),
+        "HDRI requires --trace N on GPU"
+    );
+    ensure!(
+        args.studio.is_some() || (args.light_shape.is_none() && args.spread.is_none()),
+        "light_shape and spread require a studio"
     );
     let mut authored = None;
     let mut rig = None;
@@ -728,6 +755,7 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
     }
     if let Some(set) = args.studio {
         let rig = match set {
+            Set::Focus => Rig::Focus,
             Set::Strip => Rig::Strip,
             Set::Catalog => Rig::Catalog,
             Set::Softbox => Rig::Softbox,
@@ -735,6 +763,14 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
         ensure!(
             rig.apply(&mut scene),
             "studio requires nondegenerate bounds"
+        );
+        ensure!(
+            ironshot::product::override_panels(
+                &mut scene.lighting,
+                args.spread,
+                args.light_shape.map(Into::into),
+            ),
+            "invalid studio lights, spread must be positive and at most 180 degrees"
         );
     }
     if let Some(path) = &args.hdri {

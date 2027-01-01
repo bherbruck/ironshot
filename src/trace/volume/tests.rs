@@ -388,7 +388,7 @@ fn finite_sources_match_single_scattering_quadrature() {
     };
     let fog = slab(1., 2., medium, Vec3::ZERO);
     let origin = 3.5 * Vec3::Z;
-    let mut scenes = [scene.clone(), scene.clone(), scene];
+    let mut scenes = [scene.clone(), scene.clone(), scene.clone(), scene];
     let mut spot = PunctualLight::point(origin, Vec3::ONE);
     spot.spot = Some(crate::shading::Spot {
         direction: -Vec3::Z,
@@ -410,6 +410,10 @@ fn finite_sources_match_single_scattering_quadrature() {
             ..Default::default()
         },
     ));
+    let mut disk =
+        AreaLight::ellipse(origin, 0.001 * Vec3::X, -0.002 * Vec3::Y, Vec3::ONE).with_spread(1.2);
+    disk.radiance = Vec3::splat((disk.area() * disk.spread_gain(1.)).recip());
+    scenes[3].lighting.areas.push(disk);
 
     // Each emitter has unit on-axis intensity in the point limit. The
     // shadow and camera legs both traverse the same distance in the fog.
@@ -432,6 +436,45 @@ fn finite_sources_match_single_scattering_quadrature() {
             (value / expected).abs_diff_eq(Vec3::ONE, 0.004),
             "{value:?} vs {expected:?}"
         );
+    }
+}
+
+#[test]
+fn off_axis_beam_is_dark_for_explicit_and_phase_sampled_volume_paths() {
+    let (mut scene, camera) = setup();
+    let fog = VolumeGrid::from_fn(
+        vec3(-0.1, -0.1, 1.9),
+        vec3(0.1, 0.1, 2.),
+        [2; 3],
+        VolumeMedium {
+            scattering: 1.,
+            phase: Phase::HenyeyGreenstein(0.45),
+            ..Default::default()
+        },
+        |_| 1.,
+    )
+    .unwrap();
+    // Every possible collision is at least 0.4 units to the left of the
+    // disk. Even the nearest edge lies outside a 0.2-radian half spread.
+    let disk = AreaLight::ellipse(
+        vec3(1.5, 0., 1.),
+        2. * Vec3::X,
+        2. * Vec3::Y,
+        Vec3::splat(20.),
+    );
+    scene.lighting.areas.push(disk);
+    let mut tracer = PathTracer {
+        samples: 1024,
+        bounces: 1,
+        seed: 18,
+    };
+    let lit = render(&tracer.prepare(&scene).with_volume(fog.clone()), &camera);
+    assert!(lit.min_element() > 0.01, "{lit:?}");
+    scene.lighting.areas[0] = disk.with_spread(0.4);
+    for bounces in 0..=1 {
+        tracer.bounces = bounces;
+        let dark = render(&tracer.prepare(&scene).with_volume(fog.clone()), &camera);
+        assert_eq!(dark, Vec3::ZERO);
     }
 }
 

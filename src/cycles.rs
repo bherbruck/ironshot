@@ -3,6 +3,11 @@
 //! Blender runs out of process and returns premultiplied linear float EXR.
 //! Set IRONSHOT_BLENDER to the executable if it is not on PATH.
 //!
+//! Rectangles and ellipses become Cycles area lamps, one per emitting side.
+//! Skewed ellipses use their principal diameters. A sheared rectangle instead
+//! uses a camera-invisible mesh with the same angular falloff, which can need
+//! more samples than a native lamp for very narrow spreads.
+//!
 //! ```no_run
 //! use ironshot::{cycles::Cycles, demo, Frame, Renderer};
 //! let scene = demo::scene()?;
@@ -235,8 +240,10 @@ fn describe(scene: &Scene, c: &Camera, size: [u32; 2], s: &Settings, save: bool)
         .iter()
         .map(|a| {
             json!({
-                "corners": ([[0.,0.],[1.,0.],[1.,1.],[0.,1.]].map(|uv|xyz(a.point(uv.into())))),
-                "rgb": a.radiance.to_array(), "two_sided":a.two_sided
+                "center": xyz(a.center), "u": xyz(a.u), "v": xyz(a.v),
+                "ellipse": a.shape == crate::shading::AreaShape::Ellipse,
+                "spread": a.spread, "profile": a.spread_coefficients(),
+                "rgb": a.radiance.to_array(), "two_sided": a.two_sided
             })
         })
         .collect::<Vec<_>>();
@@ -355,5 +362,41 @@ impl Drop for Worker {
         drop(self.child.stdin.take());
         let _ = std::io::copy(&mut self.stdout, &mut std::io::sink());
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shading::AreaLight;
+
+    #[test]
+    fn area_job_converts_world_basis_without_losing_skew() {
+        let mut scene = Scene::default();
+        let mut light = AreaLight::ellipse(
+            Vec3::new(1., 2., 3.),
+            Vec3::X * 2.,
+            Vec3::X + Vec3::Z,
+            Vec3::new(4., 2., 1.),
+        )
+        .with_spread(1.);
+        light.two_sided = true;
+        scene.lighting.areas.push(light);
+        let job = describe(
+            &scene,
+            &Camera::default(),
+            [8, 8],
+            &Settings::default(),
+            false,
+        );
+        let panel = &job["areas"][0];
+        assert_eq!(panel["center"], json!([1., -3., 2.]));
+        assert_eq!(panel["u"], json!([2., 0., 0.]));
+        assert_eq!(panel["v"], json!([1., -1., 0.]));
+        assert_eq!(panel["ellipse"], true);
+        assert_eq!(panel["two_sided"], true);
+        assert_eq!(panel["spread"], 1.);
+        assert_eq!(panel["profile"], json!(light.spread_coefficients()));
+        assert_eq!(panel["rgb"], json!([4., 2., 1.]));
     }
 }

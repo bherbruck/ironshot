@@ -33,6 +33,21 @@ The step is the mean absolute change in display luma between consecutive frames.
 
 Run the tests with `cargo test --locked --test qa`. The [backend notes](backends.md) include the frozen project and the [Cycles comparison](cycles.md) gives complete render settings.
 
+## Compare two animations
+
+Render the same frames to two directories. The filenames may have different prefixes. Frame numbers and dimensions must agree.
+
+```sh
+ironshot qa candidate --reference cycles --loop > comparison.jsonl
+ironshot qa candidate --reference cycles --max-mae 3 --max-temporal-mae 4 --min-ssim 0.96
+```
+
+Each JSON line has the still comparison in `difference`. Starting with the second pair, `temporal_mae` measures how much the changes disagree. For each pixel and RGB channel over black, subtract the previous value from the current one in each sequence. Take the absolute difference between those two signed changes, then average. The range is 0 to 510. A constant color offset has zero temporal error even when the images differ. Changes in opposite directions add up. Noise, camera mismatch and slightly different edges can also raise this value.
+
+The last line summarizes the mean, worst value and frame number for each metric under `comparison`. The temporal numbers refer to the destination frame. With `--loop`, the last-to-first comparison counts as a transition to the first frame. A single frame has no temporal measurements. Reports without a reference retain their original format.
+
+Thresholds apply to individual frames and transitions, including the requested loop seam. A failure returns a nonzero status after reporting the affected frames. Choose limits for the actual shot and inspect the worst frames. The figures above illustrate the syntax. See the [Focus study](compare/focus.md) for a complete example.
+
 ## Check clearance during animation
 
 Use part IDs from the imported scene. Measure in model units. The optional clip time is in seconds.

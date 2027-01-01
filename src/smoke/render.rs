@@ -160,7 +160,7 @@ impl Solver<'_> {
             let world = grid.min + (p - Vec3::splat(0.5)) * grid.cell;
             for area in &lighting.areas {
                 if let Some((direction, distance, radiance, pdf)) =
-                    area.sample(world, Vec2::splat(0.5))
+                    area.sample_towards(world, Vec2::splat(0.5))
                 {
                     let end = p + direction * (distance / grid.cell).min(reach);
                     if self.walls.clip(grid, p, end) != end {

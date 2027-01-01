@@ -222,7 +222,9 @@ impl Player {
         self.shot.clear_part_finishes();
     }
 
-    /// Select the assembly's default material and lighting.
+    /// Select the assembly's default material and lighting. Native film
+    /// rigs optionally override the full beam angle in degrees and shape.
+    #[allow(clippy::too_many_arguments)]
     pub fn look(
         &mut self,
         finish: &str,
@@ -231,10 +233,16 @@ impl Player {
         angle: f32,
         floor: bool,
         strength: Option<f32>,
+        spread: Option<f32>,
+        light_shape: Option<String>,
     ) -> Result<(), JsValue> {
         self.shot.look(
             finish,
-            studio,
+            super::look::StudioLook {
+                name: studio,
+                spread,
+                light_shape: light_shape.as_deref(),
+            },
             exposure,
             angle,
             floor,

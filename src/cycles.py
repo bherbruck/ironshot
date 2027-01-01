@@ -105,25 +105,99 @@ def lighting(scene, j):
             light.spot_size = 2 * outer
             light.spot_blend = 1 - math.cos(outer) / max(math.cos(inner), 1e-8)
     for panel in j["areas"]:
-        mesh = bpy.data.meshes.new("Light card")
-        mesh.from_pydata(panel["corners"], [], [(0, 1, 2, 3)])
-        obj = attach(mesh, "Softbox")
-        obj.visible_camera = obj.visible_shadow = False
-        mat = bpy.data.materials.new("Emitter")
-        mesh.materials.append(mat)
-        mat.use_nodes = True
-        tree = mat.node_tree
-        node, link = tree.nodes.new, tree.links.new
-        emission = node("ShaderNodeEmission")
-        emission.inputs[0].default_value = (*panel["rgb"], 1)
-        surface = emission.outputs[0]
-        if not panel["two_sided"]:
-            mix = node("ShaderNodeMixShader")
-            link(node("ShaderNodeNewGeometry").outputs["Backfacing"], mix.inputs[0])
-            link(surface, mix.inputs[1])
-            link(node("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[2])
-            surface = mix.outputs[0]
-        link(surface, tree.nodes.get("Material Output").inputs[0])
+        area_light(panel)
+
+
+def area_light(panel):
+    u, v = Vector(panel["u"]), Vector(panel["v"])
+    normal = u.cross(v)
+    area = normal.length
+    if panel["ellipse"]:
+        # An orthogonal change of basis on the unit disk preserves the entire
+        # ellipse, even when the two input diameters aren't perpendicular.
+        theta = 0.5 * math.atan2(2 * u.dot(v), u.length_squared - v.length_squared)
+        u = math.cos(theta) * u + math.sin(theta) * v
+        area *= math.pi / 4
+    elif abs(u.dot(v)) > 1e-6 * u.length * v.length:
+        # Cycles AREA lamps cannot shear. Keep all four vertices in this case.
+        sheared_card(panel, u, v)
+        return
+
+    light = bpy.data.lights.new("Softbox", type="AREA")
+    light.shape = "ELLIPSE" if panel["ellipse"] else "RECTANGLE"
+    light.size = u.length
+    light.size_y = normal.length / u.length
+    light.spread = panel["spread"]
+    if hasattr(light, "normalize"):
+        light.normalize = True
+    # Cycles normalizes the angular lobe. Its power is total flux per face.
+    power = max(panel["rgb"])
+    light.energy = math.pi * area * power
+    light.color = [x / (power or 1) for x in panel["rgb"]]
+    x = u.normalized()
+    z = -normal.normalized()  # A Blender area light emits along local -Z.
+    for axis in (z, -z) if panel["two_sided"] else (z,):
+        obj = attach(light, "Softbox")
+        obj.matrix_world = Matrix((x, axis.cross(x), axis)).transposed().to_4x4()
+        obj.location = panel["center"]
+        obj.visible_camera = False
+
+
+def sheared_card(panel, u, v):
+    center = Vector(panel["center"])
+    corners = [center + (a * u + b * v) / 2 for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+    mesh = bpy.data.meshes.new("Light card")
+    mesh.from_pydata(corners, [], [(0, 1, 2, 3)])
+    obj = attach(mesh, "Softbox")
+    obj.visible_camera = obj.visible_shadow = False
+    mat = bpy.data.materials.new("Emitter")
+    mesh.materials.append(mat)
+    mat.use_nodes = True
+    tree = mat.node_tree
+    node, link = tree.nodes.new, tree.links.new
+    emission = node("ShaderNodeEmission")
+    emission.inputs[0].default_value = (*panel["rgb"], 1)
+    geometry = node("ShaderNodeNewGeometry")
+    if panel["spread"] < math.pi:
+        gain = spread_gain(tree, geometry, *panel["profile"])
+        link(gain, emission.inputs["Strength"])
+    surface = emission.outputs[0]
+    if not panel["two_sided"]:
+        mix = node("ShaderNodeMixShader")
+        link(geometry.outputs["Backfacing"], mix.inputs[0])
+        link(surface, mix.inputs[1])
+        link(node("ShaderNodeBsdfTransparent").outputs[0], mix.inputs[2])
+        surface = mix.outputs[0]
+    link(surface, tree.nodes.get("Material Output").inputs[0])
+
+
+def spread_gain(tree, geometry, cotangent, peak):
+    # Reproduce Cycles' normalized tangent falloff on a mesh emitter.
+    def math_node(operation, *args):
+        node = tree.nodes.new("ShaderNodeMath")
+        node.operation = operation
+        for arg, socket in zip(args, node.inputs):
+            if isinstance(arg, (int, float)):
+                socket.default_value = arg
+            else:
+                tree.links.new(arg, socket)
+        return node.outputs[0]
+
+    def directions(operation):
+        node = tree.nodes.new("ShaderNodeVectorMath")
+        node.operation = operation
+        tree.links.new(geometry.outputs["Incoming"], node.inputs[0])
+        tree.links.new(geometry.outputs["Normal"], node.inputs[1])
+        return node.outputs
+
+    # The cross product resolves narrow cones where the cosine rounds to one.
+    sine = tree.nodes.new("ShaderNodeVectorMath")
+    sine.operation = "LENGTH"
+    tree.links.new(directions("CROSS_PRODUCT")["Vector"], sine.inputs[0])
+    cosine = math_node("ABSOLUTE", directions("DOT_PRODUCT")["Value"])
+    tangent = math_node("DIVIDE", sine.outputs["Value"], math_node("MAXIMUM", cosine, 1e-12))
+    falloff = math_node("SUBTRACT", 1.0, math_node("MULTIPLY", tangent, cotangent))
+    return math_node("MULTIPLY", math_node("MAXIMUM", falloff, 0.0), peak)
 
 
 def surfaces(j):

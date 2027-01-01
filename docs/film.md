@@ -108,7 +108,7 @@ Each local audio file starts at frame zero. FFmpeg mixes the first audio streams
 ironshot lens.glb --material glass --ground --studio softbox --trace 128 --bounces 8 --caustics 500000 --denoise -o lens.png
 ```
 
-The CPU tracer launches photons from directional lights and rectangular cards and gathers refracted light on opaque nonmetal surfaces. It chooses a search radius automatically. Use `--caustic-radius` in model units for finer control. A small radius sharpens the pattern and needs more photons. Large radii soften it.
+The CPU tracer launches photons from directional, point, spot, [panel](area-lights.md) and mesh lights and gathers refracted light on opaque nonmetal surfaces. It chooses a search radius automatically. Use `--caustic-radius` in model units for finer control. A small radius sharpens the pattern and needs more photons. Large radii soften it.
 
 ## Simulation and graphics examples
 

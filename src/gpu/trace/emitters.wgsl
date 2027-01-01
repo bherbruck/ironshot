@@ -86,23 +86,3 @@ fn mesh_direct(s:Surface,m:Material,b:Lobe)->vec3f {
     // @capture aov_light(aov_mesh(triangles[lamp.index].object),value);
     return value;
 }
-
-// A volume vertex has no surface cosine. The phase density is both its
-// angular response and the competing proposal for a path that hits a lamp.
-fn mesh_in_scatter(origin:vec3f,forward:vec3f,g:f32,extinction:vec3f)->vec3f {
-    let lamp=sample_mesh(MISS);
-    if peak(lamp.emission)<=0. {return vec3f(0.);}
-    let delta=lamp.position-origin;
-    let r2=dot(delta,delta);
-    if r2<=1e-20 {return vec3f(0.);}
-    let t=sqrt(r2);
-    let dir=delta/t;
-    let pdf=mesh_pdf(triangles[lamp.index],lamp.cell,dir,r2);
-    if pdf<=0. || trace_except(Ray(origin,dir),0.,t,true,lamp.index).index!=MISS {
-        return vec3f(0.);
-    }
-    let p=phase_density(forward,dir,g);
-    let value=lamp.emission*exp(-extinction*t)*(p*mis(pdf,p)/pdf);
-    // @capture aov_light(aov_mesh(triangles[lamp.index].object),value);
-    return value;
-}

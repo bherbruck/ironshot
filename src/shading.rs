@@ -7,7 +7,7 @@ mod iridescence;
 mod material;
 mod punctual;
 mod studio;
-pub use environment::{AreaLight, Hdri, HdriError};
+pub use environment::{AreaLight, AreaShape, Hdri, HdriError};
 pub use grade::{ToneMap, srgb};
 pub use iridescence::Iridescence;
 pub use material::{AlphaMode, Material};
@@ -221,7 +221,9 @@ impl Lighting {
             const NODES: [f32; 2] = [0.21132487, 0.7886751];
             for u in NODES {
                 for v in NODES {
-                    if let Some((dir, _, radiance, pdf)) = area.sample(position, Vec2::new(u, v)) {
+                    if let Some((dir, _, radiance, pdf)) =
+                        area.sample_towards(position, Vec2::new(u, v))
+                    {
                         let cosine = normal.dot(dir);
                         if cosine > 0.0 {
                             rgb +=

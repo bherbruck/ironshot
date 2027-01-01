@@ -541,6 +541,8 @@ class FilmProject {
             "gltf_variant",
             "gltf_camera",
             "studio",
+            "spread",
+            "light_shape",
             "material",
             "orbit",
             "pitch",
@@ -647,8 +649,10 @@ class FilmProject {
     if ((turntable || zUp) && (scene !== "local" || clip !== null || gltfCamera !== null))
       throw Error("Turntable and Z-up require a static model without an authored camera.");
     const studio = spec.studio ?? "original";
-    if (!["original", "softbox", "strip", "catalog"].includes(studio))
-      throw Error("Choose a strip, softbox or catalog studio.");
+    if (!["original", "softbox", "strip", "focus", "catalog"].includes(studio))
+      throw Error("Choose a strip, focus, softbox or catalog studio.");
+    const light = studio === "softbox" ? "film-softbox" : studio;
+    const panels = ViewerProject.panelSettings(light, spec);
     if (
       ![
         "original",
@@ -697,7 +701,8 @@ class FilmProject {
       camera: track.sample(0),
       otherTracks: [],
       studio: {
-        light: studio === "softbox" ? "film-softbox" : studio,
+        light,
+        ...panels,
         strength: 1,
         angle: 0,
         ev: 0,
@@ -926,6 +931,7 @@ class FilmProject {
           );
         if (studio.light === "hdri")
           throw Error("Switch from HDR to studio lighting or save a viewer project.");
+        Object.assign(spec, ViewerProject.panelSettings(studio.light, studio));
         if (studio.angle !== 0 || studio.strength !== 1 || studio.ev !== 0)
           throw Error(
             "Reset rotation, environment strength and exposure before exporting native JSON.",

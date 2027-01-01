@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     Mesh, Projection,
+    shading::AreaLight,
     texture::{Texture, TextureMap, TextureSet},
 };
 use glam::vec3;
@@ -15,6 +16,146 @@ fn receiver() -> (Scene, Camera) {
         ..Material::default()
     };
     (scene, camera)
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn diffuse_disk_matches_projected_solid_angle_and_normalized_spread() {
+    let (mut scene, mut camera) = receiver();
+    camera.projection = Projection::Orthographic { height: 0.005 };
+    scene.lighting.areas.push(AreaLight::ellipse(
+        2. * Vec3::Z,
+        4. * Vec3::X,
+        -4. * Vec3::Y,
+        Vec3::ONE,
+    ));
+    let mut tracer = GpuPathTracer::headless(256, 0).unwrap();
+    let mut preview =
+        crate::gpu::GpuRenderer::from_device(tracer.device().clone(), tracer.queue().clone())
+            .unwrap();
+    let mut frame = Frame::new(24, 24).unwrap();
+    frame.enable_linear();
+    // A unit-radiance disk at distance equal to its radius subtends π/2
+    // projected steradians. At 90° or less, the normalized angular profile
+    // fits inside the disk. At 0.001° a uniform aperture sample would only
+    // land inside the cone about once in 13 billion draws.
+    for (degrees, expected) in [(180_f32, 0.5), (90., 1.), (60., 1.), (0.001, 1.)] {
+        scene.lighting.areas[0].spread = degrees.to_radians();
+        // Preview is deliberately lower order. Compare it to the CPU's
+        // quadrature independently of the analytic trace expectation.
+        let cpu =
+            scene
+                .lighting
+                .shade_at(&scene.instances[0].material, Vec3::ZERO, Vec3::Z, Vec3::Z);
+        preview.render_frame(&scene, &camera, &mut frame).unwrap();
+        let gpu = frame.linear().unwrap().iter().copied().sum::<Vec3>() / 576.;
+        assert!(
+            gpu.abs_diff_eq(cpu, 0.002),
+            "{degrees}°: preview {gpu}, CPU {cpu}"
+        );
+        tracer
+            .render_progressive(&scene, &camera, &mut frame)
+            .unwrap();
+        assert_eq!(tracer.accumulated_samples(), 256);
+        let mean = frame.linear().unwrap().iter().copied().sum::<Vec3>() / 576.;
+        assert!(
+            mean.abs_diff_eq(Vec3::splat(expected), 0.008),
+            "{degrees}°: {mean}"
+        );
+    }
+    scene.lighting.areas[0].v *= -1.;
+    tracer
+        .render_progressive(&scene, &camera, &mut frame)
+        .unwrap();
+    assert!(frame.linear().unwrap().iter().all(|&v| v == Vec3::ZERO));
+    scene.lighting.areas[0].two_sided = true;
+    tracer
+        .render_progressive(&scene, &camera, &mut frame)
+        .unwrap();
+    let mean = frame.linear().unwrap().iter().copied().sum::<Vec3>() / 576.;
+    assert!(mean.abs_diff_eq(Vec3::ONE, 0.008), "{mean}");
+    // The narrow cone now intersects the enclosing square but misses the
+    // actual disk. Reject those draws without resampling or renormalization.
+    scene.lighting.areas[0].center += vec3(1.7, 1.7, 0.);
+    tracer
+        .render_progressive(&scene, &camera, &mut frame)
+        .unwrap();
+    assert!(frame.linear().unwrap().iter().all(|&v| v == Vec3::ZERO));
+    scene.lighting.areas[0].shape = crate::shading::AreaShape::Rectangle;
+    tracer
+        .render_progressive(&scene, &camera, &mut frame)
+        .unwrap();
+    let mean = frame.linear().unwrap().iter().copied().sum::<Vec3>() / 576.;
+    assert!(mean.abs_diff_eq(Vec3::ONE, 0.008), "{mean}");
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn skew_ellipse_in_homogeneous_glass_matches_single_scattering() {
+    let mut scene = Scene::default();
+    scene.lighting.lights.clear();
+    scene.lighting.ambient = Vec3::ZERO;
+    scene.lighting.background = Vec3::ZERO;
+    let sigma = 0.4_f32;
+    let medium = Material {
+        base_ior: 1.,
+        roughness: 0.,
+        scattering: sigma,
+        ..Material::glass()
+    };
+    scene.push(Instance::new(
+        geometry::cuboid(vec3(4., 4., 2.)).unwrap(),
+        medium,
+    ));
+    let camera = Camera {
+        eye: 3. * Vec3::Z,
+        target: Vec3::ZERO,
+        projection: Projection::Orthographic { height: 0.005 },
+        ..Camera::default()
+    };
+    let card = AreaLight::ellipse(
+        0.55 * Vec3::X,
+        1.6 * Vec3::Z,
+        3. * Vec3::Y + 0.4 * Vec3::Z,
+        Vec3::ONE,
+    )
+    .with_spread(120_f32.to_radians());
+    scene.lighting.areas.push(card);
+    // Entry plus a single volume collision. The broad aperture makes both
+    // phase samples and direct samples significant contributors.
+    let mut frame = Frame::new(24, 24).unwrap();
+    frame.enable_linear();
+    let mut tracer = GpuPathTracer::headless(256, 2).unwrap();
+    tracer.render_frame(&scene, &camera, &mut frame).unwrap();
+    let mean = frame.linear().unwrap().iter().copied().sum::<Vec3>() / 576.;
+
+    // Independent midpoint integration over the camera segment and the
+    // emitter's skewed bounding parallelogram, masking the unit disk.
+    let n = 96;
+    let step = 1. / n as f64;
+    let mut expected = 0.;
+    let angle = std::f64::consts::PI / 3.;
+    for i in 0..n {
+        let a = (i as f64 + 0.5) * step - 0.5;
+        for j in 0..n {
+            let b = (j as f64 + 0.5) * step - 0.5;
+            if a * a + b * b > 0.25 {
+                continue;
+            }
+            for k in 0..n {
+                let z = 1. - 2. * (k as f64 + 0.5) * step;
+                let radial = (3. * b).hypot(1.6 * a + 0.4 * b - z);
+                let r = radial.hypot(0.55);
+                let gain = (angle.tan() - radial / 0.55).max(0.) / (angle.tan() - angle);
+                expected += gain * (-0.4 * (1. - z + r)).exp() * 0.55 / r.powi(3);
+            }
+        }
+    }
+    expected *= 0.4 * 2. * 1.6 * 3. * step.powi(3) / (4. * std::f64::consts::PI);
+    assert!(
+        mean.abs_diff_eq(Vec3::splat(expected as f32), 0.02 * expected as f32),
+        "{mean} expected {expected}"
+    );
 }
 
 fn lamp(scene: &Scene, half: f32, emission: Vec3) -> Instance {

@@ -201,6 +201,83 @@ fn area_source_focus_and_blockers() {
 }
 
 #[test]
+fn narrow_skewed_disk_launches_the_normalized_cone_through_glass() {
+    let mut scene = studio(false, 1., 1.);
+    scene.lighting.lights.clear();
+    // The entire narrow cone fits through the index-matched slab. Aim the
+    // front away from the slab to exercise back-side selection.
+    let mut disk = AreaLight::ellipse(
+        Vec3::Z * 4.,
+        Vec3::X * 0.6,
+        Vec3::new(0.25, 0.5, 0.),
+        Vec3::new(1., 2., 4.),
+    )
+    .with_spread(0.02);
+    scene.lighting.areas.push(disk);
+    assert_eq!(prepare(&scene, 64, 0.2).caustic_photons(), 0);
+    disk.two_sided = true;
+    scene.lighting.areas[0] = disk;
+    let shot = PathTracer::default().prepare(&scene);
+    let sources = Sources::new(&shot);
+    let mut radial = 0.;
+    let mut weighted_angle = 0.;
+    let mut power = 0.;
+    let count = 1024;
+    for i in 0..count {
+        let path = sources.emit(&shot, Sample::new(0, 99, i), count).unwrap();
+        let p = path.ray.origin - disk.center;
+        let y = p.y / disk.v.y;
+        let x = (p.x - y * disk.v.x) / disk.u.x;
+        let radius2 = 4. * (x * x + y * y);
+        assert!(radius2 <= 1.00001);
+        radial += radius2;
+        assert!(path.ray.direction.z < 0.);
+        let angle = path.ray.direction.truncate().length() / (0.5 * disk.spread).sin();
+        assert!(angle <= 1.00001);
+        power += path.flux.x;
+        weighted_angle += path.flux.x * angle * angle;
+    }
+    // Area-uniform origins give E[r²] = 1/2. At small angles the power
+    // profile approaches 6r(1-r), with second moment 3/10.
+    assert!((radial / count as f32 - 0.5).abs() < 0.01);
+    assert!((weighted_angle / power - 0.3).abs() < 0.003);
+    let prepared = prepare(&scene, count, 0.2);
+    assert!(prepared.caustic_photons() > 1000);
+    let flux = prepared
+        .caustics
+        .unwrap()
+        .points
+        .iter()
+        .map(|p| p.flux)
+        .sum::<Vec3>();
+    let expected = disk.radiance * (PI * PI * 0.6 * 0.5 / 4.);
+    assert!(
+        (flux / expected).abs_diff_eq(Vec3::ONE, 0.005),
+        "{flux:?} vs {expected:?}"
+    );
+}
+
+#[test]
+fn two_sided_photon_launch_counts_both_hemispheres_when_target_straddles_card() {
+    let mut scene = studio(false, 1., 1.);
+    scene.lighting.lights.clear();
+    let mut disk =
+        AreaLight::ellipse_from_flux(Vec3::Z * 1.5, Vec3::X, Vec3::Y, Vec3::ONE).with_spread(0.3);
+    disk.two_sided = true;
+    scene.lighting.areas.push(disk);
+    let shot = PathTracer::default().prepare(&scene);
+    let sources = Sources::new(&shot);
+    let mut sides = [0.; 2];
+    for i in 0..1024 {
+        let path = sources.emit(&shot, Sample::new(0, 81, i), 1024).unwrap();
+        sides[usize::from(path.ray.direction.z > 0.)] += path.flux.x;
+    }
+    for power in sides {
+        assert!((power - 1.).abs() < 0.01, "{power}");
+    }
+}
+
+#[test]
 fn point_photon_flux_matches_solid_angle_and_respects_spot_orientation() {
     use crate::shading::{PunctualLight, Spot};
     use crate::trace::passes::LightPass;

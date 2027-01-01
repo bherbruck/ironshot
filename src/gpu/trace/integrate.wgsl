@@ -44,7 +44,6 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         }
     }
     var pdf = 0.;
-    var phase_pdf=0.;
     // The filter threshold is the largest density that can trigger blur.
     // Start there so primary hits and chains of ideal interfaces stay sharp.
     var min_pdf = globals.studio.w;
@@ -87,17 +86,15 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         if !GRID_ENABLED && SCATTERING && flight<hit.t {
             // @fiber fiber_travel=0.;
             if depth==globals.counts.z {break;}
-            pdf=0.;
             weight *= exp(-absorption*flight);
             // @capture aov_weight=weight;
             // @capture aov_indirect=select(0u,1u,depth>0u);
             let point=ray.o+flight*ray.d;
             let outgoing=phase(ray.d,g);
-            result+=weight*punctual_in_scatter(point,ray.d,g,extinction);
-            if mesh_cells()>0u {
-                result+=weight*mesh_in_scatter(point,ray.d,g,extinction);
-                phase_pdf=phase_density(ray.d,outgoing,g);
-            }
+            scattering_g=g;
+            let medium=Surface(point,point,ray.d,false,extinction,MISS);
+            result+=weight*direct(medium,Material(),Lobe());
+            pdf=phase_density(ray.d,outgoing,g);
             ray = Ray(point,outgoing);
             hit = intersect(ray,0.,FAR,false);
             continue;
@@ -109,7 +106,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         // @grid     // @fiber fiber_travel=0.;
         // @grid     let point=ray.o+flight*ray.d;
         // @grid     let medium=Surface(point,point,ray.d,false,extinction,MISS);
-        // @grid     grid_g=g;
+        // @grid     scattering_g=g;
         // @grid     result+=weight*direct(medium,Material(),Lobe());
         // @grid     let outgoing=phase(ray.d,g);
         // @grid     pdf=phase_density(ray.d,outgoing,g);
@@ -174,14 +171,11 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         let bias = max(distance_bias, peak(max(abs(tri.e),abs(tri.f)))*EDGE_BIAS);
         let origin = p + geo * bias;
         if peak(m.emission.rgb)>0. {
-            // A phase sample competes only with the mesh proposal. For a
-            // surface continuation the corresponding density is the BSDF PDF.
-            let emission=mesh_hit(tri,hit,ray.d,max(pdf,phase_pdf));
+            let emission=mesh_hit(tri,hit,ray.d,pdf);
             result += weight * emission;
             // @capture if depth==0u {aov_primary(8u,aov_mesh(tri.object),weight*emission);}
             // @capture else {aov_light(aov_mesh(tri.object),emission);}
         }
-        phase_pdf=0.;
         // @fiber fiber_travel=0.;
         let min_slope=filter_slope(min_pdf);
         // Match CPU training eligibility after applying all surface maps.

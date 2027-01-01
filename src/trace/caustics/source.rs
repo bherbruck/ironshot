@@ -4,7 +4,7 @@ use super::super::{emitters::luminance, passes::LightSource};
 use super::{PreparedScene, Ray, Sample};
 use crate::shading::{AreaLight, PunctualLight};
 use glam::{Vec2, Vec3};
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 enum Beam {
     Point {
@@ -21,9 +21,14 @@ enum Beam {
         direction: Vec3,
         flux: Vec3,
     },
-    Cone {
-        // None samples the scene-wide mesh distribution.
-        light: Option<(usize, AreaLight)>,
+    Card {
+        index: usize,
+        light: AreaLight,
+        cap: f32,
+        center: Vec3,
+        radius: f32,
+    },
+    Mesh {
         center: Vec3,
         radius: f32,
     },
@@ -117,17 +122,29 @@ impl Sources {
             }
             for (index, &light) in scene.lighting.areas.iter().enumerate() {
                 let delta = center - light.center;
-                let cosine = light.normal().dot(delta.normalize_or_zero());
+                let cosine = light.normal().dot(delta.normalize_or_zero()).abs();
                 if !light.two_sided && light.normal().dot(delta) + radius <= 0.0 {
                     continue;
                 }
                 let angle = TAU * cone_width(radius, delta.length_squared());
-                let estimate = light.radiance * (angle * light.area() * cosine.abs().max(0.1));
+                // Only the launch budget depends on this estimate. Retain a
+                // nonzero chance for grazing targets lit by the card's edge.
+                let measure = if light.spread < PI {
+                    let projected = angle * cosine.max(0.1);
+                    (projected * light.spread_gain(cosine).max(0.1)).min(PI) * light.area()
+                } else {
+                    angle * light.area() * cosine.max(0.1)
+                };
+                let estimate = light.radiance * measure;
+                // 1 - cos(spread/2), evaluated accurately for tight beams.
+                let cap = 2.0 * (0.25 * light.spread).sin().powi(2);
                 sources.push(
                     id,
                     luminance(estimate),
-                    Beam::Cone {
-                        light: Some((index, light)),
+                    Beam::Card {
+                        index,
+                        light,
+                        cap,
                         center,
                         radius,
                     },
@@ -150,15 +167,7 @@ impl Sources {
                     }
                 }
                 let estimate = prepared.emitters.power() * f64::from(TAU * angle / 8.0);
-                sources.push(
-                    id,
-                    estimate,
-                    Beam::Cone {
-                        light: None,
-                        center,
-                        radius,
-                    },
-                );
+                sources.push(id, estimate, Beam::Mesh { center, radius });
             }
         }
         sources
@@ -224,47 +233,65 @@ impl Sources {
                     LightSource::Directional(index),
                 )
             }
-            Beam::Cone {
+            Beam::Card {
+                index,
                 light,
+                cap,
                 center,
                 radius,
             } => {
-                let (mut point, normal, two_sided, power, source) =
-                    if let Some((index, card)) = light {
-                        (
-                            card.point(sample.pair(0)),
-                            card.normal(),
-                            card.two_sided,
-                            card.radiance * card.area(),
-                            LightSource::Area(index),
-                        )
+                let point = light.point(sample.pair(0));
+                let normal = light.normal();
+                let delta = center - point;
+                let target_cap = cone_width(radius, delta.length_squared());
+                let axial = normal.dot(delta);
+                let both = light.two_sided && axial.abs() < radius;
+                let sides = if both { 2.0 } else { 1.0 };
+                // Every useful path lies in both the target's solid angle
+                // and an emission cone. Sample the smaller support and reject
+                // misses, retaining the unconditioned inverse density.
+                let (direction, angle) = if light.spread < PI && cap * sides < target_cap {
+                    let back = if both {
+                        sample.draw(5) < 0.5
                     } else {
-                        let p = prepared.emitters.point(
-                            prepared.scene,
-                            Vec3::ZERO,
-                            sample.draw(5),
-                            sample.pair(0),
-                        )?;
-                        (
-                            p.position,
-                            p.normal,
-                            true,
-                            p.radiance * p.area_pdf.recip() as f32,
-                            LightSource::Mesh(prepared.scene.instances[p.key.0].id),
-                        )
+                        light.two_sided && axial < 0.0
                     };
-                let (direction, angle) = cone(center - point, radius, normal, sample);
-                let facing = direction.dot(normal);
-                let cosine = if two_sided { facing.abs() } else { facing };
-                if cosine <= 0.0 {
+                    let axis = if back { -normal } else { normal };
+                    (cap_direction(axis, cap, sample), TAU * cap * sides)
+                } else {
+                    let axis = delta.try_normalize().unwrap_or(normal);
+                    (cap_direction(axis, target_cap, sample), TAU * target_cap)
+                };
+                let emission = light.emission(direction);
+                if emission.max_element() <= 0.0 {
                     return None;
                 }
-                if light.is_none() {
-                    // Offset from the actual emitting surface on the launch side.
-                    let bias = (point.abs().max_element() + radius) * 8.0 * f32::EPSILON;
-                    point += normal * (facing.signum() * bias);
+                let projected_angle = angle * direction.dot(normal).abs();
+                let flux = if light.spread < PI {
+                    // Cancel the narrow beam's peak before scaling by area.
+                    emission * projected_angle * light.area()
+                } else {
+                    emission * light.area() * projected_angle
+                };
+                (Ray::new(point, direction), flux, LightSource::Area(index))
+            }
+            Beam::Mesh { center, radius } => {
+                let p = prepared.emitters.point(
+                    prepared.scene,
+                    Vec3::ZERO,
+                    sample.draw(5),
+                    sample.pair(0),
+                )?;
+                let (direction, angle) = cone(center - p.position, radius, p.normal, sample);
+                let facing = direction.dot(p.normal);
+                if facing == 0.0 {
+                    return None;
                 }
-                let flux = power * (cosine * angle);
+                // Offset from the actual emitting surface on the launch side.
+                let bias = (p.position.abs().max_element() + radius) * 8.0 * f32::EPSILON;
+                let point = p.position + p.normal * (facing.signum() * bias);
+                let flux = p.radiance * p.area_pdf.recip() as f32 * (facing.abs() * angle);
+                let source = LightSource::Mesh(prepared.scene.instances[p.key.0].id);
                 (Ray::new(point, direction), flux, source)
             }
         };
@@ -283,12 +310,15 @@ impl Sources {
 fn cone(delta: Vec3, radius: f32, fallback: Vec3, sample: Sample) -> (Vec3, f32) {
     let axis = delta.try_normalize().unwrap_or(fallback);
     let cap = cone_width(radius, delta.length_squared());
+    (cap_direction(axis, cap, sample), TAU * cap)
+}
+
+fn cap_direction(axis: Vec3, cap: f32, sample: Sample) -> Vec3 {
     let height = cap * sample.draw(3);
     let radial = (height * (2.0 - height)).sqrt();
     let (sin, cos) = (TAU * sample.draw(4)).sin_cos();
     let (x, y) = axis.any_orthonormal_pair();
-    let direction = (axis * (1.0 - height) + radial * (x * cos + y * sin)).normalize();
-    (direction, TAU * cap)
+    (axis * (1.0 - height) + radial * (x * cos + y * sin)).normalize()
 }
 
 // Rationalized 1 - cos(theta_max) for precision on distant lights.

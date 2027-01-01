@@ -350,6 +350,26 @@ class ViewerProject {
     return n;
   });
 
+  // A preset may mix panel shapes and spreads. Preserve omitted fields
+  // across native and portable saves instead of flattening those defaults.
+  static panelSettings(light, { spread, light_shape }) {
+    if (spread === undefined && light_shape === undefined) return {};
+    if (!["strip", "focus", "catalog", "film-softbox"].includes(light))
+      throw Error("Choose a native film studio to adjust light panels.");
+    const settings = {};
+    if (spread !== undefined) {
+      if (!Number.isFinite(spread) || spread <= 0 || spread > 180)
+        throw Error("Use a light spread above 0° and at most 180°.");
+      settings.spread = spread;
+    }
+    if (light_shape !== undefined) {
+      if (!["ellipse", "rectangle"].includes(light_shape))
+        throw Error("Use ellipse or rectangle for the light shape.");
+      settings.light_shape = light_shape;
+    }
+    return settings;
+  }
+
   static checksum(sections) {
     let crc = 0xffffffff;
     for (const bytes of sections)
@@ -704,10 +724,12 @@ class ViewerProject {
       "strips",
       "hdri",
       "strip",
+      "focus",
       "catalog",
       "film-softbox",
     ].includes(look?.light) &&
       (look.light !== "hdri" || hdrSize), "lighting");
+    ViewerProject.panelSettings(look.light, look);
     require(!Object.hasOwn(look, "guiding") || [0, 4096, 16384, 65536].includes(look.guiding), "guiding");
     require(typeof look.floor === "boolean" &&
       typeof look.finish === "string" &&
@@ -734,9 +756,9 @@ class ViewerProject {
     }
     for (const [name, options] of Object.entries({
       backend: ["cpu", "gpu"],
-      quality: ["0", "32", "128", "512"],
+      quality: ["0", "32", "64", "128", "256", "512"],
       format: ["png", "webm", "gif"],
-      resolution: ["0", "1920", "2560", "3840"],
+      resolution: ["0", "960", "1280", "1920", "2560", "3840"],
       frameStep: ["1", "2"],
       animationSamples: ["0", "4", "16", "32"],
       gifSize: ["320", "640", "960"],

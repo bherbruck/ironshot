@@ -250,6 +250,31 @@ fn area_light_mis_agrees_with_direct_integration_and_respects_visibility() {
 }
 
 #[test]
+fn disk_spread_conserves_power_in_both_light_sampling_strategies() {
+    use crate::shading::AreaLight;
+    let mut scene = dark();
+    let mut receiver = plane(2., 0.);
+    receiver.material = Material {
+        albedo: Vec3::ONE,
+        base_ior: 1.,
+        ..Default::default()
+    };
+    scene.push(receiver);
+    // A circular card one radius above a diffuse point covers a projected
+    // solid angle of pi/2. Limiting its half-spread to 45 degrees puts the
+    // entire normalized emission profile inside that same disk.
+    let disk = AreaLight::ellipse(Vec3::Z * 4., Vec3::X * 8., -Vec3::Y * 8., Vec3::ONE);
+    scene.lighting.areas.push(disk);
+    let broad = sample_center(&scene, 1024, 1);
+    assert!(broad.abs_diff_eq(Vec3::splat(0.5), 0.025), "{broad:?}");
+    scene.lighting.areas[0] = disk.with_spread(std::f32::consts::FRAC_PI_2);
+    let explicit = sample_center(&scene, 1024, 0);
+    let combined = sample_center(&scene, 1024, 1);
+    assert!(explicit.abs_diff_eq(Vec3::ONE, 0.025), "{explicit:?}");
+    assert!(combined.abs_diff_eq(Vec3::ONE, 0.035), "{combined:?}");
+}
+
+#[test]
 fn brushed_vndf_sampling_follows_grain() {
     let mut ratio = 0.0;
     let mat = Material {

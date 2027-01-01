@@ -2,7 +2,7 @@
 
 Open the offline viewer, choose a model and pause on the frame you want.
 Select **WebGPU**, then open **Studio** and set **Path tracing** to 32,
-128 or 512 samples. Choose **EXR size**, optionally check **Transparent
+64, 128, 256 or 512 samples. Choose **EXR size**, optionally check **Transparent
 background**, then press **Export lighting EXR**. The output keeps the
 viewport aspect ratio and the current camera, lens, lighting, finishes and
 bounce depth. Exposure and display tone mapping stay out of the file.

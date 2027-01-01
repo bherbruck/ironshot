@@ -126,6 +126,8 @@ struct Spec {
     gltf_variant: Option<usize>,
     gltf_camera: Option<usize>,
     studio: Option<Set>,
+    spread: Option<f32>,
+    light_shape: Option<super::LightShape>,
     material: Option<Finish>,
     #[serde(default)]
     orbit: [f32; 2],
@@ -485,6 +487,8 @@ impl Source {
                     && s.gltf_variant.is_none()
                     && s.material.is_none()
                     && s.studio.is_none()
+                    && s.light_shape.is_none()
+                    && s.spread.is_none()
                     && s.pins.is_empty()
                     && !s.z_up
                     && s.zoom.is_none()
@@ -593,6 +597,8 @@ impl Source {
         local.z_up = s.z_up;
         local.material = s.material.or(args.material);
         local.studio = s.studio.or(args.studio);
+        local.spread = s.spread.or(args.spread);
+        local.light_shape = s.light_shape.or(args.light_shape);
         let zoom = s.zoom.unwrap_or([1.; 2]);
         ensure!(
             zoom.iter().all(|z| (0.01..=100.).contains(z)),
