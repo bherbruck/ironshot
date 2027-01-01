@@ -105,6 +105,7 @@ pub(crate) struct World {
     pub atlas: Buffer,
     pub dome: Buffer,
     pub guide: Option<wgpu::TextureView>,
+    pub(super) caustics: Option<super::caustics::Map>,
     pub guide_cells: usize,
     pub(super) distribution: Distribution,
     pub(super) emitters: emitters::Table,
@@ -459,6 +460,7 @@ impl World {
         Ok(Self {
             emitters,
             guide: None,
+            caustics: None,
             guide_cells: 0,
             bindings: bindings.clone(),
             volumes: volumes.to_vec(),

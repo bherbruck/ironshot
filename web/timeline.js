@@ -370,6 +370,34 @@ class ViewerProject {
     return settings;
   }
 
+  // Keep CPU film budgets intact for export. Only cap launches at the
+  // device boundary, including for restored and background shots.
+  static photonLimit = 1048576;
+  static webPhotons(photons = 0) {
+    return Math.min(photons, this.photonLimit);
+  }
+
+  // An omitted budget inherits native renderer settings. Explicit zero
+  // disables the pass. The shader uses the squared radius in f32.
+  static causticSettings(caustics, causticRadius) {
+    if (caustics === undefined && causticRadius === undefined) return {};
+    if (!Number.isSafeInteger(caustics) || caustics < 0 || caustics > 10000000)
+      throw Error("Invalid caustics photon count.");
+    if (causticRadius !== undefined) {
+      const squared = Math.fround(Math.fround(causticRadius) ** 2);
+      if (
+        !caustics ||
+        !Number.isFinite(causticRadius) ||
+        causticRadius <= 0 ||
+        !Number.isFinite(squared) ||
+        squared < 2 ** -126
+      )
+        throw Error("Use a positive caustic radius in scene units, or leave it blank.");
+      return { caustics, causticRadius };
+    }
+    return { caustics };
+  }
+
   static checksum(sections) {
     let crc = 0xffffffff;
     for (const bytes of sections)
@@ -731,6 +759,7 @@ class ViewerProject {
       (look.light !== "hdri" || hdrSize), "lighting");
     ViewerProject.panelSettings(look.light, look);
     require(!Object.hasOwn(look, "guiding") || [0, 4096, 16384, 65536].includes(look.guiding), "guiding");
+    ViewerProject.causticSettings(look.caustics, look.causticRadius);
     require(typeof look.floor === "boolean" &&
       typeof look.finish === "string" &&
       integer(look.part, 0xffffffff) &&

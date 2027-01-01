@@ -27,6 +27,7 @@ COPY container/nginx.conf /etc/nginx/nginx.conf
 COPY --chmod=755 container/entrypoint.sh /usr/local/bin/ironshot-entrypoint
 COPY examples/showreel.json /usr/share/doc/ironshot/showreel.json
 COPY examples/coupling.glb /usr/share/doc/ironshot/coupling.glb
+COPY examples/lens.glb examples/lens.py /usr/share/doc/ironshot/
 COPY examples/patina.glb examples/patina.json examples/flux.glb examples/flux.json /usr/share/doc/ironshot/
 COPY examples/bloodshot/ /usr/share/doc/ironshot/bloodshot/
 COPY dist/ironshot.html /srv/ironshot/index.html

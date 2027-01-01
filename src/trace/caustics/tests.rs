@@ -65,6 +65,150 @@ fn center(scene: &PreparedScene<'_>, scale: f32) -> Vec3 {
     frame.linear().unwrap()[0]
 }
 
+#[cfg(feature = "gpu")]
+mod packed_launches {
+    use super::*;
+    use crate::shading::PunctualLight;
+
+    fn xyz([x, y, z, _]: [u32; 4]) -> Vec3 {
+        Vec3::from_array([x, y, z].map(f32::from_bits))
+    }
+
+    #[test]
+    fn cpu_samples_match_across_blocks_without_a_receiver() {
+        let mut scene = studio(false, 1., 1.);
+        let options = Caustics {
+            photons: 1043,
+            ..Default::default()
+        };
+        let tracer = PathTracer {
+            seed: 13,
+            ..Default::default()
+        };
+        let cpu_radius = prepare(&scene, options.photons, 0.)
+            .caustic_radius()
+            .unwrap();
+        // With no receiver every CPU path fails, but the glass still has
+        // the same projected area. Its GPU object ordinal changes to zero.
+        scene.instances[0].visible = false;
+        let (radius, rays) = tracer.caustic_launches(&scene, options).unwrap();
+        assert_eq!(radius, cpu_radius);
+        assert_eq!(rays.len(), options.photons as usize);
+        assert_ne!(rays[0], rays[1024]);
+        let emitters = Emitters::new(&scene);
+        let sources = Sources::new(&scene, &emitters);
+        for (i, [origin, direction, energy]) in rays.into_iter().enumerate() {
+            let sample = Sample::new(i / 1024, tracer.seed ^ 0x62e2_49c1, (i % 1024) as u32);
+            let cpu = sources.emit(sample, options.photons).unwrap();
+            assert_eq!(xyz(origin), cpu.ray.origin);
+            assert_eq!(xyz(direction), cpu.ray.direction);
+            assert_eq!(xyz(energy), cpu.flux);
+            assert_eq!([origin[3], direction[3], energy[3]], [0, u32::MAX, 5]);
+        }
+    }
+
+    #[test]
+    fn capture_ordinals_and_punctual_indices_precede_attenuation() {
+        let mut scene = studio(false, 1., 1.);
+        for sign in [-1., 1.] {
+            scene.lighting.punctual.push(PunctualLight::point(
+                Vec3::new(sign, 0., 4.),
+                Vec3::new(1., 2., 4.),
+            ));
+        }
+        scene.lighting.areas.push(AreaLight::new(
+            4. * Vec3::Z,
+            Vec3::X,
+            -Vec3::Y,
+            Vec3::splat(4.),
+        ));
+        // Hide the floor and append an emitter with a non-ordinal ID.
+        scene.instances[0].visible = false;
+        let panel = geometry::cuboid(Vec3::new(1., 1., 0.1)).unwrap();
+        scene.push(
+            Instance::new(
+                panel,
+                Material {
+                    emission: Vec3::ONE,
+                    ..Default::default()
+                },
+            )
+            .with_transform(Mat4::from_translation(4. * Vec3::Z)),
+        );
+        let (radius, rays) = PathTracer::default()
+            .caustic_launches(
+                &scene,
+                Caustics {
+                    photons: 512,
+                    radius: 0.15,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(radius, 0.15);
+        let mut seen = [false; 5];
+        for [origin, direction, energy] in rays {
+            assert_eq!(origin[3], 0);
+            let slot = match energy[3] {
+                5 => 0, // sun
+                6 | 8 => {
+                    let i = (energy[3] / 2 - 2) as usize;
+                    assert_eq!(direction[3] as usize, i);
+                    assert_eq!(xyz(origin), scene.lighting.punctual[i - 1].position);
+                    assert!(xyz(energy).x > 0.);
+                    assert_eq!(xyz(energy), Vec3::splat(xyz(energy).x));
+                    i
+                }
+                10 => 3, // card
+                14 => 4, // mesh at visible object 1 after four lights
+                tag => panic!("unexpected source tag {tag}"),
+            };
+            if !matches!(slot, 1 | 2) {
+                assert_eq!(direction[3], u32::MAX);
+            }
+            seen[slot] = true;
+        }
+        assert!(seen.into_iter().all(|value| value));
+    }
+
+    #[test]
+    fn rejected_emission_preserves_launch_slots() {
+        let mut scene = studio(false, 1., 1.);
+        scene.lighting.lights.clear();
+        let options = Caustics {
+            photons: 128,
+            ..Default::default()
+        };
+        let tracer = PathTracer::default();
+        assert!(tracer.caustic_launches(&scene, options).is_none());
+        // Inside the target sphere the proposal covers both hemispheres.
+        // A one-sided card rejects every direction behind the source.
+        scene
+            .lighting
+            .areas
+            .push(AreaLight::new(1.5 * Vec3::Z, Vec3::X, Vec3::Y, Vec3::ONE));
+        let (_, rays) = tracer.caustic_launches(&scene, options).unwrap();
+        assert_eq!(rays.len(), options.photons as usize);
+        let emitters = Emitters::new(&scene);
+        let sources = Sources::new(&scene, &emitters);
+        let mut misses = 0;
+        for (index, [_, direction, energy]) in rays.into_iter().enumerate() {
+            assert_eq!(direction[3], u32::MAX);
+            if sources
+                .launch(tracer.seed, options.photons, index as u32)
+                .is_none()
+            {
+                assert_eq!(xyz(energy), Vec3::ZERO);
+                misses += 1;
+            } else {
+                assert_eq!(energy[3], 4);
+                assert!(xyz(direction).z > 0.);
+            }
+        }
+        assert!((1..options.photons).contains(&misses));
+    }
+}
+
 #[test]
 fn clouds_above_mesh_bounds_filter_parallel_photons_before_refraction() {
     use crate::trace::{VolumeGrid, VolumeMedium};
@@ -218,13 +362,13 @@ fn narrow_skewed_disk_launches_the_normalized_cone_through_glass() {
     disk.two_sided = true;
     scene.lighting.areas[0] = disk;
     let shot = PathTracer::default().prepare(&scene);
-    let sources = Sources::new(&shot);
+    let sources = Sources::new(&scene, &shot.emitters);
     let mut radial = 0.;
     let mut weighted_angle = 0.;
     let mut power = 0.;
     let count = 1024;
     for i in 0..count {
-        let path = sources.emit(&shot, Sample::new(0, 99, i), count).unwrap();
+        let path = sources.emit(Sample::new(0, 99, i), count).unwrap();
         let p = path.ray.origin - disk.center;
         let y = p.y / disk.v.y;
         let x = (p.x - y * disk.v.x) / disk.u.x;
@@ -266,10 +410,10 @@ fn two_sided_photon_launch_counts_both_hemispheres_when_target_straddles_card() 
     disk.two_sided = true;
     scene.lighting.areas.push(disk);
     let shot = PathTracer::default().prepare(&scene);
-    let sources = Sources::new(&shot);
+    let sources = Sources::new(&scene, &shot.emitters);
     let mut sides = [0.; 2];
     for i in 0..1024 {
-        let path = sources.emit(&shot, Sample::new(0, 81, i), 1024).unwrap();
+        let path = sources.emit(Sample::new(0, 81, i), 1024).unwrap();
         sides[usize::from(path.ray.direction.z > 0.)] += path.flux.x;
     }
     for power in sides {

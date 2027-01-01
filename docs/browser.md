@@ -198,6 +198,8 @@ Two bounces is the default. Try four or more for glass and multiple reflections,
 
 For indirect light, try [Path guiding](guiding.md#use-guiding-on-a-gpu) under **Camera & light paths**. The CPU trains the guide for WebGPU. Start with 4,096 paths and compare the full time to refine a paused view.
 
+[Open the projection lens](https://bherbruck.github.io/ironshot/#lens) and pause the camera. Under **Camera & light paths**, turn caustics off to compare, then choose a photon count to restore the projection. WebGPU tracing is required. The CPU preview rasterizes the scene. See [photon maps](caustics.md) for export behavior and limits.
+
 Choose **Strip lights** for narrow reflections on machined edges. A tall warm light faces the front of the model and a cooler light catches the opposite rim. Use **Rotation** to move the highlights across the surface.
 
 ## Animate the camera

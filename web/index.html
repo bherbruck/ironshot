@@ -156,6 +156,14 @@
           <option value="16384">16,384 paths</option><option value="65536">65,536 paths</option>
         </select></label>
         <p id="guideHelp" hidden>Training runs on the CPU once per view. Enable for difficult indirect light.</p>
+        <label>Caustics<select id="caustics" title="Trace light through closed glass onto nearby surfaces with WebGPU">
+          <option value="0">Off</option><option value="16384">16,384 photons</option>
+          <option value="65536">65,536 photons</option><option value="262144">262,144 photons</option>
+        </select></label>
+        <label hidden>Gather radius
+          <input id="causticRadius" type="number" min="0" step="any" placeholder="Automatic" title="Radius in scene units. Leave blank or enter zero for automatic sizing." aria-describedby="causticHelp">
+        </label>
+        <p id="causticHelp" hidden aria-live="polite"></p>
         <label>Aperture<input type="range" id="aperture" min="0" max="12" step="0.1" value="0"><output for="aperture" id="diameter">Off</output></label>
         <label>Focus<input type="range" id="focus" min="10" max="200" step="0.1" value="100"><output for="focus" id="distance">100%</output></label>
         <button type="button" id="pickFocus"><svg><use href="#fit"/></svg>Pick focus on model</button>

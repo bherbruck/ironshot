@@ -101,6 +101,53 @@ test("lighting controls reject invalid bounds and unrelated presets in either pr
   }
 });
 
+test("film and portable edits retain inherited, off, custom and CPU-only caustic budgets", async () => {
+  const settings = [
+    {},
+    { caustics: 0 },
+    { caustics: 1 },
+    { caustics: 65536, caustic_radius: 0.025 },
+    { caustics: 73471, caustic_radius: 0.00005 },
+    { caustics: 1048576 },
+    { caustics: 10000000, caustic_radius: 2.75 },
+  ];
+  const tracks = [settings.map((fields, i) => ({ ...fields, start: i * 6, end: (i + 1) * 6 }))];
+  const project = await read({ fps: 24, tracks });
+  const restored = await ViewerProject.unpack(
+    ViewerProject.packSequence(project, project.sequence, project.edit),
+  );
+  const native = parse(FilmProject.write(restored.sequence));
+  for (const [index, fields] of settings.entries()) {
+    const { studio } = restored.sequence.items[index].project.state;
+    assert.equal(studio.caustics, fields.caustics);
+    assert.equal(studio.causticRadius, fields.caustic_radius);
+    const shot = native.tracks[0][index];
+    for (const key of ["caustics", "caustic_radius"]) {
+      assert.equal(Object.hasOwn(shot, key), Object.hasOwn(fields, key));
+      assert.equal(shot[key], fields[key]);
+    }
+    assert.equal(Object.hasOwn(shot, "causticRadius"), false);
+  }
+  assert.deepEqual(parse(FilmProject.write((await read(native)).sequence)), native);
+});
+
+test("native caustic limits apply before playback and exclude plate layers", async () => {
+  for (const patch of [
+    { caustics: -1 },
+    { caustics: 0.1 },
+    { caustics: 10000001 },
+    { caustics: null },
+    { caustic_radius: 0.04 },
+    { caustics: 0, caustic_radius: 0.04 },
+    { caustics: 1234, caustic_radius: 0 },
+    { caustics: 1234, caustic_radius: -1 },
+    { caustics: 1234, caustic_radius: 1e-26 },
+    { caustics: 1234, caustic_radius: 1e22 },
+    { caustics: 0, solid: [0, 0, 0, 1] },
+  ])
+    await assert.rejects(read({ fps: 24, tracks: [[{ start: 0, end: 4, ...patch }]] }), /caustic/);
+});
+
 test("fractional film clocks survive native JSON, retiming and portable projects", async () => {
   const tracks = [[{ start: 0, end: 120, demo: "planetary" }]];
   const project = await read({ rate: [60000, 1001], tracks });

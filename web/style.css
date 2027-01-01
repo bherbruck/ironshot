@@ -704,7 +704,13 @@ body[data-backend="cpu"] #led {
   opacity: 0.55;
   cursor: default;
 }
-.panel #spread {
+.panel #causticRadius {
+  grid-column: 2 / 4;
+  width: 100%;
+  min-width: 0;
+}
+.panel #spread,
+.panel #causticRadius {
   height: 32px;
   background: #252f3c;
   color: inherit;
@@ -713,7 +719,8 @@ body[data-backend="cpu"] #led {
   padding: 0 8px;
   cursor: text;
 }
-.panel #spread::placeholder {
+.panel #spread::placeholder,
+.panel #causticRadius::placeholder {
   color: #adb7c6;
 }
 .panel p {

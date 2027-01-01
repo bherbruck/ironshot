@@ -14,6 +14,10 @@
   const trace = new IdleTrace();
   const quality = $("quality");
   let preferredSamples = quality.value;
+  let causticRadius = 0;
+  let explicitPhotons = false;
+  const photonLimitNotice =
+    "WebGPU uses up to 1,048,576 photons per shot. The original count is kept for export.";
   const progress = $("progress");
   let busy = false;
   let animation = null;
@@ -133,6 +137,7 @@
     }
     if (busy) exportState(false);
     progress.hidden = true;
+    if (!$("causticHelp").hidden) causticHint();
     $("selected").hidden = true;
     if (!raf) raf = requestAnimationFrame(render);
   }
@@ -191,6 +196,33 @@
     if (kind === "gpu" && quality.disabled) console.warn("Path tracing", device.trace_error());
     syncTracingControls();
   }
+  function causticHint() {
+    $("causticHelp").textContent =
+      Number($("caustics").value) > ViewerProject.photonLimit
+        ? photonLimitNotice
+        : $("caustics").disabled
+          ? "Enable WebGPU path tracing to render caustics."
+          : "Use direct lighting and closed glass. Smaller radii sharpen the pattern but add noise.";
+  }
+  function restoreCaustics(studio = {}) {
+    const input = $("caustics");
+    input.querySelector("[data-imported]")?.remove();
+    const count = studio.caustics ?? 0;
+    if (!input.querySelector(`[value="${count}"]`)) {
+      const custom = new Option(count.toLocaleString("en-US") + " photons", String(count));
+      custom.dataset.imported = "";
+      input.add(custom);
+    }
+    input.value = String(count);
+    explicitPhotons = studio.caustics !== undefined;
+    causticRadius = studio.causticRadius ?? 0;
+    $("causticRadius").value = causticRadius || "";
+  }
+  function causticOptions() {
+    const count = Number($("caustics").value);
+    if (!count && !explicitPhotons) return {};
+    return ViewerProject.causticSettings(count, count && causticRadius ? causticRadius : undefined);
+  }
   function syncTracingControls() {
     const enabled = !quality.disabled && Number(quality.value) > 0;
     lightSize();
@@ -199,10 +231,16 @@
     $("bounces").disabled = !enabled;
     $("guiding").disabled = !enabled || Number($("bounces").value) === 0;
     $("guideHelp").hidden = $("guiding").disabled || $("guiding").value === "0";
+    const caustics = $("caustics").value !== "0";
+    $("caustics").disabled = !enabled;
+    $("causticRadius").disabled = !enabled || !caustics;
+    $("causticRadius").parentElement.hidden = !caustics;
+    $("causticHelp").hidden = !caustics;
+    if (caustics) causticHint();
     const lensEnabled = enabled && $("projection").selectedIndex === 0;
     for (const id of ["aperture", "focus", "pickFocus"]) $(id).disabled = !lensEnabled;
     $("lensHelp").textContent = !enabled
-      ? "Enable WebGPU path tracing for lens and bounce controls."
+      ? "Enable WebGPU path tracing for lens, caustics and bounce controls."
       : !lensEnabled
         ? "Choose Perspective for depth of field."
         : "Aperture diameter and focus distance are relative to the camera’s distance from the model center.";
@@ -333,6 +371,16 @@
     cameraChanged();
   }
   function reportSamples(samples, limit) {
+    if (device && !sourceTimeline && !$("causticHelp").hidden && samples === limit) {
+      const launches = device.caustic_launches();
+      const radius = device.caustic_radius();
+      $("causticHelp").textContent =
+        launches && radius
+          ? `Launched ${launches.toLocaleString("en-US")} photons. Radius ${Number(radius.toPrecision(4))} scene units.`
+          : "No photons launched. Use closed glass and a direct light source.";
+      if (Number($("caustics").value) > ViewerProject.photonLimit)
+        $("causticHelp").textContent += " " + photonLimitNotice;
+    }
     if (device && !sourceTimeline && !$("guideHelp").hidden && samples === limit) {
       const cells = device.guiding_cells();
       $("guideHelp").textContent = cells
@@ -496,6 +544,8 @@
     if (!$("bounces").disabled) {
       device.bounces(Number($("bounces").value));
       device.guiding(Number($("guiding").value));
+      const { caustics, causticRadius } = causticOptions();
+      device.caustics(ViewerProject.webPhotons(caustics), causticRadius ?? 0);
     }
   }
   function paintCpu(width, height) {
@@ -513,21 +563,23 @@
     const k = Math.min(w / size[0], h / size[1]);
     return [size[0] * k, size[1] * k];
   }
-  function draw(exporting = false, plan) {
-    const [w, h] = frameDimensions();
+  function viewportSize(w, h, limit, moving = false, exporting = false) {
     // Cap the bitmap, not the logical viewport. Keep orbit math independent of density.
-    const limit = quality.disabled ? 0 : Number(quality.value);
     // GPU tracing also needs linear color, ray accumulation and picking buffers.
     const cap =
       active === "gpu" ? (limit ? 1800 : 3200) : exporting ? 2048 : timeline.playing ? 850 : 1350;
-    const moving =
-      sourceTimeline && timeline.playing && !exporting && FilmGraphics.required(editor.sequence);
     const density = Math.min(
       devicePixelRatio * (active === "gpu" ? 1.35 : 1),
       (moving ? Math.min(cap, playbackEdge) : cap) / Math.max(w, h),
     );
-    const width = Math.max(1, Math.round(w * density)),
-      height = Math.max(1, Math.round(h * density));
+    return [Math.max(1, Math.round(w * density)), Math.max(1, Math.round(h * density))];
+  }
+  function draw(exporting = false, plan) {
+    const [w, h] = frameDimensions();
+    const limit = quality.disabled ? 0 : Number(quality.value);
+    const moving =
+      sourceTimeline && timeline.playing && !exporting && FilmGraphics.required(editor.sequence);
+    const [width, height] = viewportSize(w, h, limit, moving, exporting);
     if (sourceTimeline) {
       $("program").style.width = w + "px";
       $("program").style.height = h + "px";
@@ -648,6 +700,14 @@
     baseFinish = "original";
     resetPartMenu();
     $("optics").reset();
+    if (!restoredTimeline && name === "local" && localModel?.sample === "lens") {
+      preferredSamples = "32";
+      if (!quality.disabled) quality.value = preferredSamples;
+      $("bounces").value = "4";
+      restoreCaustics({ caustics: 65536 });
+      if (quality.disabled) notify("Showing the lens in preview. Caustics require WebGPU tracing.");
+    } else restoreCaustics();
+    syncTracingControls();
     $("keyframes").reset();
     orbit.yaw = name === "planetary" ? 0.12 : 0;
     orbit.pitch = name === "planetary" ? 0.19 : 0;
@@ -776,26 +836,28 @@
     setLocalModel(model);
     setup("local");
   }
+  const examples = new Map([
+    ["coupling", "F6 coupling"],
+    ["coated", "F6 thin film"],
+    ["patina", "Patina dial"],
+    ["flux", "Flux · animated enamel"],
+    ["lens", "Lens · glass caustics"],
+  ]);
   function setLocalModel(model) {
     localModel = model ? { ...model, sceneIndex: engine.scene_index() } : null;
     scene.querySelector('[value="local"]')?.remove();
-    for (const [key, label] of [
-      ["coupling", "F6 coupling"],
-      ["coated", "F6 thin film"],
-      ["patina", "Patina dial"],
-      ["flux", "Flux · animated enamel"],
-    ]) {
+    for (const [key, label] of examples) {
       scene.querySelector(`[value="${key}"]`)?.remove();
       scene.add(new Option(label, model?.sample === key ? "local" : key));
     }
     if (model && !model.sample) scene.add(new Option(model.name, "local"));
   }
   function openExample(sample) {
-    const binary = sample === "flux"
-      ? atob("__FLUX__")
-      : sample === "patina"
-      ? atob("__PATINA__")
-      : atob(sample === "coated" ? "__COATED__" : "__COUPLING__") + atob("__ASSEMBLY__");
+    let binary;
+    if (sample === "lens") binary = atob("__LENS__");
+    else if (sample === "flux") binary = atob("__FLUX__");
+    else if (sample === "patina") binary = atob("__PATINA__");
+    else binary = atob(sample === "coated" ? "__COATED__" : "__COUPLING__") + atob("__ASSEMBLY__");
     const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
     loadModel({ name: sample + ".glb", bytes, sample });
     engine.select_camera(0);
@@ -861,6 +923,7 @@
         floor: $("floor").checked,
         bounces: Number($("bounces").value),
         ...($("guiding").value !== "0" && { guiding: Number($("guiding").value) }),
+        ...causticOptions(),
         finish: baseFinish,
         part: Number(part.value),
         parts: Array.from(part.options)
@@ -1111,7 +1174,14 @@
       editor.sourceMode();
       activateProject(project, ready, false, Boolean(showcase));
       editor.restore(project);
-      if (filmFiles && !showcase)
+      if (
+        project.state.studio.caustics > ViewerProject.photonLimit ||
+        project.sequence?.items.some(
+          (shot) => shot.project?.state.studio.caustics > ViewerProject.photonLimit,
+        )
+      )
+        notify(photonLimitNotice);
+      else if (filmFiles && !showcase)
         notify(
           "Opened " +
             project.sequence.items.length +
@@ -1156,6 +1226,7 @@
     $("spread").value = studio.spread ?? "";
     $("lightShape").value = studio.light_shape ?? "";
     $("guiding").value = String(studio.guiding ?? 0);
+    restoreCaustics(studio);
     for (const field of ["light", "angle", "ev", "strength", "bounces"])
       $(field).value = studio[field];
     followCamera(state.camera);
@@ -1414,13 +1485,14 @@
       if (ticket === revision) queueDraw();
     }
   }
-  async function renderStill() {
+  async function renderStill(viewSize) {
     $("notice").hidden = true;
     toggle(false);
     cancelAnimationFrame(raf);
     raf = 0;
     const [width, height] =
-      Number($("resolution").value) || (sourceTimeline && editor.sequence.meta.size)
+      viewSize ??
+      (Number($("resolution").value) || (sourceTimeline && editor.sequence.meta.size)
         ? stillSize()
         : outputSize(
             Math.max(1, viewport.clientWidth),
@@ -1432,7 +1504,7 @@
                 Math.max(viewport.clientWidth, viewport.clientHeight) * devicePixelRatio,
               ),
             ),
-          );
+          ));
     const ticket = revision;
     let plan;
     if (sourceTimeline && editor.sequence.plateGrade) {
@@ -1494,6 +1566,17 @@
         (sourceTimeline && (editor.sequence.plateGrade || editor.sequence.meta.size))
       )
         return await renderStill();
+      // A raster fallback would silently lose the photon pass when Save
+      // is pressed before the first sample, including just after a seek.
+      const limit = Number(quality.value);
+      if (active === "gpu" && trace.samples < limit) {
+        const photons = sourceTimeline
+          ? editor.sequence
+              .sample(timeline.frame)
+              .layers.some(({ shot }) => shot.project?.state.studio.caustics)
+          : $("caustics").value !== "0";
+        if (photons) return await renderStill(viewportSize(...frameDimensions(), limit));
+      }
       if (sourceTimeline) {
         if (timeline.playing || !trace.samples) {
           toggle(false);
@@ -1654,14 +1737,32 @@
         basename() + "-camera.json",
       );
     };
+    $("optics").onsubmit = (event) => {
+      event.preventDefault();
+      $("causticRadius").blur();
+    };
+    $("causticRadius").onblur = () => {
+      $("causticRadius").value = causticRadius || "";
+    };
     $("optics").oninput = (event) => {
       optics();
-      if (event.target.id === "bounces" || event.target.id === "guiding") {
+      if (event.target.id === "causticRadius") {
+        const field = event.target;
+        const radius = field.value || field.validity.badInput ? field.valueAsNumber : 0;
+        try {
+          ViewerProject.causticSettings(Number($("caustics").value), radius === 0 ? undefined : radius);
+          causticRadius = radius;
+        } catch (error) {
+          notify(error.message);
+          return;
+        }
+        queueDraw();
+      } else if (["bounces", "guiding", "caustics"].includes(event.target.id)) {
+        if (event.target.id === "caustics") explicitPhotons = true;
         syncTracingControls();
         $("guideHelp").textContent = "Training runs on the CPU once per view. Enable for difficult indirect light.";
         queueDraw();
-      }
-      else cameraChanged();
+      } else cameraChanged();
     };
     function startPick(kind) {
       toggle(false);
@@ -1717,6 +1818,8 @@
       baseFinish = "original";
       clearParts();
       $("optics").reset();
+      restoreCaustics();
+      syncTracingControls();
       optics();
       applyLook();
     };
@@ -1789,7 +1892,7 @@
     scene.onchange = () => {
       importId++;
       try {
-        if (["coupling", "coated", "patina", "flux"].includes(scene.value)) return openExample(scene.value);
+        if (examples.has(scene.value)) return openExample(scene.value);
         if (scene.value === "local") {
           engine.open(localModel.name, localModel.bytes, localModel.sceneIndex);
           if (localModel.sample) engine.select_camera(0);
@@ -1890,7 +1993,7 @@
       applyLook();
       jump(19);
     }
-    if (["#coupling", "#coated", "#patina", "#flux"].includes(location.hash)) openExample(location.hash.slice(1));
+    if (examples.has(location.hash.slice(1))) openExample(location.hash.slice(1));
     draw();
     if (["#titles", "#motion", "#shutter", "#retime", "#events", "#pin", "#weave"].includes(location.hash)) await openStudy(location.hash.slice(1));
     loading.hidden = true;

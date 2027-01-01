@@ -13,6 +13,8 @@ docs/*
 !docs/*.md
 !examples/showreel.json
 !examples/coupling.glb
+!examples/lens.glb
+!examples/lens.py
 !examples/patina.glb
 !examples/patina.json
 !examples/flux.glb

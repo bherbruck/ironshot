@@ -38,6 +38,7 @@ impl GpuPathTracer {
             seed: self.seed,
             glossy_filter: self.glossy_filter,
             guiding: self.guiding,
+            caustics: self.caustics,
             device: self.device.clone(),
             queue: self.queue.clone(),
             adapter_name: None,

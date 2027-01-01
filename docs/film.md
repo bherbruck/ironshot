@@ -105,10 +105,10 @@ Each local audio file starts at frame zero. FFmpeg mixes the first audio streams
 ## Refractive caustics
 
 ```sh
-ironshot lens.glb --material glass --ground --studio softbox --trace 128 --bounces 8 --caustics 500000 --denoise -o lens.png
+ironshot examples/lens.glb --clip 0 --gltf-camera 0 --frames 144 --at 0 --gpu --trace 32 --bounces 8 --caustics 65536 --denoise -o lens.png
 ```
 
-The CPU tracer launches photons from directional, point, spot, [panel](area-lights.md) and mesh lights and gathers refracted light on opaque nonmetal surfaces. It chooses a search radius automatically. Use `--caustic-radius` in model units for finer control. A small radius sharpens the pattern and needs more photons. Large radii soften it.
+The CPU and GPU tracers launch photons from directional, point, spot, [panel](area-lights.md) and mesh lights and gather refracted light on opaque surfaces with a diffuse component. Use `--caustic-radius` in model units to override automatic sizing. A small radius sharpens the pattern and needs more photons. See [caustics](caustics.md) for per-shot overrides, light groups and browser settings.
 
 ## Simulation and graphics examples
 

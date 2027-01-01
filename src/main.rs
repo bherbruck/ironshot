@@ -24,7 +24,7 @@ use ironshot::{
     import,
     product::{Rig, ground},
     shading::Hdri,
-    trace::{AdaptiveSampling, Bvh, Guiding, passes::LightPasses},
+    trace::{AdaptiveSampling, Bvh, Caustics, Guiding, passes::LightPasses},
 };
 use std::{
     f32::consts::TAU,
@@ -232,8 +232,12 @@ struct Args {
     #[arg(long, value_name = "PATHS", conflicts_with = "cycles",
         value_parser = clap::value_parser!(u32).range(1..=10_000_000))]
     guide: Option<u32>,
-    /// Launch this many photons for CPU refractive caustics.
-    #[arg(long, conflicts_with_all=["gpu","cycles"],value_parser=clap::value_parser!(u32).range(1..=10_000_000))]
+    /// Launch photons for refractive caustics on CPU or GPU.
+    ///
+    /// Requires positive --trace samples. Use 1–10,000,000 photons on CPU
+    /// or 1–1,048,576 on GPU. Unavailable in Cycles.
+    #[arg(long, value_name = "PHOTONS", conflicts_with = "cycles",
+        value_parser = clap::value_parser!(u32).range(1..=10_000_000))]
     caustics: Option<u32>,
     /// Caustic gathering radius in scene units (default automatic).
     #[arg(long, requires = "caustics")]
@@ -333,6 +337,51 @@ fn cycles_renderer(args: &Args) -> Cycles {
     })
 }
 
+/// Fully resolved for each draw, including the default and disabled states.
+/// One backend may serve several overlapping shots or child compositions.
+#[derive(Clone, Copy)]
+struct ShotOptions {
+    transparent: bool,
+    caustics: Option<Caustics>,
+}
+
+impl ShotOptions {
+    fn new(args: &Args) -> Result<Self> {
+        let photons = args.caustics.unwrap_or(0);
+        ensure!(
+            photons <= 10_000_000,
+            "caustics supports at most 10000000 photons"
+        );
+        ensure!(
+            photons > 0 || args.caustic_radius.is_none(),
+            "caustic_radius requires a positive caustics count"
+        );
+        // The gather kernel uses a squared distance and its reciprocal.
+        ensure!(
+            args.caustic_radius
+                .is_none_or(|r| r > 0. && (r * r).is_normal()),
+            "--caustic-radius must be positive with a finite, normal squared radius"
+        );
+        ensure!(
+            photons == 0 || !args.cycles,
+            "caustics is unavailable in Cycles"
+        );
+        // An authored shot can be inspected and previewed without tracing.
+        ensure!(
+            args.trace == 0 || !args.gpu || photons <= 1_048_576,
+            "GPU --caustics supports at most 1048576 photons"
+        );
+        Ok(Self {
+            transparent: args.transparent,
+            caustics: (photons > 0 && args.trace > 0).then(|| Caustics {
+                photons,
+                radius: args.caustic_radius.unwrap_or(0.),
+                ..Caustics::default()
+            }),
+        })
+    }
+}
+
 enum Backend {
     Cycles(Box<Cycles>),
     Preview(Rasterizer),
@@ -342,7 +391,6 @@ enum Backend {
         bvh: Box<Bvh>,
         adaptive: bool,
         guiding: Option<Guiding>,
-        caustics: Option<ironshot::trace::Caustics>,
         tracer: PathTracer,
     },
     #[cfg(feature = "gpu")]
@@ -413,11 +461,6 @@ impl Backend {
                 bvh,
                 adaptive: args.adaptive,
                 guiding,
-                caustics: args.caustics.map(|photons| ironshot::trace::Caustics {
-                    photons,
-                    radius: args.caustic_radius.unwrap_or(0.),
-                    ..Default::default()
-                }),
                 tracer: PathTracer {
                     samples: args.trace,
                     bounces: args.bounces.unwrap_or(2),
@@ -435,7 +478,10 @@ impl Backend {
         target: &mut Frame,
         seed: u32,
         capture: &Capture,
-        transparent: bool,
+        ShotOptions {
+            transparent,
+            caustics,
+        }: ShotOptions,
     ) -> Result<Option<LightPasses>> {
         match self {
             Self::Cycles(renderer) => {
@@ -455,6 +501,7 @@ impl Backend {
             #[cfg(feature = "gpu")]
             Self::Compute(renderer) => {
                 renderer.transparent = transparent;
+                renderer.caustics = caustics;
                 renderer.seed = seed;
                 match capture {
                     Capture::Beauty => {}
@@ -485,14 +532,13 @@ impl Backend {
                 bvh,
                 adaptive,
                 guiding,
-                caustics,
             } => {
                 tracer.seed = seed;
                 let mut prepared = tracer.prepare_cached(scene, bvh);
                 if transparent {
                     prepared = prepared.with_transparent_background();
                 }
-                if let Some(options) = *caustics {
+                if let Some(options) = caustics {
                     prepared = prepared.with_caustics(options);
                 }
                 if let Some(options) = *guiding {
@@ -549,12 +595,11 @@ fn setup(args: &Args, aspect: f32, planetary: bool) -> Result<Shot> {
     ensure!(
         args.trace > 0
             || !(args.adaptive
-                || args.caustics.is_some()
                 || args.glossy_filter.is_some()
                 || args.aperture.is_some()
                 || args.shadow_catcher
                 || args.bevel.is_some()),
-        "glossy filtering, caustics, adaptive, aperture, shadow catcher and bevel need --trace N with N > 0"
+        "glossy filtering, adaptive, aperture, shadow catcher and bevel need --trace N with N > 0"
     );
     ensure!(
         !(args.gpu && args.trace == 0 && args.hdri.is_some()),
@@ -892,6 +937,17 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         args.guide.is_none() || !(save_blend || save_glb || wav),
         "--guide requires rendered output"
     );
+    if args.caustics.is_some() {
+        ensure!(
+            !(save_blend || save_glb || wav),
+            "--caustics requires rendered output"
+        );
+        ensure!(
+            args.trace > 0,
+            "--caustics requires positive --trace samples"
+        );
+    }
+    let options = ShotOptions::new(&args)?;
     ensure!(
         !args.keep_variants || save_glb,
         "--keep-variants requires GLB output"
@@ -912,13 +968,8 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         "--audio requires MP4, MOV or WAV output"
     );
     ensure!(
-        !(save_blend || save_glb)
-            || (args.project.is_none() && args.title.is_none() && args.caustics.is_none()),
-        "projects, titles and photon maps require rendered output"
-    );
-    ensure!(
-        args.caustic_radius.is_none_or(|v| v.is_finite() && v > 0.),
-        "caustic radius must be finite and positive"
+        !(save_blend || save_glb) || (args.project.is_none() && args.title.is_none()),
+        "projects and titles require rendered output"
     );
     ensure!(
         args.qa_report.is_none()
@@ -1249,9 +1300,19 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
             if motion.is_some() {
                 scene.validate()?;
             }
-            let split = renderer.render(&scene, &cam, target, seed, &capture, args.transparent)?;
+            let split = renderer.render(&scene, &cam, target, seed, &capture, options)?;
             if let Some((stage, plate, id)) = &mut clean {
-                renderer.render(stage, &cam, plate, seed, &Capture::Beauty, false)?;
+                renderer.render(
+                    stage,
+                    &cam,
+                    plate,
+                    seed,
+                    &Capture::Beauty,
+                    ShotOptions {
+                        transparent: false,
+                        ..options
+                    },
+                )?;
                 target.shadow_matte(*id, plate)?;
             }
             if let Some(sample) = split {

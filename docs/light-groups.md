@@ -5,7 +5,8 @@ Each group contains the light from its assigned sources, including
 reflections, refraction, indirect bounces, volume scattering and caustics.
 The native CPU and GPU tracers record these contributions on the same paths
 that produce the beauty image. Each path is traced once regardless of the
-group count. Photon-map caustics are CPU-only.
+group count. [Refractive photons](caustics.md) retain the source of each
+launch, including emissive meshes, on CPU and GPU.
 
 ## Render the three panels of the softbox rig
 

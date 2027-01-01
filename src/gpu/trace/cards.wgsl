@@ -96,7 +96,16 @@ fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32,skip:u32)->v
 
 // Every direct proposal competes with a BSDF or phase sample for visibility.
 fn direct(s:Surface,m:Material,b:Lobe)->vec3f {
+    return direct_surface(s,m,b,false);
+}
+
+fn direct_surface(surface:Surface,m:Material,b:Lobe,mapped_exit:bool)->vec3f {
+    var s=surface;
     var result=dome_direct(s,m,b);
+    // Filtered glass can connect the receiver to an explicit emitter
+    // through its final boundary. The map already sampled transmission
+    // along this chain. Reflections and the dome still need camera MIS.
+    s.through=s.through && !mapped_exit;
     if mesh_cells()>0u {result+=mesh_direct(s,m,b);}
     for (var i=0u;i<globals.counts.x;i++) {
         let light=lights[i];

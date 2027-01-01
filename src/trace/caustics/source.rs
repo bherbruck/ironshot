@@ -1,8 +1,11 @@
 //! Accept a ray only when its first hit is its chosen part, so
 //! overlapping glass projections never count the same beam twice.
 use super::super::{emitters::luminance, passes::LightSource};
-use super::{PreparedScene, Ray, Sample};
-use crate::shading::{AreaLight, PunctualLight};
+use super::{Emitters, Ray, Sample};
+use crate::{
+    Scene,
+    shading::{AreaLight, PunctualLight},
+};
 use glam::{Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
@@ -46,17 +49,23 @@ struct Target {
     cumulative: f64,
     mass: f64,
 }
-#[derive(Default)]
-pub(super) struct Sources {
+pub(super) struct Sources<'s> {
+    scene: &'s Scene,
+    emitters: &'s Emitters,
     targets: Vec<Target>,
     total: f64,
     pub footprint: f32,
 }
 
-impl Sources {
-    pub fn new(prepared: &PreparedScene<'_>) -> Self {
-        let scene = prepared.scene;
-        let mut sources = Self::default();
+impl<'s> Sources<'s> {
+    pub fn new(scene: &'s Scene, emitters: &'s Emitters) -> Self {
+        let mut sources = Self {
+            scene,
+            emitters,
+            targets: Vec::new(),
+            total: 0.,
+            footprint: 0.,
+        };
         let Some((lo, hi)) = scene.bounds() else {
             return sources;
         };
@@ -150,23 +159,19 @@ impl Sources {
                     },
                 );
             }
-            if !prepared.emitters.is_empty() {
+            if !emitters.is_empty() {
                 // Estimate the projected solid angle over a few strata of
                 // the power CDF. This only allocates launches among targets.
                 // The photon itself uses the exact sampled area and cone PDFs.
                 let mut angle = 0.0;
                 for i in 0..8 {
                     let choice = (i as f32 + 0.5) / 8.0;
-                    if let Some(p) =
-                        prepared
-                            .emitters
-                            .point(scene, center, choice, Vec2::splat(0.5))
-                    {
+                    if let Some(p) = emitters.point(scene, center, choice, Vec2::splat(0.5)) {
                         let cosine = p.normal.dot(p.position.normalize_or_zero()).abs();
                         angle += cone_width(radius, p.position.length_squared()) * cosine.max(0.1);
                     }
                 }
-                let estimate = prepared.emitters.power() * f64::from(TAU * angle / 8.0);
+                let estimate = emitters.power() * f64::from(TAU * angle / 8.0);
                 sources.push(id, estimate, Beam::Mesh { center, radius });
             }
         }
@@ -190,12 +195,7 @@ impl Sources {
         self.targets.is_empty()
     }
 
-    pub fn emit(
-        &self,
-        prepared: &PreparedScene<'_>,
-        sample: Sample,
-        photons: u32,
-    ) -> Option<Launch> {
+    pub fn emit(&self, sample: Sample, photons: u32) -> Option<Launch> {
         let choice = f64::from(sample.draw(2)) * self.total;
         let target = self
             .targets
@@ -276,12 +276,9 @@ impl Sources {
                 (Ray::new(point, direction), flux, LightSource::Area(index))
             }
             Beam::Mesh { center, radius } => {
-                let p = prepared.emitters.point(
-                    prepared.scene,
-                    Vec3::ZERO,
-                    sample.draw(5),
-                    sample.pair(0),
-                )?;
+                let p =
+                    self.emitters
+                        .point(self.scene, Vec3::ZERO, sample.draw(5), sample.pair(0))?;
                 let (direction, angle) = cone(center - p.position, radius, p.normal, sample);
                 let facing = direction.dot(p.normal);
                 if facing == 0.0 {
@@ -291,7 +288,7 @@ impl Sources {
                 let bias = (p.position.abs().max_element() + radius) * 8.0 * f32::EPSILON;
                 let point = p.position + p.normal * (facing.signum() * bias);
                 let flux = p.radiance * p.area_pdf.recip() as f32 * (facing.abs() * angle);
-                let source = LightSource::Mesh(prepared.scene.instances[p.key.0].id);
+                let source = LightSource::Mesh(self.scene.instances[p.key.0].id);
                 (Ray::new(point, direction), flux, source)
             }
         };

@@ -1,7 +1,7 @@
 //! Frame-indexed assembly edits with camera and lens motion per layer.
 pub(crate) mod masks;
 mod motion;
-use super::{Args, Backend, Finish, Set, Shot, plate, setup};
+use super::{Args, Backend, Finish, Set, Shot, ShotOptions, plate, setup};
 use anyhow::{Context, Result, ensure};
 use ironshot::{
     Camera, Frame, Lighting, ToneMap,
@@ -69,6 +69,13 @@ struct Landmark {
     uv: [[f32; 2]; 2],
 }
 
+// Omission inherits a setting. Explicit null is not a numeric override.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
@@ -128,6 +135,10 @@ struct Spec {
     studio: Option<Set>,
     spread: Option<f32>,
     light_shape: Option<super::LightShape>,
+    #[serde(default, deserialize_with = "present")]
+    caustics: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    caustic_radius: Option<f32>,
     material: Option<Finish>,
     #[serde(default)]
     orbit: [f32; 2],
@@ -155,6 +166,7 @@ enum Source {
 
 struct SceneSource {
     shot: Shot,
+    options: ShotOptions,
     spec: Spec,
     zoom: [f32; 2],
     duration: Duration,
@@ -436,7 +448,7 @@ impl Edit {
 
 impl Source {
     fn new(
-        mut s: Spec,
+        s: Spec,
         base: &Path,
         args: &Args,
         aspect: f32,
@@ -463,6 +475,10 @@ impl Source {
                 .count()
                     == 1,
                 "choose one plate source"
+            );
+            ensure!(
+                s.caustics.is_none() && s.caustic_radius.is_none(),
+                "caustics and caustic_radius are only valid on 3D shots"
             );
             let files = s
                 .plate_files
@@ -604,7 +620,14 @@ impl Source {
             zoom.iter().all(|z| (0.01..=100.).contains(z)),
             "shot zoom should be in 0.01..100"
         );
-        s.transparent |= args.transparent;
+        local.transparent |= s.transparent;
+        // A budget replaces the whole CLI photon configuration. An omitted
+        // radius uses automatic sizing for the shot's own scene and budget.
+        if s.caustics.is_some() || s.caustic_radius.is_some() {
+            local.caustics = s.caustics;
+            local.caustic_radius = s.caustic_radius;
+        }
+        let options = ShotOptions::new(&local)?;
 
         let mut shot = setup(&local, aspect, matches!(s.demo, Some(Demo::Planetary)))?;
         if !s.camera_keys.is_empty()
@@ -615,6 +638,7 @@ impl Source {
         }
         Ok(Self::Scene(Box::new(SceneSource {
             shot,
+            options,
             spec: s,
             zoom,
             duration,
@@ -703,7 +727,7 @@ impl SceneSource {
             &mut frame,
             seed,
             &super::Capture::Beauty,
-            self.spec.transparent,
+            self.options,
         )?;
         if let Some(filter) = denoiser {
             filter.spatial(&mut frame, scene, &camera)?

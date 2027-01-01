@@ -75,8 +75,8 @@ fixed through all nested media. RGB source colors and attenuation remain
 three-channel approximations, so this model is intended for visualization
 and cannot substitute for calibrated spectral measurements.
 
-For a projected spectrum on another object with the CPU tracer, enable
-`PreparedScene::with_caustics`. Each launched photon samples one
+For a projected spectrum on another object, enable
+`PreparedScene::with_caustics` or `GpuPathTracer::caustics`. Each launched photon samples one
 wavelength and distributes flux across overlapping bands. The photon
 count stays fixed. Increase it to reduce colored noise, then reduce
 the gathering radius to resolve narrower spectral features.

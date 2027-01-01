@@ -115,6 +115,12 @@ pub(crate) struct Job {
     /// positive --trace samples and at least one bounce. Unavailable in Cycles.
     #[arg(long, value_name = "PATHS", conflicts_with = "cycles")]
     guide: Option<u32>,
+    /// Refractive caustic photons per traced 3D shot (CPU up to 10,000,000, GPU up to 1,048,576).
+    #[arg(long, value_name = "PHOTONS", conflicts_with = "cycles")]
+    caustics: Option<u32>,
+    /// Caustic gathering radius in scene units (default automatic).
+    #[arg(long, requires = "caustics")]
+    caustic_radius: Option<f32>,
     /// Use GPU rasterization or tracing.
     #[arg(long)]
     gpu: bool,
@@ -558,11 +564,15 @@ impl Job {
             ("--trace", self.trace),
             ("--bounces", self.bounces),
             ("--guide", self.guide),
+            ("--caustics", self.caustics),
         ] {
             if let Some(n) = value {
                 argv.push(name.into());
                 argv.push(n.to_string().into());
             }
+        }
+        if let Some(radius) = self.caustic_radius {
+            argv.push(format!("--caustic-radius={radius}").into());
         }
         for (name, enabled) in [
             ("--gpu", self.gpu),

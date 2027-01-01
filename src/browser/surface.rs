@@ -142,6 +142,36 @@ impl SurfaceRenderer {
         self.tracer.as_ref().map_or(0, GpuPathTracer::guiding_cells)
     }
 
+    pub(super) fn caustics(&mut self, photons: u32, radius: f32) -> Result<(), String> {
+        if photons > 1_048_576 {
+            return Err("Choose up to 1,048,576 photons for WebGPU.".into());
+        }
+        if radius < 0. || (radius != 0. && (photons == 0 || !(radius * radius).is_normal())) {
+            return Err("Choose a positive caustic radius in scene units or zero for auto.".into());
+        }
+        let tracer = self.tracer.as_mut().map_err(|e| e.clone())?;
+        let options = (photons > 0).then_some(crate::trace::Caustics {
+            photons,
+            radius,
+            ..Default::default()
+        });
+        if tracer.caustics != options {
+            tracer.caustics = options;
+            tracer.reset();
+        }
+        Ok(())
+    }
+
+    pub(super) fn caustic_launches(&self) -> u32 {
+        self.tracer
+            .as_ref()
+            .map_or(0, GpuPathTracer::caustic_launches)
+    }
+
+    pub(super) fn caustic_radius(&self) -> Option<f32> {
+        self.tracer.as_ref().ok()?.caustic_radius()
+    }
+
     pub(super) fn bounces(&mut self, depth: u32) -> Result<(), String> {
         if depth > 32 {
             return Err("Maximum path depth is 32 bounces".into());

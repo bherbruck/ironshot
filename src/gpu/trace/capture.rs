@@ -214,7 +214,7 @@ impl Capture {
         let rows = self.rows.min(height - y);
         let bytes = u64::from(rows) * self.row_bytes;
         let paths = if world.dispersive { 3 } else { 1 };
-        let chunk = if !world.volumes.is_empty() {
+        let chunk = if !world.volumes.is_empty() || world.caustics.is_some() {
             (524_288 / paths / width / rows).clamp(1, 16)
         } else {
             (8_388_608 / paths / width / rows).clamp(1, 128)

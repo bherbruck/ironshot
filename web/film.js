@@ -543,6 +543,8 @@ class FilmProject {
             "studio",
             "spread",
             "light_shape",
+            "caustics",
+            "caustic_radius",
             "material",
             "orbit",
             "pitch",
@@ -653,6 +655,7 @@ class FilmProject {
       throw Error("Choose a strip, focus, softbox or catalog studio.");
     const light = studio === "softbox" ? "film-softbox" : studio;
     const panels = ViewerProject.panelSettings(light, spec);
+    const photons = ViewerProject.causticSettings(spec.caustics, spec.caustic_radius);
     if (
       ![
         "original",
@@ -703,6 +706,7 @@ class FilmProject {
       studio: {
         light,
         ...panels,
+        ...photons,
         strength: 1,
         angle: 0,
         ev: 0,
@@ -931,6 +935,12 @@ class FilmProject {
           );
         if (studio.light === "hdri")
           throw Error("Switch from HDR to studio lighting or save a viewer project.");
+        const { caustics, causticRadius } = ViewerProject.causticSettings(
+          studio.caustics,
+          studio.causticRadius,
+        );
+        if (caustics !== undefined) spec.caustics = caustics;
+        if (causticRadius !== undefined) spec.caustic_radius = causticRadius;
         Object.assign(spec, ViewerProject.panelSettings(studio.light, studio));
         if (studio.angle !== 0 || studio.strength !== 1 || studio.ev !== 0)
           throw Error(

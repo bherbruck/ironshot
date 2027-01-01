@@ -49,6 +49,8 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
     var min_pdf = globals.studio.w;
     var eta_compensation = 1.;
     var opaque_bounces = 0u;
+    // @caustics let photon_info=photon(0u);
+    // @caustics var photon_chain=MISS;
     for (var depth = 0u; depth <= globals.counts.z; depth++) {
         // The guide belongs to this vertex only. A medium, terminal hit or
         // spectral replay must never inherit a previous surface proposal.
@@ -78,12 +80,16 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         // @grid result+=weight*leg.emission;
         // @grid // @capture if depth==0u {aov_primary(8u,0u,weight*leg.emission);}
         // @grid // @capture else {aov_light(0u,leg.emission);}
+        // @caustics let photon_path=photon_covered(photon_chain,count);
+        // @caustics if !photon_path {
         if depth>0u {
             result += weight * cards(ray,min(hit.t,flight),pdf,absorption);
         }
+        // @caustics }
         // @grid weight*=leg.trans;
         // @grid // @capture aov_weight=weight;
         if !GRID_ENABLED && SCATTERING && flight<hit.t {
+            // @caustics photon_chain=MISS;
             // @fiber fiber_travel=0.;
             if depth==globals.counts.z {break;}
             weight *= exp(-absorption*flight);
@@ -100,6 +106,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             continue;
         }
         // @grid if flight<hit.t {
+        // @caustics // @grid     photon_chain=MISS;
         // @grid     weight*=exp(-absorption*flight);
         // @grid     // @capture aov_weight=weight;
         // @grid     // @capture aov_indirect=select(0u,1u,depth>0u);
@@ -170,12 +177,14 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         let distance_bias = max(peak(abs(p))+hit.t,0.001)*0.000001;
         let bias = max(distance_bias, peak(max(abs(tri.e),abs(tri.f)))*EDGE_BIAS);
         let origin = p + geo * bias;
+        // @caustics if !photon_path {
         if peak(m.emission.rgb)>0. {
             let emission=mesh_hit(tri,hit,ray.d,pdf);
             result += weight * emission;
             // @capture if depth==0u {aov_primary(8u,aov_mesh(tri.object),weight*emission);}
             // @capture else {aov_light(aov_mesh(tri.object),emission);}
         }
+        // @caustics }
         // @fiber fiber_travel=0.;
         let min_slope=filter_slope(min_pdf);
         // Match CPU training eligibility after applying all surface maps.
@@ -186,6 +195,10 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         // @guiding }
         // Lighting sampled at a second scattering point is indirect.
         // @capture aov_indirect=select(0u,1u,depth>0u);
+        // @caustics let previous_chain=photon_chain;
+        // @caustics let receives_photons=photon_info.w!=0u && count==0u && transmission==0. &&
+        // @caustics     m.albedo.w<1. && m.medium.x!=-1.;
+        // @caustics photon_chain=select(MISS,0u,receives_photons);
         if transmission > 0. && random() < transmission {
             if DISPERSION && obj.material.medium.w>0. {
                 if !dispersed {
@@ -212,9 +225,14 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             // @capture if depth==0u {aov_family=2u;}
             if rough {
                 m.medium.w = eta;
-                result += weight * direct(Surface(origin,p-geo*bias,geo,through,extinction,hit.index),m,b);
+                var mapped_exit=false;
+                // @caustics mapped_exit=through && count==1u && previous_chain>=1u && previous_chain<photon_info.z;
+                result += weight * direct_surface(Surface(origin,p-geo*bias,geo,through,extinction,hit.index),m,b,mapped_exit);
             }
             let event = cross_boundary(b,eta,rough,origin,geo,!GRID_ENABLED && depth==0u && entering);
+            // @caustics if previous_chain<photon_info.z && (count>0u || event.transmitted) {
+            // @caustics     photon_chain=previous_chain+1u;
+            // @caustics }
             result += weight * event.reflection;
             // @capture if depth==0u && event.transmitted {aov_family=4u;}
             let side = dot(geo,event.direction);
@@ -239,6 +257,9 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
         // @openpbr } else if m.medium.x==-2. {
         // @openpbr     openpbr_prepare(obj.maps.w+2u,m,n,v);
         // @openpbr     // @capture if depth==0u {aov_family=0u;}
+        // @caustics // @openpbr     if receives_photons {
+        // @caustics // @openpbr         result+=weight*gather_photons(photon_info,tri.object,p,geo,n,m,Lobe());
+        // @caustics // @openpbr     }
         // @openpbr     let surface=Surface(origin,origin,geo,false,extinction,hit.index);
         // @openpbr     result+=weight*direct(surface,m,Lobe());
         // @openpbr     let event=layered_scatter();
@@ -266,6 +287,9 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             let f0 = mix(vec3f(dielectric(m.surface.x)),m.albedo.rgb,m.albedo.w);
             let b = lobe(m,n,v,f0,min_slope);
             // @capture if depth==0u {aov_family=0u;}
+            // @caustics if receives_photons {
+            // @caustics     result+=weight*gather_photons(photon_info,tri.object,p,geo,n,m,lobe(m,n,v,f0,0.));
+            // @caustics }
             result += weight * direct(Surface(origin,origin,geo,false,extinction,hit.index),m,b);
             let event = scatter(m,b);
             if event.pdf<=0. || dot(event.direction,geo)<=0. { break; }
@@ -297,7 +321,10 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             }
             // @capture aov_weight=weight;
             // @grid grid_terminal=true;
+            // @caustics let terminal_caustic=photon_covered(photon_chain,count);
+            // @caustics if !terminal_caustic {
             result+=weight*cards(ray,blocker.t,pdf,outgoing_extinction);
+            // @caustics }
             // @grid let last=grid_march(ray,0.,blocker.t,outgoing_extinction,BALLISTIC,FAR,0.);
             // @grid result+=weight*last.emission;
             // @grid // @capture aov_light(0u,last.emission);
@@ -308,6 +335,7 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
                 result+=weight*sky;
                 // @capture aov_light(0u,sky);
             } else {
+                // @caustics if terminal_caustic {break;}
                 let lamp=triangles[blocker.index];
                 let value=weight*exp(-outgoing_extinction*blocker.t)*mesh_hit(lamp,blocker,ray.d,pdf);
                 result+=value;

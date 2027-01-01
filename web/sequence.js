@@ -395,8 +395,12 @@ class SequenceRenderer {
     );
     player.pose(timeline.phase(frame), aspect, view.yaw, view.pitch, view.zoom, view.ortho);
     if (traceDevice) {
-      traceDevice.bounces(project.state.studio.bounces);
-      traceDevice.guiding(project.state.studio.guiding ?? 0);
+      const studio = project.state.studio;
+      traceDevice.bounces(studio.bounces);
+      traceDevice.guiding(studio.guiding ?? 0);
+      // One WebGPU surface is shared by all shots. Clear the previous
+      // layer's photon pass for older projects and unlit cutaways.
+      traceDevice.caustics(ViewerProject.webPhotons(studio.caustics), studio.causticRadius ?? 0);
       if (!view.ortho) player.lens(view.aperture / 100, view.focus / 100);
     }
     return player;

@@ -1,10 +1,12 @@
 //! Focused photon emission for refractive caustics. A balanced point tree
 //! stores first diffuse hits. Querying it does not depend on camera order.
 
+#[cfg(feature = "gpu")]
+mod packed;
 mod source;
 use super::passes::LightSource;
-use super::{PreparedScene, Ray, Sample, dielectric::Media, dispersion::PhotonSpectrum};
-use crate::Material;
+use super::{Emitters, PreparedScene, Ray, Sample, dielectric::Media, dispersion::PhotonSpectrum};
+use crate::{Material, Scene};
 use glam::Vec3;
 use rayon::prelude::*;
 use source::{Launch, Sources};
@@ -13,7 +15,7 @@ use std::f32::consts::PI;
 /// Opt-in forward transport through closed glass objects from directional
 /// lights, point lights, spot lights, cards and meshes. HDR environments continue
 /// to use the ordinary camera path estimator.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Caustics {
     /// Total launch budget across all sources and parts. Zero disables.
     pub photons: u32,
@@ -63,6 +65,36 @@ pub(super) struct PhotonMap {
     pub max_interfaces: u8,
 }
 
+impl<'s> Sources<'s> {
+    fn prepare(scene: &'s Scene, emitters: &'s Emitters, options: Caustics) -> Option<(Self, f32)> {
+        if options.photons == 0
+            || options.max_interfaces < 2
+            || options.radius < 0.0
+            || !options.radius.is_finite()
+        {
+            return None;
+        }
+        let sources = Self::new(scene, emitters);
+        if sources.is_empty() {
+            return None;
+        }
+        let radius = if options.radius > 0.0 {
+            options.radius
+        } else {
+            // Aim for tens of photons on an unfocused patch. A giant
+            // ground plane must not increase the footprint of a small lens.
+            sources.footprint.sqrt() * (5.0 / (options.photons as f32).sqrt()).min(0.2)
+        };
+        (radius * radius).is_normal().then_some((sources, radius))
+    }
+
+    fn launch(&self, seed: u32, photons: u32, index: u32) -> Option<(Sample, Launch)> {
+        // Independently scramble each complete 1024-point Sobol block.
+        let sample = Sample::new((index / 1024) as usize, seed ^ 0x62e2_49c1, index % 1024);
+        Some((sample, self.emit(sample, photons)?))
+    }
+}
+
 impl PreparedScene<'_> {
     /// Trace a reusable light pass before rendering. Smaller kernels sharpen
     /// highlights but increase variance. Increase the launch budget first.
@@ -84,20 +116,15 @@ impl PreparedScene<'_> {
         self.caustics.as_ref().map(|map| map.radius)
     }
 
-    fn photon(&self, sources: &Sources, options: Caustics, index: u32) -> Option<Photon> {
-        // Independently scramble each complete 1024-point Sobol block.
-        let sample = Sample::new(
-            (index / 1024) as usize,
-            self.settings.seed ^ 0x62e2_49c1,
-            index % 1024,
-        );
+    fn photon(&self, sources: &Sources<'_>, options: Caustics, index: u32) -> Option<Photon> {
+        let (sample, launch) = sources.launch(self.settings.seed, options.photons, index)?;
         let Launch {
             source,
             target,
             mut ray,
             mut flux,
             point,
-        } = sources.emit(self, sample, options.photons)?;
+        } = launch;
         let mut media = Media::default();
         let mut spectrum = PhotonSpectrum::default();
         for depth in 0..=options.max_interfaces {
@@ -187,27 +214,7 @@ impl PreparedScene<'_> {
 
 impl PhotonMap {
     fn build(scene: &PreparedScene<'_>, options: Caustics) -> Option<Self> {
-        if options.photons == 0
-            || options.max_interfaces < 2
-            || options.radius < 0.0
-            || !options.radius.is_finite()
-        {
-            return None;
-        }
-        let sources = Sources::new(scene);
-        if sources.is_empty() {
-            return None;
-        }
-        let radius = if options.radius > 0.0 {
-            options.radius
-        } else {
-            // Aim for tens of photons on an unfocused patch. A giant
-            // ground plane must not increase the footprint of a small lens.
-            sources.footprint.sqrt() * (5.0 / (options.photons as f32).sqrt()).min(0.2)
-        };
-        if !(radius * radius).is_normal() {
-            return None;
-        }
+        let (sources, radius) = Sources::prepare(scene.scene, &scene.emitters, options)?;
         let mut points: Vec<_> = (0..options.photons)
             .into_par_iter()
             .filter_map(|index| scene.photon(&sources, options, index))

@@ -543,6 +543,18 @@ impl WebGpu {
     pub fn guiding_cells(&self) -> usize {
         self.0.guiding_cells()
     }
+    /// Enable refractive caustics. Zero photons disables the pass. A zero
+    /// radius selects a kernel from the glass geometry and launch budget.
+    pub fn caustics(&mut self, photons: u32, radius: f32) -> Result<(), JsValue> {
+        self.0.caustics(photons, radius)?;
+        Ok(())
+    }
+    pub fn caustic_launches(&self) -> u32 {
+        self.0.caustic_launches()
+    }
+    pub fn caustic_radius(&self) -> Option<f32> {
+        self.0.caustic_radius()
+    }
     pub fn refine(&mut self, player: &Player, width: u32, height: u32) -> Result<u32, JsValue> {
         Ok(self.0.draw(
             &player.shot.scene,

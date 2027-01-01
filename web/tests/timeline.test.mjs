@@ -95,6 +95,36 @@ test("path guiding budgets round trip and reject unsupported values", async () =
   }
 });
 
+test("portable caustic controls omit defaults and validate the GPU photon and radius limits", async () => {
+  const open = (patch) =>
+    ViewerProject.unpack(
+      ViewerProject.pack(
+        { ...projectState, studio: { ...projectState.studio, ...patch } },
+        Uint8Array.of(1),
+        Uint8Array.of(2),
+      ),
+    );
+  assert.equal(JSON.stringify(ViewerProject.causticSettings()), "{}");
+  assert.equal(JSON.stringify(ViewerProject.causticSettings(0)), '{"caustics":0}');
+  assert.equal(Object.hasOwn((await open({})).state.studio, "caustics"), false);
+  for (const count of [1, 16384, 65536, 77777, 262144, 1048576, 10000000]) {
+    for (const radius of [undefined, 0.002, 100]) {
+      const settings = ViewerProject.causticSettings(count, radius);
+      const { state } = await open(settings);
+      assert.equal(state.studio.caustics, count);
+      assert.equal(state.studio.causticRadius, radius);
+      assert.equal(ViewerProject.webPhotons(count), Math.min(count, 1048576));
+    }
+  }
+  for (const caustics of [-1, "65536", null, true, 0.5, 10000001])
+    await assert.rejects(open({ caustics }), /caustics/);
+  for (const causticRadius of [-1, 0, "1", null, 1e-22, 1e20])
+    await assert.rejects(open({ caustics: 65536, causticRadius }), /radius/);
+  await assert.rejects(open({ causticRadius: 0.1 }), /caustics/);
+  await assert.rejects(open({ caustics: 0, causticRadius: 0.1 }), /radius/);
+  assert.throws(() => ViewerProject.causticSettings(65536, NaN), /radius/);
+});
+
 test("project reader applies byte budgets before reading asset sections", async () => {
   const bytes = new Uint8Array(await ViewerProject.pack(projectState).arrayBuffer());
   for (const [field, pattern] of [
@@ -439,6 +469,65 @@ const shot = (overrides = {}) => ({
   overlap: 3,
   project: { state: JSON.parse(JSON.stringify(projectState)) },
   ...overrides,
+});
+
+test("a shared GPU applies each shot's caustic settings once and clears the map at cuts", async () => {
+  const Renderer = runInNewContext(source + "\nSequenceRenderer", {
+    PlatePool: class {},
+    FilmGraphics: { required: () => false },
+  });
+  const project = (settings) => ({
+    state: { ...shot().project.state, studio: { ...projectState.studio, ...settings } },
+    model: Uint8Array.of(1),
+    hdr: Uint8Array.of(2),
+  });
+  const glass = project({ caustics: 65536, causticRadius: 0.04, bounces: 0 });
+  const sequence = new ShotSequence([
+    shot({ project: glass }),
+    shot({ project: project({}) }),
+    shot({ project: project({ caustics: 16384 }) }),
+    shot({ project: project({ caustics: 9999999 }) }),
+  ]);
+  const edit = { frame: 0, selected: 0, speed: "1", preview: true, open: true };
+  const restored = await ViewerProject.unpack(ViewerProject.packSequence(glass, sequence, edit));
+  const launches = [];
+  let spp = 0;
+  const gpu = {
+    transparent() {},
+    bounces() {
+      spp = 0;
+    },
+    guiding() {},
+    caustics(...args) {
+      launches.push(args);
+    },
+    refine() {
+      return ++spp;
+    },
+    capture() {},
+  };
+  const renderer = new Renderer(
+    () => ({
+      player: { framing() {}, pose() {}, lens() {}, free() {} },
+      timeline: { phase: () => 0 },
+      activeTrack: { sample: () => home },
+    }),
+    { getContext: () => ({ drawImage() {} }) },
+    {},
+  );
+  for (const frame of [0, 6, 12, 18, 0]) {
+    const plan = restored.sequence.sample(frame);
+    renderer.job(plan, 16, 16, gpu, 0, false, restored.sequence).step();
+    const job = renderer.job(plan, 16, 16, gpu, 3, false, restored.sequence);
+    assert.deepEqual([job.step(), job.step(), job.step()], [1, 2, 3]);
+  }
+  assert.deepEqual(launches, [
+    [65536, 0.04],
+    [0, 0],
+    [16384, 0],
+    [1048576, 0],
+    [65536, 0.04],
+  ]);
 });
 
 test("inclusive trims, fractional and reverse playback sample absolute source frames", () => {

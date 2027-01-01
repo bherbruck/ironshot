@@ -23,6 +23,8 @@
 //! Enable [GpuPathTracer::transparent] for straight-alpha image output.
 //! Attach opaque [OpenPBR finishes](GpuPathTracer::set_openpbr) to individual
 //! instances. The ordinary shader omits these tables and scattering functions.
+//! [GpuPathTracer::caustics] enables a focused photon pass. Light paths
+//! and receiver queries run on the GPU and share a camera-independent map.
 //!
 //! Native hosts can use `GpuPathTracer::render_lighting` to capture ten
 //! additive passes and optional [light groups](crate::trace::passes::LightGroups)
@@ -34,6 +36,7 @@ mod atlas;
 mod capture;
 #[cfg(all(target_arch = "wasm32", feature = "browser"))]
 pub(crate) use capture::LightExport;
+mod caustics;
 mod emitters;
 mod fiber;
 mod guiding;
@@ -66,6 +69,7 @@ struct Bindings {
 
 #[derive(Clone, Copy, PartialEq)]
 struct Settings {
+    caustics: Option<crate::trace::Caustics>,
     guiding: Option<crate::trace::Guiding>,
     transparent: bool,
     camera: Camera,
@@ -126,6 +130,9 @@ pub struct GpuPathTracer {
     /// Training runs once per view. Further progressive passes share its table.
     /// Defaults to disabled, which uses the original shader and allocates no table.
     pub guiding: Option<crate::trace::Guiding>,
+    /// Optional focused glass transport. Set before rendering, with up to
+    /// 1,048,576 photons per map. A zero budget disables the pass.
+    pub caustics: Option<crate::trace::Caustics>,
     device: Device,
     queue: Queue,
     adapter_name: Option<String>,
@@ -283,6 +290,7 @@ impl GpuPathTracer {
             seed: 0,
             glossy_filter: 1.,
             guiding: None,
+            caustics: None,
             adapter_name: None,
             settings: None,
             world: None,
@@ -391,6 +399,7 @@ impl GpuPathTracer {
             return Err(GpuError::Target.into());
         }
         let settings = Settings {
+            caustics: self.caustics,
             guiding: self.guiding,
             transparent: self.transparent,
             camera: *camera,
@@ -427,6 +436,7 @@ impl GpuPathTracer {
             self.reset();
             self.settings = None;
             self.update_guide(scene, settings, size.width as f32 / size.height as f32)?;
+            self.update_caustics(scene, settings)?;
             self.settings = Some(settings);
         }
         Ok(settings)

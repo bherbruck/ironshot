@@ -99,11 +99,12 @@ const OPENPBR: usize = 16;
 const IRIDESCENCE: usize = 32;
 const GUIDING: usize = 64;
 const ADAPTIVE_CARDS: usize = 128;
+const CAUSTICS: usize = 256;
 // The high digits select no grids, two slots, or eight slots.
-const GRIDS: usize = 256;
+const GRIDS: usize = 512;
 const VARIANTS: usize = 3 * GRIDS;
 
-// Keep the two lazy caches off the stack, including during browser clones.
+// Keep the lazy caches off the stack, including during browser clones.
 type PipelineCache = Box<[OnceLock<wgpu::ComputePipeline>]>;
 
 fn pipeline_cache() -> PipelineCache {
@@ -119,6 +120,7 @@ fn variant(world: &World) -> usize {
         + usize::from(world.iridescent) * IRIDESCENCE
         + usize::from(world.guide.is_some()) * GUIDING
         + usize::from(world.adaptive_cards) * ADAPTIVE_CARDS
+        + usize::from(world.caustics.is_some()) * CAUSTICS
         + match world.volumes.len() {
             0 => 0,
             1 | 2 => GRIDS,
@@ -126,15 +128,23 @@ fn variant(world: &World) -> usize {
         }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kernel {
+    Beauty,
+    Capture,
+    Photons,
+}
+
 #[cfg_attr(all(target_arch = "wasm32", feature = "browser"), derive(Clone))]
 pub(super) struct Pipelines {
     pub ray_query: bool,
     module: wgpu::ShaderModule,
     integrate: PipelineCache,
+    photons: PipelineCache,
     #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
     capture: PipelineCache,
     resolve: wgpu::RenderPipeline,
-    sobol: wgpu::TextureView,
+    pub(super) sobol: wgpu::TextureView,
 }
 
 impl Pipelines {
@@ -142,16 +152,23 @@ impl Pipelines {
         device: &Device,
         module: &wgpu::ShaderModule,
         index: usize,
+        kernel: Kernel,
     ) -> wgpu::ComputePipeline {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(if index & SPECTRAL != 0 {
+            label: Some(if kernel == Kernel::Photons {
+                "Trace focused photons"
+            } else if index & SPECTRAL != 0 {
                 "Trace spectral paths"
             } else {
                 "Trace RGB paths"
             }),
             layout: None,
             module,
-            entry_point: Some("integrate"),
+            entry_point: Some(if kernel == Kernel::Photons {
+                "emit_photons"
+            } else {
+                "integrate"
+            }),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: &[
                     ("DISPERSION", f64::from(index & SPECTRAL != 0)),
@@ -165,7 +182,8 @@ impl Pipelines {
         })
     }
 
-    fn source(ray_query: bool, index: usize, capture: bool) -> String {
+    fn source(ray_query: bool, index: usize, kernel: Kernel) -> String {
+        let capture = kernel == Kernel::Capture;
         let traversal = match ray_query {
             #[cfg(not(target_arch = "wasm32"))]
             true => include_str!("query.wgsl"),
@@ -202,6 +220,26 @@ impl Pipelines {
             ),
         ]
         .concat();
+        if kernel == Kernel::Photons {
+            source.push_str(concat!(
+                "\n",
+                include_str!("photon_grid.wgsl"),
+                "\n",
+                include_str!("deposit.wgsl"),
+                "\n",
+                include_str!("photons.wgsl")
+            ));
+        } else if index & CAUSTICS != 0 {
+            source.push_str(concat!(
+                "\n",
+                include_str!("photon_grid.wgsl"),
+                "\n",
+                include_str!("lookup.wgsl"),
+                "\n",
+                include_str!("gather.wgsl")
+            ));
+            source = source.replace("// @caustics ", "");
+        }
         // Fibre state includes four distributions per invocation. Keep
         // it out of the ordinary shader, including its private storage.
         if index & FIBERS != 0 {
@@ -252,6 +290,26 @@ impl Pipelines {
         source
     }
 
+    pub(super) fn photon_pass(&self, device: &Device, world: &World) -> &wgpu::ComputePipeline {
+        // Omit camera-only features and pack the four remaining flags.
+        let flags = variant(world);
+        let grids = flags / GRIDS;
+        let base = flags & (SPECTRAL | CUTOUTS | SCATTERING);
+        let film = flags & IRIDESCENCE;
+        let index = base | film | (grids * GRIDS);
+        let slot = 16 * grids + 8 * usize::from(film != 0) + base;
+        self.photons[slot].get_or_init(|| {
+            let kernel = Kernel::Photons;
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Caustic photon transport"),
+                source: wgpu::ShaderSource::Wgsl(
+                    Self::source(self.ray_query, index, kernel).into(),
+                ),
+            });
+            Self::compute(device, &module, index, kernel)
+        })
+    }
+
     // A separate module keeps ordinary beauty shaders
     // entirely free of capture storage, private arrays and recorder calls.
     #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
@@ -265,14 +323,14 @@ impl Pipelines {
         if let Some(pipeline) = slot.get() {
             return Ok(pipeline);
         }
-        let source = Self::source(self.ray_query, index, true);
+        let source = Self::source(self.ray_query, index, Kernel::Capture);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot lighting passes"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let pipeline = Self::compute(device, &module, index);
+        let pipeline = Self::compute(device, &module, index, Kernel::Capture);
         // Pop both scopes before yielding. An interactive host may start
         // another export on the same device while compilation is pending.
         let validation = scope.pop();
@@ -286,10 +344,10 @@ impl Pipelines {
     pub fn new(device: &Device, queue: &wgpu::Queue, ray_query: bool) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ironshot path tracing"),
-            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, 0, false).into()),
+            source: wgpu::ShaderSource::Wgsl(Self::source(ray_query, 0, Kernel::Beauty).into()),
         });
         let mut integrate = pipeline_cache();
-        integrate[0] = OnceLock::from(Self::compute(device, &module, 0));
+        integrate[0] = OnceLock::from(Self::compute(device, &module, 0, Kernel::Beauty));
         let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Resolve accumulated radiance"),
             layout: None,
@@ -351,6 +409,7 @@ impl Pipelines {
             ray_query,
             module,
             integrate,
+            photons: (0..48).map(|_| OnceLock::new()).collect(),
             #[cfg(any(not(target_arch = "wasm32"), feature = "browser"))]
             capture: pipeline_cache(),
             resolve,
@@ -373,14 +432,16 @@ impl Pipelines {
         let mut globals = Globals::new(scene, settings, world, image);
         let index = variant(world);
         let integrate = self.integrate[index].get_or_init(|| {
-            if index & (FIBERS | OPENPBR | IRIDESCENCE | GUIDING) == 0 && index < GRIDS {
-                return Self::compute(device, &self.module, index);
+            if index & (FIBERS | OPENPBR | IRIDESCENCE | GUIDING | CAUSTICS) == 0 && index < GRIDS {
+                return Self::compute(device, &self.module, index, Kernel::Beauty);
             }
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Ironshot specialized paths"),
-                source: wgpu::ShaderSource::Wgsl(Self::source(self.ray_query, index, false).into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    Self::source(self.ray_query, index, Kernel::Beauty).into(),
+                ),
             });
-            Self::compute(device, &module, index)
+            Self::compute(device, &module, index, Kernel::Beauty)
         });
         let paths_per_pixel = if world.dispersive { 3 } else { 1 };
         let [width, height, _, _] = globals.image;
@@ -388,7 +449,7 @@ impl Pipelines {
         // Keep a pixel's sample sequence in one invocation for typical final
         // frames. Limit dispatch work by row bands instead of repeatedly
         // resolving the same pixels. Start on whole 8-row workgroups.
-        let (chunk, budget) = if world.volumes.is_empty() {
+        let (chunk, budget) = if world.volumes.is_empty() && world.caustics.is_none() {
             (128, 8_388_608)
         } else {
             (16, 524_288)
@@ -451,13 +512,17 @@ impl Pipelines {
             texture(12, &self.sobol),
             texture(13, &world.emitters.view),
         ];
-        let guided;
-        let entries: &[_] = if let Some(guide) = &world.guide {
-            guided = inputs
-                .into_iter()
-                .chain([texture(14, guide)])
-                .collect::<Vec<_>>();
-            &guided
+        let mut extended;
+        let entries: &[_] = if world.guide.is_some() || world.caustics.is_some() {
+            extended = Vec::with_capacity(inputs.len() + 2);
+            extended.extend(inputs);
+            if let Some(view) = &world.guide {
+                extended.push(texture(14, view));
+            }
+            if let Some(map) = &world.caustics {
+                extended.push(texture(15, &map.view));
+            }
+            &extended
         } else {
             &inputs
         };
@@ -527,14 +592,14 @@ impl Pipelines {
     }
 }
 
-fn entry(binding: u32, buffer: &Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(super) fn entry(binding: u32, buffer: &Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
     }
 }
 
-fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+pub(super) fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::TextureView(view),
@@ -562,19 +627,29 @@ mod tests {
     };
 
     #[test]
-    fn guiding_variants_validate_and_expose_only_live_bindings() {
+    fn camera_variants_validate_and_expose_only_live_bindings() {
         // Exercise both traversals without requiring a ray-query adapter.
         // WGPU infers the bind group layout from resources used by integrate.
         for (query, index, capture) in [
             (false, 0, false),
             (false, GUIDING, false),
+            (false, CAUSTICS, false),
+            (true, CAUSTICS | CUTOUTS, true),
             (false, GUIDING | OPENPBR | GRIDS, true),
             (true, GUIDING, true),
             (true, VARIANTS - 1, false),
             (false, VARIANTS - 1, true),
             (true, VARIANTS - 1 - GUIDING, true),
         ] {
-            let source = Pipelines::source(query, index, capture);
+            let source = Pipelines::source(
+                query,
+                index,
+                if capture {
+                    Kernel::Capture
+                } else {
+                    Kernel::Beauty
+                },
+            );
             let module = wgsl::parse_str(&source)
                 .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
             let mut caps = Capabilities::default();
@@ -590,13 +665,51 @@ mod tests {
                 .position(|e| e.name == "integrate")
                 .unwrap();
             let uses = info.get_entry_point(integrate);
-            let guide = module
-                .global_variables
-                .iter()
-                .find(|(_, var)| var.binding.is_some_and(|b| b.group == 0 && b.binding == 14));
-            assert_eq!(guide.is_some(), index & GUIDING != 0);
-            if let Some((handle, _)) = guide {
-                assert!(!uses[handle].is_empty());
+            for (slot, flag) in [(14, GUIDING), (15, CAUSTICS)] {
+                let binding = module.global_variables.iter().find(|(_, var)| {
+                    var.binding
+                        .is_some_and(|b| b.group == 0 && b.binding == slot)
+                });
+                assert_eq!(binding.is_some(), index & flag != 0);
+                if let Some((handle, _)) = binding {
+                    assert!(!uses[handle].is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn photon_variants_only_need_scene_data_and_launch_buffers() {
+        for query in [false, true] {
+            for index in [
+                0,
+                GRIDS | CUTOUTS,
+                (2 * GRIDS) | IRIDESCENCE | SPECTRAL | SCATTERING | CUTOUTS,
+            ] {
+                let source = Pipelines::source(query, index, Kernel::Photons);
+                let module = wgsl::parse_str(&source)
+                    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+                let mut caps = Capabilities::default();
+                if query {
+                    caps |= Capabilities::RAY_QUERY;
+                }
+                let info = Validator::new(ValidationFlags::all(), caps)
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+                let pass = module
+                    .entry_points
+                    .iter()
+                    .position(|e| e.name == "emit_photons")
+                    .unwrap();
+                let uses = info.get_entry_point(pass);
+                let mut bindings: Vec<_> = module
+                    .global_variables
+                    .iter()
+                    .filter(|(id, _)| !uses[*id].is_empty())
+                    .filter_map(|(_, var)| var.binding.map(|b| b.binding))
+                    .collect();
+                bindings.sort_unstable();
+                assert_eq!(bindings, [0, 1, 2, 3, 4, 9, 12, 15, 16]);
             }
         }
     }
