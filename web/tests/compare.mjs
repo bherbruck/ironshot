@@ -21,7 +21,7 @@ try {
   assert.equal(await menu.inputValue(), "query");
   const tracked = {
     pin: { initial: 36, frames: [0, 1, 2, 36, 37, 72, 108, 143], length: 144 },
-    weave: { initial: 24, frames: [0, 1, 23, 24, 25, 39, 72, 95], length: 96 },
+    weave: { initial: 24, frames: [0, 1, 2, 5, 23, 24, 25, 39, 72, 95], length: 96 },
   };
   let pairs = 0;
   for (const scene of [
@@ -60,7 +60,7 @@ try {
     const keys = await menu.locator("option").evaluateAll((options) => options.map((o) => o.value));
     if (study) {
       assert.deepEqual(keys, study.frames.map((frame) => "frame" + frame));
-      assert.match(await page.getAttribute("#guide", "href"), /\/docs\/project-pins\.md$/);
+      assert.match(await page.getAttribute("#guide", "href"), /\/docs\/compare\/tracking\.md$/);
       assert.equal(await page.getAttribute("nav a", "href"), "../#" + scene);
       assert.ok((await page.textContent("#edit")).includes("24 fps. " + study.length + " frames."));
     } else assert.equal(keys.length, scene === "patina" || flux ? 5 : sweep ? 3 : scene === "events" ? 13 : retime ? 11 : shutter ? 7 : motion ? 9 : scene === "glass" ? 4 : 2);
