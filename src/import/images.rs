@@ -51,8 +51,9 @@ impl<'a> Maps<'a> {
 
     pub fn get(
         &mut self,
+        document: &gltf::Document,
         material: &gltf::Material<'_>,
-        normal_transform: super::materials::NormalTransform,
+        surface: &super::materials::Surface,
     ) -> Result<SourceMaps, ImportError> {
         let Some(index) = material.index() else {
             return Ok(SourceMaps::default());
@@ -62,6 +63,7 @@ impl<'a> Maps<'a> {
         }
         let pbr = material.pbr_metallic_roughness();
         let normal = material.normal_texture();
+        let normal_transform = surface.normal;
         let mut channels = Channels::default();
         let mut set = TextureSet {
             base_color: self.info(pbr.base_color_texture(), &mut channels.base)?,
@@ -89,13 +91,29 @@ impl<'a> Maps<'a> {
             set.attach_thickness(crate::texture::Thickness {
                 map,
                 factor: volume.thickness_factor(),
-                implicit_transmission: set.transmission.is_none(),
                 source: Some(crate::texture::Attenuation {
                     distance: volume.attenuation_distance(),
                     color: volume.attenuation_color(),
                     absorption: super::materials::absorption(material)?,
                 }),
             });
+        }
+        if surface.intensity.is_some() || surface.film.is_some() {
+            let mut load = |info: super::materials::FilmMap| {
+                let source = document
+                    .textures()
+                    .nth(info.index)
+                    .ok_or(Invalid("missing film texture"))?;
+                let mut map = self.map(source)?;
+                map.transform = info.affine;
+                Ok::<_, ImportError>(map)
+            };
+            channels.intensity = surface.intensity.map(|i| i.channel);
+            channels.film = surface.film.map(|i| i.channel);
+            set = set.with_iridescence_textures(
+                surface.intensity.map(&mut load).transpose()?,
+                surface.film.map(load).transpose()?,
+            );
         }
         if !set.is_valid() {
             return Err(Invalid("invalid glTF texture parameters"));

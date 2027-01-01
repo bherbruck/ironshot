@@ -2,13 +2,10 @@
 // and editable viewer snapshots (inclusive source trims). Camera keys use
 // local output time. Motion keys independently retime scene evaluation.
 class FilmTimeline extends Timeline {
-  constructor({ length, fps, keys, world, zUp, grade, variant }) {
-    super(length, fps);
+  constructor({ length, fps, rate, keys, world, zUp, grade, variant }, sourceSeconds = false) {
+    super(length, FrameRate.read({ fps, rate }));
     if (
       length > 72000 ||
-      !Number.isInteger(fps) ||
-      fps < 1 ||
-      fps > 240 ||
       typeof world !== "boolean" ||
       typeof zUp !== "boolean" ||
       (variant != null && (!Number.isInteger(variant) || variant < 0 || variant > 32767)) ||
@@ -26,9 +23,13 @@ class FilmTimeline extends Timeline {
         key[0] <= last ||
         !Number.isFinite(key[1]) ||
         key[1] < 0 ||
-        key[1] > 1
+        key[1] > (sourceSeconds ? 1e6 : 1)
       )
-        throw Error("Motion keys need increasing local frames and phases from zero to one.");
+        throw Error(
+          sourceSeconds
+            ? "Plate keys need increasing local frames and source times from 0 to 1,000,000 seconds."
+            : "Motion keys need increasing local frames and phases from zero to one.",
+        );
       last = key[0];
     }
     if (keys.length && (keys[0][0] !== 0 || last !== length))
@@ -144,7 +145,7 @@ class FilmProject {
   static async read(files, output) {
     const pool = new FilmFiles(files);
     const film = await pool.manifest();
-    this.#fields(film, ["tracks", "sound", "fps", "tone_map"], "film");
+    this.#fields(film, ["tracks", "sound", "fps", "rate", "tone_map"], "film");
     const soundtrack =
       film.sound == null
         ? undefined
@@ -153,7 +154,7 @@ class FilmProject {
       throw Error("Choose a film with up to eight picture tracks.");
     const count = film.tracks.reduce((total, row) => total + row.length, 0);
     if (!count || count > 32) throw Error("Choose a film with 1 to 32 shots.");
-    const fps = film.fps ?? 24;
+    const clock = FrameRate.read(film, "", 24);
     const grade =
       film.tone_map ??
       (film.tracks.some((row) => row.some((shot) => shot?.plate != null)) ? "clip" : "");
@@ -162,10 +163,10 @@ class FilmProject {
       let previousEnd = 0;
       for (const [index, spec] of shots.entries()) {
         try {
-          const item = await this.#shot(spec, pool, previousEnd, fps, grade, output);
+          const item = await this.#shot(spec, pool, previousEnd, clock, grade, output);
           items.push({ ...item, track });
           previousEnd = spec.end;
-          if (new ShotSequence(items, fps).entries.at(-1).end !== previousEnd)
+          if (new ShotSequence(items, clock).entries.at(-1).end !== previousEnd)
             throw Error(
               "Shots cannot nest or overlap twice. Leave one clean frame between transitions.",
             );
@@ -176,19 +177,19 @@ class FilmProject {
         }
       }
     }
-    const sequence = new ShotSequence(items, fps);
+    const sequence = new ShotSequence(items, clock);
     const source =
       items.find((item) => item.project) ??
-      (await this.#shot({ start: 0, end: 96 }, pool, 0, fps, grade, output));
+      (await this.#shot({ start: 0, end: 96 }, pool, 0, clock, grade, output));
     return {
       ...source.project,
       sequence,
       soundtrack,
-      edit: { selected: 0, frame: 0, preview: true, speed: "1", open: true, fps },
+      edit: { selected: 0, frame: 0, preview: true, speed: "1", open: true, ...clock.fields() },
     };
   }
 
-  static async #shot(spec, pool, previousEnd, fps, grade, output) {
+  static async #shot(spec, pool, previousEnd, clock, grade, output) {
     const media = spec?.plate != null;
     if (spec?.pins !== undefined && (!Array.isArray(spec.pins) || spec.pins.length))
       throw Error("Tracked camera pins require the native renderer.");
@@ -204,6 +205,9 @@ class FilmProject {
             "position",
             "scale",
             "plate_fps",
+            "plate_rate",
+            "plate_clock",
+            "plate_keys",
             "plate_exposure",
             "exr_pass",
             "fit",
@@ -281,13 +285,18 @@ class FilmProject {
       nativeDissolve: overlap > 0 && spec.transition == null,
     };
     if (media) {
+      if (
+        spec.plate_clock != null &&
+        (spec.offset != null || spec.plate_keys != null || spec.keys?.length)
+      )
+        throw Error("plate_clock replaces offset and remap keys.");
       if (spec.first)
         throw Error("The first field applies to numbered images in the native renderer.");
       const asset = await pool.plate(spec.plate);
       return {
         ...timing,
         name: asset.name.slice(0, 80),
-        plate: new PlateClip(asset, { ...spec, fps, length: end - start, grade }),
+        plate: new PlateClip(asset, { ...spec, ...clock.fields(), length: end - start, grade }),
       };
     }
     const scene = input != null ? "local" : (spec.demo ?? "bearing");
@@ -334,7 +343,7 @@ class FilmProject {
     const film = {
       variant,
       length: end - start,
-      fps,
+      ...clock.fields(),
       grade,
       zUp,
       world: spec.camera_space === "world" || !authored.length,
@@ -470,9 +479,7 @@ class FilmProject {
 
   static write(sequence, speed = 1, soundtrack) {
     if (!sequence.length) throw Error("Add a shot first.");
-    const fps = sequence.fps * speed;
-    if (!Number.isInteger(fps) || fps < 1 || fps > 240)
-      throw Error("Choose a speed that gives a whole number from 1 to 240 fps.");
+    const clock = sequence.clock.scaled(speed).checked();
     const assets = new Map(),
       byBytes = new Map(),
       notices = new Set();
@@ -506,7 +513,7 @@ class FilmProject {
           spec.transition = shot.transition;
         if (shot.plate) {
           grades.add(shot.plate.settings.grade);
-          return Object.assign(spec, shot.plate.film(entry, fps, input));
+          return Object.assign(spec, shot.plate.film(entry, clock, input));
         }
         const { state, model } = shot.project;
         const { studio, film } = state;
@@ -557,7 +564,7 @@ class FilmProject {
     )
       throw Error("Film models exceed 64 MiB in total.");
     const document = {
-      fps,
+      ...clock.fields(),
       tracks: sequence.tracks.map((row) => row.map((entry) => shots[entry.index])),
     };
     if (soundtrack?.clips.length) document.sound = soundtrack.film(input);

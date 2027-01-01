@@ -34,6 +34,32 @@ const read = (doc, assets = []) =>
   });
 const parse = (output) => JSON.parse(new TextDecoder().decode(output.bytes));
 
+test("fractional film clocks survive native JSON, retiming and portable projects", async () => {
+  const tracks = [[{ start: 0, end: 120, demo: "planetary" }]];
+  const project = await read({ rate: [60000, 1001], tracks });
+  const restored = await ViewerProject.unpack(
+    ViewerProject.packSequence(project, project.sequence, project.edit),
+  );
+  assert.equal(restored.sequence.clock.toString(), "60000/1001");
+  const film = new FilmTimeline(restored.sequence.items[0].project.state.film);
+  assert.equal(film.seconds(120), 2.002);
+  const slowed = parse(FilmProject.write(restored.sequence, 0.5));
+  assert.deepEqual(slowed.rate, [30000, 1001]);
+  assert.equal(slowed.fps, undefined);
+  assert.equal((await read(slowed)).sequence.clock.toString(), "30000/1001");
+  assert.equal(parse(FilmProject.write((await read({ rate: [48, 2], tracks })).sequence)).fps, 24);
+  for (const patch of [
+    { fps: 24, rate: [24, 1] },
+    { fps: 23.976 },
+    { rate: 30 },
+    { rate: [0, 0] },
+    { rate: [24000.5, 1001] },
+    { rate: [4294967296, 4294967296] },
+  ]) {
+    await assert.rejects(read({ ...patch, tracks }), /fps|rate/);
+  }
+});
+
 test("the CLI showreel preserves world-space angle curves and the legacy dissolve", async () => {
   const { sequence } = await read(showreel);
   assert.equal(sequence.length, 96);

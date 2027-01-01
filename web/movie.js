@@ -1,7 +1,15 @@
+// The standalone movie API also accepts a numeric rate. In the editor the
+// rational clock quantizes every video and sound boundary independently.
+function movieTicks(rate, frame, frequency, mode = "nearest") {
+  if (typeof rate !== "number") return rate.ticks(frame, frequency, mode);
+  const t = (frame * frequency) / rate;
+  return mode === "ceil" ? Math.ceil(t) : Math.round(t);
+}
+
 // The browser encodes VP8 frames. This small WebM writer places each frame
 // in its own cluster so timestamps can use exact WebCodecs microseconds
 // without overflowing the signed 16-bit offset in a SimpleBlock.
-function webm(width, height, fps, frames, audio) {
+function webm(width, height, rate, frames, audio) {
   const uint = (value, bytes = 1) => {
     while (value >= 256 ** bytes) bytes++;
     const out = new Uint8Array(bytes);
@@ -30,7 +38,7 @@ function webm(width, height, fps, frames, audio) {
     number(0x4285, 2),
   );
   const duration = new DataView(new ArrayBuffer(8));
-  duration.setFloat64(0, (frames.length * 1e6) / fps);
+  duration.setFloat64(0, movieTicks(rate, frames.length, 1e6));
   const info = element(
     0x1549a966,
     number(0x2ad7b1, 1000),
@@ -44,7 +52,7 @@ function webm(width, height, fps, frames, audio) {
     number(0x73c5, 1),
     number(0x83, 1),
     number(0x9c, 0),
-    number(0x23e383, Math.round(1e9 / fps)),
+    number(0x23e383, movieTicks(rate, 1, 1e9)),
     element(0x86, "V_VP8"),
     element(0xe0, number(0xb0, width), number(0xba, height)),
   );
@@ -113,13 +121,13 @@ class OpusTrack {
   #header;
   #total;
 
-  constructor(source, fps, record, error) {
+  constructor(source, rate, record, error) {
     if (!globalThis.AudioEncoder || !globalThis.AudioData)
       throw Error(
         "WebM with audio needs WebCodecs Opus support. Keep the audio in a project or film ZIP.",
       );
     this.#source = source;
-    this.#total = Math.ceil((source.frames * 48000) / fps);
+    this.#total = movieTicks(rate, source.frames, 48000, "ceil");
     if (this.#total > 600 * 48000)
       throw Error("For audio exports longer than ten minutes use the native renderer.");
     this.#encoder = new AudioEncoder({
@@ -204,6 +212,7 @@ class OpusTrack {
 }
 
 class WebMovie {
+  #rate;
   #frames = [];
   #bytes = 0;
   #error = null;
@@ -227,7 +236,9 @@ class WebMovie {
     }
   }
 
-  constructor(width, height, fps, sound) {
+  constructor(width, height, rate, sound) {
+    this.#rate = rate;
+    const fps = typeof rate === "number" ? rate : rate.fps;
     this.#config = {
       codec: "vp8",
       width,
@@ -247,7 +258,7 @@ class WebMovie {
       chunk.copyTo(data);
       return data;
     };
-    if (sound) this.#audio = new OpusTrack(sound, fps, record, (e) => (this.#error = e));
+    if (sound) this.#audio = new OpusTrack(sound, rate, record, (e) => (this.#error = e));
     try {
       this.#encoder = new VideoEncoder({
         output: (chunk) => {
@@ -272,12 +283,12 @@ class WebMovie {
 
   push(canvas, index) {
     const fps = this.#config.framerate;
-    this.#audio?.through(Math.ceil(((index + 1) * 48000) / fps));
-    const timestamp = Math.round((index * 1e6) / fps);
-    const duration = Math.round(((index + 1) * 1e6) / fps) - timestamp;
+    this.#audio?.through(movieTicks(this.#rate, index + 1, 48000, "ceil"));
+    const timestamp = movieTicks(this.#rate, index, 1e6);
+    const duration = movieTicks(this.#rate, index + 1, 1e6) - timestamp;
     const frame = new VideoFrame(canvas, { timestamp, duration });
     try {
-      this.#encoder.encode(frame, { keyFrame: index % (2 * fps) === 0 });
+      this.#encoder.encode(frame, { keyFrame: index % Math.max(1, Math.round(2 * fps)) === 0 });
     } finally {
       frame.close();
     }
@@ -286,14 +297,14 @@ class WebMovie {
   async finish(count) {
     const [, audio] = await Promise.all([this.#encoder.flush(), this.#audio?.finish()]);
     if (this.#error) throw this.#error;
-    const { width, height, framerate } = this.#config;
+    const { width, height } = this.#config;
     if (
       !this.#frames[0]?.key ||
       this.#frames.length !== count ||
-      this.#frames.some((frame, i) => frame.timestamp !== Math.round((i * 1e6) / framerate))
+      this.#frames.some((frame, i) => frame.timestamp !== movieTicks(this.#rate, i, 1e6))
     )
       throw Error("The VP8 encoder skipped a frame. Try a smaller movie size.");
-    return webm(width, height, framerate, this.#frames, audio);
+    return webm(width, height, this.#rate, this.#frames, audio);
   }
 
   free() {

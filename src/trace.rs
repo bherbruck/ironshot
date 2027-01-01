@@ -47,7 +47,7 @@ mod dispersion;
 mod emitters;
 pub(crate) mod fiber;
 mod guiding;
-mod openpbr;
+pub(crate) mod openpbr;
 pub mod passes;
 mod sampling;
 mod subsurface;

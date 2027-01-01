@@ -1,3 +1,92 @@
+// Store an editing rate as an integer ratio. Playback interpolates between
+// absolute frame boundaries. Encoders and audio round those boundaries once.
+class FrameRate {
+  constructor(n, d = 1) {
+    if (![n, d].every((x) => Number.isSafeInteger(x) && x > 0))
+      throw RangeError("Use a positive frame rate or fraction, such as 30000/1001.");
+    let a = n,
+      b = d;
+    while (b) [a, b] = [b, a % b];
+    this.n = n / a;
+    this.d = d / a;
+    this.fps = this.n / this.d;
+    Object.freeze(this);
+  }
+  static from(value) {
+    if (value instanceof FrameRate) return value;
+    if (Array.isArray(value) && value.length === 2) return new FrameRate(value[0], value[1]);
+    if (Number.isFinite(value) && !Number.isInteger(value)) {
+      const n = Math.round(value * 1001);
+      return n / 1001 === value ? new FrameRate(n, 1001) : FrameRate.parse(String(value));
+    }
+    return new FrameRate(value);
+  }
+  static read(doc, prefix = "", fallback) {
+    const fps = doc[prefix + "fps"];
+    const pair = doc[prefix + "rate"];
+    if (pair != null && fps != null)
+      throw Error("Choose either " + prefix + "fps or " + prefix + "rate.");
+    if (
+      pair != null &&
+      (!Array.isArray(pair) ||
+        pair.length !== 2 ||
+        !pair.every((x) => Number.isInteger(x) && x > 0 && x <= 0xffffffff))
+    )
+      throw Error(
+        "Expected " + prefix + "rate as [numerator, denominator] with positive 32-bit integers.",
+      );
+    if (fps != null && !Number.isInteger(fps))
+      throw Error("Use a whole " + prefix + "fps value or an exact " + prefix + "rate pair.");
+    return FrameRate.from(pair ?? fps ?? fallback).checked();
+  }
+  static parse(text) {
+    const value = text.trim();
+    const ntsc = new Map([
+      ["23.976", 24000],
+      ["29.97", 30000],
+      ["47.952", 48000],
+      ["59.94", 60000],
+      ["119.88", 120000],
+    ]);
+    if (ntsc.has(value)) return new FrameRate(ntsc.get(value), 1001);
+    if (/^\d+\s*\/\s*\d+$/.test(value))
+      return FrameRate.from(value.split("/").map(Number)).checked();
+    if (!/^\d+(?:\.\d{1,9})?$/.test(value))
+      throw RangeError("Enter a rate such as 24 or 30000/1001.");
+    const [whole, part = ""] = value.split(".");
+    return new FrameRate(Number(whole + part), 10 ** part.length).checked();
+  }
+  checked(max = 240) {
+    if (this.fps < 1 || this.fps > max)
+      throw RangeError("Choose a frame rate from 1 to " + max + " fps.");
+    if (this.n > 0xffffffff || this.d > 0xffffffff)
+      throw RangeError("Use a frame rate with a numerator and denominator up to 4,294,967,295.");
+    return this;
+  }
+  fields(prefix = "") {
+    return this.d === 1 ? { [prefix + "fps"]: this.n } : { [prefix + "rate"]: [this.n, this.d] };
+  }
+  toString() {
+    return this.d === 1 ? String(this.n) : this.n + "/" + this.d;
+  }
+  scaled(speed, step = 1) {
+    // Transport speeds are multiples of one quarter.
+    return new FrameRate(this.n * (speed * 4), this.d * 4 * step);
+  }
+  seconds(frame) {
+    return (frame * this.d) / this.n;
+  }
+  ticks(frame, frequency, mode = "nearest") {
+    const n = BigInt(this.n);
+    const bias = mode === "ceil" ? n - 1n : mode === "floor" ? 0n : n / 2n;
+    return Number((BigInt(frame) * BigInt(frequency) * BigInt(this.d) + bias) / n);
+  }
+  framesForSamples(samples, frequency) {
+    const period = BigInt(frequency) * BigInt(this.d);
+    return Number((BigInt(samples) * BigInt(this.n) + period - 1n) / period);
+  }
+}
+
 // Supply timestamps from the same clock, e.g. performance.now() and RAF.
 class Timeline {
   #length;
@@ -14,11 +103,9 @@ class Timeline {
     if (!Number.isSafeInteger(length) || length < 1) {
       throw new RangeError("Expected a positive integer frame count");
     }
-    if (!Number.isFinite(fps) || fps <= 0) {
-      throw new RangeError("Expected a positive frame rate");
-    }
+    this.clock = FrameRate.from(fps).checked();
     this.#length = length;
-    this.#fps = fps;
+    this.#fps = this.clock.fps;
   }
 
   // Authored time is continuous. Keep the terminal pose available for
@@ -39,7 +126,7 @@ class Timeline {
     return this.#duration === 0 ? 0 : this.#length;
   }
   seconds(frame) {
-    const value = (frame ?? this.#position) / this.#fps;
+    const value = this.clock.seconds(frame ?? this.#position);
     return this.#duration === null ? value : Math.min(value, this.#duration);
   }
   phase(frame) {
@@ -109,7 +196,8 @@ class Timeline {
     // Compute from a fixed anchor so skipped draws and timer jitter never
     // accumulate into playback drift. Snap floating-point noise at boundaries.
     const rate = (this.#fps * this.#speed) / 1000;
-    const position = this.#anchor + (nowMs - this.#start) * rate;
+    const position =
+      this.#anchor + ((nowMs - this.#start) * this.clock.n * this.#speed) / (1000 * this.clock.d);
     const nearest = Math.round(position);
     const epsilon = 4 * Number.EPSILON * Math.max(1, Math.abs(nowMs * rate), Math.abs(position));
     if (!this.loop && this.#duration !== null && position >= this.#duration * this.#fps) {
@@ -310,7 +398,7 @@ class ViewerProject {
       names = [];
     const manifest = {
       source: reference(source),
-      edit,
+      edit: { ...edit, fps: undefined, rate: undefined, ...sequence.clock.fields() },
       shots: sequence.items.map(({ project, plate, ...shot }) => {
         if (!plate) return { ...shot, project: reference(project) };
         const id = index(plates, plate.asset.bytes);
@@ -433,7 +521,7 @@ class ViewerProject {
           throw Error("Invalid project plate reference.");
         return { ...shot, plate: new PlateClip(plates[shot.plate.asset], shot.plate) };
       }),
-      edit?.fps,
+      FrameRate.read(edit ?? {}, "", 24),
     );
     if (
       !Number.isInteger(edit?.selected) ||
@@ -570,12 +658,18 @@ function outputSize(width, height, edge) {
 }
 
 // Offline output samples fixed timeline indices, independent of RAF cadence.
-// A step of two halves the output frame rate while preserving the loop period.
-function animationPlan(timeline, step) {
-  const fps = (timeline.fps * timeline.speed) / step;
+// A step of two halves the output rate. Keep a trailing unpaired frame.
+function animationPlan(timeline, step, movie = false) {
   const frames = Math.ceil(timeline.length / step);
-  if (!Number.isInteger(frames) || frames < 1 || !Number.isInteger(fps) || fps < 1 || fps > 50) {
+  if (!Number.isInteger(step) || step < 1 || !Number.isInteger(frames) || frames < 1) {
     throw new RangeError("Unsupported animation frame step or speed");
   }
-  return { fps, frames, step };
+  const clock = timeline.clock.scaled(timeline.speed, step);
+  const max = movie ? 240 : 50;
+  if (clock.fps < 1 || clock.fps > max)
+    throw RangeError(
+      "Choose a speed and frame step giving 1–" + max + " fps for " + (movie ? "WebM." : "GIF."),
+    );
+  clock.checked(max);
+  return { fps: clock.fps, clock, frames, step };
 }

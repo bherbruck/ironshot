@@ -20,16 +20,17 @@ try {
   const slider = page.locator("input");
   assert.equal(await menu.inputValue(), "query");
   let pairs = 0;
-  for (const scene of ["bearing", "coupling", "dial", "glass", "mesh", "layers", "volume"]) {
+  for (const scene of ["bearing", "coupling", "dial", "glass", "mesh", "layers", "volume", "rings"]) {
+    const cpuReference = scene === "volume" || scene === "rings";
     await page.click(`button[data-id="${scene}"]`);
-    await page.waitForSelector(`#native[src="${scene}-${scene === "volume" ? "gpu" : "native"}.png"]`);
+    await page.waitForSelector(`#native[src="${scene}-${cpuReference ? "gpu" : "native"}.png"]`);
     const keys = await menu.locator("option").evaluateAll(options => options.map(o => o.value));
     assert.equal(keys.length, scene === "glass" ? 4 : 2);
     for (const key of keys) {
       await menu.selectOption(key);
       const left = `${scene}-${key}.png`;
-      const right = `${scene}-${scene === "volume" ? "cpu" : "cycles"}.png`;
-      assert.equal(await page.locator("#reference").textContent(), scene === "volume" ? "Ironshot · CPU" : "Cycles · OptiX");
+      const right = `${scene}-${cpuReference ? "cpu" : "cycles"}.png`;
+      assert.equal(await page.locator("#reference").textContent(), cpuReference ? "Ironshot · CPU" : "Cycles · OptiX");
       await page.waitForSelector(`#native[src="${left}"]`);
       await page.evaluate(() => Promise.all([...document.images].map(i => i.decode())));
       assert.equal(await page.locator("#a").getAttribute("href"), left);

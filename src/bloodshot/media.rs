@@ -1,7 +1,62 @@
 use super::*;
 use std::process::Command;
 
+/// Resolve a live child once. Conversion embeds its editable timeline
+/// and rebases its media to the parent, preserving the child's own clock.
+pub(super) fn composition(id: &str, spec: Value, base: &Path) -> Result<(Value, Asset, u64)> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Link {
+        r#type: String,
+        path: String,
+    }
+    let link: Link = serde_json::from_value(spec)?;
+    ensure!(link.r#type == "comp", "expected a composition");
+    let path = local(base, &link.path)?;
+    ensure!(
+        path.metadata()?.len() <= 16 * 1024 * 1024,
+        "child JSON exceeds 16 MiB"
+    );
+    let child = prepare_inner(&path, &[], true)?;
+    let [w, h] = child.size.context("child needs a size")?;
+    let mut film = child.film;
+    film["size"] = json!([w, h]);
+    if let Some((samples, angle)) = child.shutter {
+        film["shutter_samples"] = json!(samples);
+        film["shutter_deg"] = json!(angle);
+    }
+    if !child.markers.is_empty() {
+        film["markers"] = json!(child.markers);
+    }
+    // Sound is authored in the parent, but preserve transparent tails.
+    film.as_object_mut().unwrap().remove("sound");
+    cli::rebase(
+        &mut film,
+        Path::new(&link.path).parent().unwrap_or(Path::new("")),
+    )?;
+    let [n, d] = serde_json::from_value::<[u32; 2]>(film["rate"].clone())?;
+    let end = film["tracks"]
+        .as_array()
+        .context("child tracks")?
+        .iter()
+        .filter_map(|track| track.as_array()?.last()?["end"].as_u64())
+        .max()
+        .context("empty child")?;
+    Ok((
+        film,
+        Asset {
+            visual: Some(json!({"composition":id,"plate_rate":[n,d]})),
+            audio: None,
+            sequence: Some((FrameRate::new(n, d)?, end.try_into()?)),
+            pictures: None,
+            animated: true,
+        },
+        u64::from(w) * u64::from(h),
+    ))
+}
+
 pub(super) struct Asset {
+    pub pictures: Option<Vec<f64>>,
     pub visual: Option<Value>,
     pub audio: Option<String>,
     pub sequence: Option<(FrameRate, usize)>,
@@ -85,6 +140,7 @@ fn color(text: &str) -> Result<Value> {
 impl Asset {
     pub fn read(mut spec: Value, base: &Path) -> Result<Self> {
         let mut asset = Self {
+            pictures: None,
             visual: None,
             audio: None,
             animated: false,
@@ -192,4 +248,78 @@ impl Asset {
         }
         Ok(asset)
     }
+}
+
+/// Presentation-order starts followed by one exclusive end timestamp. Keep
+/// variable frame durations when mapping picture-clock edits onto sound.
+pub(super) fn pictures(path: &Path) -> Result<Vec<f64>> {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::Stdio,
+    };
+    let mut probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-select_streams",
+            "v:0",
+            "-show_frames",
+            "-show_entries",
+            "frame=best_effort_timestamp_time,duration_time,pkt_duration_time",
+            "-of",
+            "compact=p=0:nk=0",
+            "-i",
+        ])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("probing movie pictures")?;
+    let stream = probe.stdout.take().context("no movie index")?;
+    let result = (|| -> Result<_> {
+        let mut times = Vec::new();
+        let mut tail = None;
+        let mut input = BufReader::new(stream.take(128 * 1024 * 1024));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                break;
+            }
+            let line = line.trim_end();
+            let number = |key: &str| {
+                line.split('|')
+                    .find_map(|item| item.strip_prefix(key)?.parse::<f64>().ok())
+                    .filter(|t| t.is_finite())
+            };
+            if let Some(t) = number("best_effort_timestamp_time=") {
+                ensure!(
+                    times.len() < 1_000_000 && times.last().is_none_or(|&prev| t > prev),
+                    "invalid or excessive picture timestamps"
+                );
+                tail = number("duration_time=")
+                    .or_else(|| number("pkt_duration_time="))
+                    .filter(|&d| d > 0.);
+                times.push(t);
+            }
+        }
+        ensure!(input.into_inner().limit() > 0, "oversize movie index");
+        let start = *times.first().context("no movie pictures")?;
+        let duration = tail
+            .or_else(|| times.last_chunk::<2>().map(|[a, b]| b - a))
+            .context("unknown picture duration")?;
+        times.push(times.last().unwrap() + duration);
+        for t in &mut times {
+            *t -= start;
+        }
+        Ok(times)
+    })();
+    if result.is_err() {
+        let _ = probe.kill();
+    }
+    let status = probe.wait()?;
+    let times = result?;
+    ensure!(status.success(), "cannot index movie pictures");
+    Ok(times)
 }

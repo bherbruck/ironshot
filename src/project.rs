@@ -19,6 +19,10 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
+    #[serde(default)]
+    compositions: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    frame_locked: bool,
     fps: Option<u32>,
     rate: Option<[u32; 2]>,
     #[serde(default)]
@@ -72,6 +76,14 @@ struct Spec {
     plate_rect: Option<[f32; 4]>,
     plate_files: Option<Vec<PathBuf>>,
     solid: Option<[f32; 4]>,
+    composition: Option<String>,
+    plate_clock: Option<plate::Clock>,
+    plate_canvas: Option<[u32; 2]>,
+    transform: Option<plate::Transform>,
+    fit_align: Option<plate::FitAlign>,
+    blend: Option<String>,
+    #[serde(default)]
+    effects: Vec<serde_json::Value>,
     plate_exposure: Option<f32>,
     first: Option<u32>,
     offset: Option<f64>,
@@ -125,6 +137,7 @@ pub(super) struct Edit {
     denoiser: Option<Denoiser>,
     pub lighting: Lighting,
     pub end: u32,
+    frame_locked: bool,
 }
 
 impl Edit {
@@ -148,6 +161,7 @@ impl Edit {
         } else {
             project_rate
         };
+        let children = plate::Child::load_all(path, args, file.compositions)?;
         let mut settings = args.clone();
         settings.edit_rate = Some(rate);
         let args = &settings;
@@ -173,6 +187,9 @@ impl Edit {
                     rate.time(s.start.into())..rate.time(s.end.into()),
                 );
                 clip.opacity = s.opacity.unwrap_or(1.);
+                if let Some(blend) = &s.blend {
+                    clip.blend = blend.parse()?;
+                }
                 clip.picture_fades = Fades {
                     fade_in: rate.time(s.fade_in.into()),
                     fade_out: rate.time(s.fade_out.into()),
@@ -215,7 +232,7 @@ impl Edit {
                 previous_end = s.end;
                 let base = path.parent().unwrap_or(Path::new("."));
                 sources.push(
-                    Source::new(s, base, args, aspect, source_span)
+                    Source::new(s, base, args, aspect, source_span, &children)
                         .with_context(|| format!("preparing shot {}", sources.len()))?,
                 );
             }
@@ -246,6 +263,7 @@ impl Edit {
             sound: file.sound,
             mix: file.mix,
             timeline,
+            frame_locked: file.frame_locked,
             sources,
             active_plates: vec![],
             lighting,
@@ -258,15 +276,22 @@ impl Edit {
         &mut self,
         renderer: &mut Backend,
         time: Duration,
+        index: u64,
         target: &mut Frame,
         seed: u32,
     ) -> Result<()> {
         let mut failure = None;
         let previous = std::mem::take(&mut self.active_plates);
         let (width, height) = (target.width(), target.height());
-        let status = self
-            .timeline
-            .composite(time, target, &self.lighting, |idx, position| {
+        let status = self.timeline.composite(
+            if self.frame_locked {
+                self.rate.time(index)
+            } else {
+                time
+            },
+            target,
+            &self.lighting,
+            |idx, position| {
                 let result = match &mut self.sources[idx] {
                     Source::Scene(scene) => scene.render(
                         renderer,
@@ -279,6 +304,8 @@ impl Edit {
                     Source::Plate(plate) => {
                         self.active_plates.push(idx);
                         plate.render(
+                            renderer,
+                            index,
                             position,
                             time.as_secs_f64() * self.rate.as_f64(),
                             [width, height],
@@ -292,7 +319,8 @@ impl Edit {
                         None
                     }
                 }
-            });
+            },
+        );
         // Keep one cached frame per visible plate only. Closing the stream
         // also reaps its decoder process when playback crosses a cut.
         for idx in previous {
@@ -310,13 +338,25 @@ impl Edit {
 }
 
 impl Source {
-    fn new(mut s: Spec, base: &Path, args: &Args, aspect: f32, duration: Duration) -> Result<Self> {
-        if s.plate.is_some() || s.solid.is_some() || s.plate_files.is_some() {
+    fn new(
+        mut s: Spec,
+        base: &Path,
+        args: &Args,
+        aspect: f32,
+        duration: Duration,
+        children: &plate::Children,
+    ) -> Result<Self> {
+        if s.composition.is_some()
+            || s.plate.is_some()
+            || s.solid.is_some()
+            || s.plate_files.is_some()
+        {
             ensure!(
                 [
                     s.plate.is_some(),
                     s.solid.is_some(),
-                    s.plate_files.is_some()
+                    s.plate_files.is_some(),
+                    s.composition.is_some()
                 ]
                 .into_iter()
                 .filter(|&x| x)
@@ -354,7 +394,28 @@ impl Source {
                     && s.orbit == [0.; 2],
                 "plate clips cannot also specify a 3D input or camera controls"
             );
+            ensure!(
+                s.plate_clock.is_none()
+                    || (s.keys.is_empty() && s.plate_keys.is_none() && s.offset.is_none()),
+                "plate_clock replaces remap keys and offset"
+            );
+            let child = s
+                .composition
+                .as_ref()
+                .map(|name| {
+                    children
+                        .get(name)
+                        .cloned()
+                        .with_context(|| format!("unknown composition {name}"))
+                })
+                .transpose()?;
             let settings = plate::Settings {
+                child,
+                transform: s.transform,
+                fit_align: s.fit_align,
+                canvas: s.plate_canvas,
+                clock: s.plate_clock,
+                effects: s.effects,
                 span: s.start..s.end,
                 relight: s.relight,
                 matte: s.matte,
@@ -379,6 +440,11 @@ impl Source {
         }
         ensure!(
             s.plate_fps.is_none()
+                && s.plate_clock.is_none()
+                && s.plate_canvas.is_none()
+                && s.effects.is_empty()
+                && s.transform.is_none()
+                && s.fit_align.is_none()
                 && s.plate_rate.is_none()
                 && s.plate_keys.is_none()
                 && s.plate_rect.is_none()

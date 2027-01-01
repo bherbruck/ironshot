@@ -1,4 +1,6 @@
 //! Front-end for both native and translated Bloodshot projects.
+mod init;
+mod ops;
 mod package;
 use super::{Prepared, prepare};
 use anyhow::{Context, Result, ensure};
@@ -17,6 +19,10 @@ use std::{
 
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum Command {
+    /// Apply a JSON edit list to a Bloodshot v1 document and write a new revision.
+    Apply(ops::Apply),
+    /// Start a Bloodshot v1 timeline from local media.
+    Init(init::Options),
     /// Check the project and prepare its shots without rendering.
     Validate(Input),
     /// Show resolved tracks, markers or the layers active at a frame.
@@ -160,6 +166,8 @@ impl Position {
 impl Command {
     pub(crate) fn run(self) -> Result<()> {
         match self {
+            Self::Init(options) => options.run(),
+            Self::Apply(batch) => batch.run(),
             Self::Validate(input) => input.report(None, true),
             Self::Inspect { input, at, markers } => input.report(at, markers),
             Self::Render { job, limit } => job.render(limit),
@@ -192,6 +200,15 @@ impl Input {
             shutter,
             markers,
         } = self.prepare()?;
+        if let Some(names) = film.get("bin") {
+            ensure!(at.is_none(), "empty media bin has no frames");
+            println!(
+                "{}",
+                json!({"valid":true,"size":size,"rate":film["rate"],"frames":0,"shots":0,
+                "media":names,"markers":markers,"picture_tracks":0,"sound_tracks":0})
+            );
+            return Ok(());
+        }
         let mut args = crate::Args::try_parse_from(["ironshot"])?;
         args.project = Some(self.file.clone());
         let [width, height] = size.unwrap_or([args.width, args.height]);
@@ -235,6 +252,24 @@ impl Input {
             report["frame"] = json!(frame);
             report["time_seconds"] = json!(rate.time(frame.into()).as_secs_f64());
             report["active"] = active(&film["tracks"], frame);
+            for layer in report["active"]
+                .as_array_mut()
+                .context("expected active layers")?
+            {
+                let clip = &layer["clip"];
+                if let Some(id) = clip["composition"].as_str()
+                    && let Some(mapping) = clip.get("plate_clock")
+                {
+                    let child = &film["compositions"][id];
+                    let [n, d] = serde_json::from_value(child["rate"].clone())?;
+                    let rate = FrameRate::new(n, d)?;
+                    let mapping: crate::plate::Clock = serde_json::from_value(mapping.clone())?;
+                    let delta = serde_json::from_value(layer["local_frame"].clone())?;
+                    let index = u32::try_from(rate.frame_at(mapping.time(delta)?))?;
+                    layer["comp_frame"] = json!(index);
+                    layer["comp_layers"] = active(&child["tracks"], index);
+                }
+            }
             report["active_sound"] = active(&film["sound"], frame);
         } else if !compact {
             report["film"] = film;
@@ -265,6 +300,10 @@ impl Input {
 
     fn convert(&self, output: &Path) -> Result<()> {
         let mut film = self.native()?;
+        ensure!(
+            film.get("bin").is_none(),
+            "add clips before converting a bin"
+        );
         let target = parent(output);
         fs::create_dir_all(target)?;
         let base = relative_base(&parent(&self.file).canonicalize()?, &target.canonicalize()?);
@@ -320,7 +359,7 @@ fn relative_base(source: &Path, destination: &Path) -> PathBuf {
     source.to_owned() // different Windows volumes
 }
 
-fn rebase(film: &mut Value, base: &Path) -> Result<()> {
+pub(super) fn rebase(film: &mut Value, base: &Path) -> Result<()> {
     visit_files(film, |value, _| {
         let path = Path::new(value.as_str().context("expected an asset filename")?);
         if !path.is_absolute() {
@@ -345,6 +384,25 @@ enum Kind {
 }
 
 fn visit_files(
+    film: &mut Value,
+    mut change: impl FnMut(&mut Value, Kind) -> Result<()>,
+) -> Result<()> {
+    if let Some(children) = film.get_mut("compositions") {
+        for child in children
+            .as_object_mut()
+            .context("expected child films")?
+            .values_mut()
+        {
+            ensure!(
+                child.get("compositions").is_none(),
+                "only one level of child compositions is supported"
+            );
+            visit_tracks(child, &mut change)?;
+        }
+    }
+    visit_tracks(film, change)
+}
+fn visit_tracks(
     film: &mut Value,
     mut change: impl FnMut(&mut Value, Kind) -> Result<()>,
 ) -> Result<()> {

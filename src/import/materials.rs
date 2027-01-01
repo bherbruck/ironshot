@@ -4,7 +4,7 @@ use super::{
     ImportError::{self, Invalid, Property, UnsupportedExtension},
     Instance, Material,
 };
-use crate::shading::AlphaMode;
+use crate::shading::{AlphaMode, Iridescence};
 use glam::{Affine2, Mat3, Vec2, Vec3};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -13,6 +13,7 @@ const COAT: &str = "KHR_materials_clearcoat";
 const ANISO: &str = "KHR_materials_anisotropy";
 const SPECULAR: &str = "KHR_materials_specular";
 const DISPERSION: &str = "KHR_materials_dispersion";
+const IRIDESCENCE: &str = "KHR_materials_iridescence";
 const VOLUME: &str = "KHR_materials_volume";
 const TRANSFORM: &str = "KHR_texture_transform";
 const VARIANTS: &str = "KHR_materials_variants";
@@ -24,10 +25,19 @@ pub(super) struct NormalTransform {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct FilmMap {
+    pub index: usize,
+    pub channel: u32,
+    pub affine: Affine2,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Surface {
     pub material: Material,
     pub rotation: Option<f32>,
     pub normal: NormalTransform,
+    pub intensity: Option<FilmMap>,
+    pub film: Option<FilmMap>,
 }
 
 impl Default for Surface {
@@ -41,6 +51,8 @@ impl Default for Surface {
             },
             rotation: None,
             normal: NormalTransform::default(),
+            intensity: None,
+            film: None,
         }
     }
 }
@@ -53,6 +65,7 @@ pub(super) fn requirements(names: Vec<String>) -> Result<HashSet<String>, Import
             COAT | ANISO
                 | SPECULAR
                 | DISPERSION
+                | IRIDESCENCE
                 | VOLUME
                 | TRANSFORM
                 | VARIANTS
@@ -192,6 +205,35 @@ fn normal_transform(extension: &Value) -> Result<NormalTransform, ImportError> {
     })
 }
 
+// gltf 1.4 exposes this extension as raw JSON. Resolve both textureInfo
+// records here, including their indices on unused materials.
+fn film_map(
+    ext: &Value,
+    key: &'static str,
+    textures: usize,
+) -> Result<Option<FilmMap>, ImportError> {
+    let Some(info) = ext.get(key) else {
+        return Ok(None);
+    };
+    let data: gltf::json::texture::Info =
+        serde_json::from_value(info.clone()).map_err(|_| Property(key))?;
+    let index = data.index.value();
+    if !info.is_object() || index >= textures {
+        return Err(Property(key));
+    }
+    let transform = info
+        .get("extensions")
+        .and_then(|extensions| extensions.get(TRANSFORM))
+        .map(normal_transform)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Some(FilmMap {
+        index,
+        channel: transform.set.unwrap_or(data.tex_coord),
+        affine: transform.affine,
+    }))
+}
+
 fn decode(
     mat: gltf::Material<'_>,
     required: &HashSet<String>,
@@ -229,8 +271,8 @@ fn decode(
         NormalTransform::default()
     };
 
-    // TextureSet has no channels for these maps. Keep scalar factors for
-    // optional extensions and fail closed when exact maps are required.
+    // The supplied map names are unsupported channels. Keep scalar factors
+    // for optional extensions and reject required maps we cannot render.
     let extension =
         |name: &'static str, maps: &[&'static str]| -> Result<Option<&Value>, ImportError> {
             let Some(ext) = mat.extension_value(name) else {
@@ -256,6 +298,37 @@ fn decode(
             }
             Ok(Some(ext))
         };
+    let mut intensity = None;
+    let mut film = None;
+    if let Some(ext) = extension(IRIDESCENCE, &[])? {
+        if mat.extension_value("KHR_materials_unlit").is_some()
+            || mat
+                .extension_value("KHR_materials_pbrSpecularGlossiness")
+                .is_some()
+        {
+            return Err(Invalid("incompatible glTF iridescence extensions"));
+        }
+        material.iridescence = Some(Iridescence {
+            factor: scalar(ext, "iridescenceFactor", 0., 0., 1.)?,
+            ior: scalar(ext, "iridescenceIor", 1.3, 1., f32::MAX as f64)?,
+            minimum_nm: scalar(
+                ext,
+                "iridescenceThicknessMinimum",
+                100.,
+                0.,
+                f32::MAX as f64,
+            )?,
+            maximum_nm: scalar(
+                ext,
+                "iridescenceThicknessMaximum",
+                400.,
+                0.,
+                f32::MAX as f64,
+            )?,
+        });
+        intensity = film_map(ext, "iridescenceTexture", textures)?;
+        film = film_map(ext, "iridescenceThicknessTexture", textures)?;
+    }
     if let Some(coat) = extension(
         COAT,
         &[
@@ -305,6 +378,8 @@ fn decode(
         material,
         rotation,
         normal,
+        intensity,
+        film,
     })
 }
 

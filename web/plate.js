@@ -205,16 +205,61 @@ class PlateAsset {
   }
 }
 
+// A native plate_clock maps the displayed frame into a different source
+// time base. Keep signed speeds exact, including holds and reverse trims.
+class PlateClock {
+  constructor(spec, length) {
+    const { first, speed, rate } = spec;
+    if (
+      Object.keys(spec).some((k) => !["first", "speed", "rate"].includes(k)) ||
+      !Number.isInteger(first) ||
+      first < 0 ||
+      first > 0xffffffff ||
+      !Array.isArray(speed) ||
+      speed.length !== 2 ||
+      !speed.every(Number.isSafeInteger) ||
+      speed[1] < 1 ||
+      speed[1] > 0xffffffff ||
+      Math.abs(speed[0]) > 64 * speed[1]
+    )
+      throw Error(
+        "plate_clock needs a nonnegative first frame, a signed speed pair and a rate pair.",
+      );
+    this.clock = FrameRate.read({ rate });
+    this.first = BigInt(first);
+    this.step = BigInt(speed[0]);
+    this.divisor = BigInt(speed[1]);
+    this.time(length - 1);
+  }
+
+  time(frame) {
+    // Editor speeds move in quarter-frame increments. Native timestamps
+    // truncate once to nanoseconds, independent of the target sample rate.
+    const position = 4n * this.first * this.divisor + BigInt(4 * frame) * this.step;
+    if (position < 0n)
+      throw Error("The reverse plate clock reaches before the start of the video.");
+    return (
+      (position * 1000000000n * BigInt(this.clock.d)) / (4n * this.divisor * BigInt(this.clock.n))
+    );
+  }
+
+  sample(frame, rate, offset) {
+    const ns = this.time(frame) + BigInt(Math.round(offset * 1e9));
+    const index = ((ns + 1n) * BigInt(rate.n) - 1n) / (1000000000n * BigInt(rate.d));
+    return rate.seconds(Number(index));
+  }
+}
+
 class PlateClip {
   constructor(asset, settings) {
     if (!(asset instanceof PlateAsset)) throw Error("Missing plate asset.");
     const {
-      fps,
       length,
       grade = "clip",
       keys = [],
+      plate_keys,
+      plate_clock,
       offset = 0,
-      plate_fps = fps,
       scale = 1,
       plate_exposure = 0,
       fit = "contain",
@@ -231,8 +276,13 @@ class PlateClip {
       !position.every((v) => Number.isFinite(v) && Math.abs(v) <= 100)
     )
       throw Error("Choose finite plate coordinates and a positive scale up to 100×.");
-    if (!Number.isInteger(plate_fps) || plate_fps < 1 || plate_fps > 240)
-      throw Error("Use a whole plate rate from 1 to 240 fps.");
+    this.clock = FrameRate.read(settings);
+    this.plateClock = FrameRate.read(settings, "plate_", this.clock);
+    if (
+      plate_keys != null &&
+      (!Array.isArray(plate_keys) || plate_keys.length < 2 || !Array.isArray(keys) || keys.length)
+    )
+      throw Error("Use either normalized keys or at least two plate_keys in seconds.");
     if (!Number.isFinite(offset) || offset < 0 || offset > 86400)
       throw Error("Use a plate offset from 0 to 86,400 seconds.");
     if (!["clip", "agx"].includes(grade)) throw Error("Unknown plate display transform.");
@@ -246,12 +296,12 @@ class PlateClip {
       throw Error("Use a named EXR pass on an EXR plate.");
     this.asset = asset;
     this.settings = {
-      fps,
+      ...this.clock.fields(),
       length,
       grade,
       keys,
       offset,
-      plate_fps,
+      ...this.plateClock.fields("plate_"),
       scale,
       fit,
       position,
@@ -262,24 +312,41 @@ class PlateClip {
       this.plane = asset.plane(selected);
       if (selected) this.settings.exr_pass = selected;
     }
-    this.timeline = new FilmTimeline({ fps, length, grade, keys, world: false, zUp: false });
+    if (plate_keys) this.settings.plate_keys = plate_keys;
+    this.timeline = new FilmTimeline(
+      { ...this.clock.fields(), length, grade, keys: plate_keys ?? keys, world: false, zUp: false },
+      plate_keys != null,
+    );
+    if (plate_clock != null) {
+      if (this.timeline.keys.length) throw Error("plate_clock replaces remap keys.");
+      this.settings.plate_clock = plate_clock;
+    }
+    if (!this.timeline.keys.length)
+      this.sampler = new PlateClock(
+        plate_clock ?? { first: 0, speed: [1, 1], rate: [this.clock.n, this.clock.d] },
+        length,
+      );
   }
 
   get maxFrame() {
-    const { keys, length, fps, offset } = this.settings;
-    if (keys.length) return length - 1;
+    const { length, offset } = this.settings;
+    if (this.timeline.keys.length || this.settings.plate_clock) return length - 1;
     if (!this.asset.video) return 71999;
-    return Math.max(0, Math.min(71999, Math.ceil((this.asset.duration - offset) * fps - 1e-6) - 1));
+    return Math.max(
+      0,
+      Math.min(71999, Math.ceil((this.asset.duration - offset) * this.clock.fps - 1e-6) - 1),
+    );
   }
 
   frameTime(frame) {
     if (!this.asset.video) return 0;
-    const { fps, keys, offset, length, plate_fps } = this.settings;
-    const duration = length / fps;
-    const local = keys.length
-      ? Math.min(duration - 2e-9, this.timeline.phase(frame) * duration)
-      : frame / fps;
-    return Math.floor((offset + local + 1e-9) * plate_fps) / plate_fps;
+    const { plate_keys, offset, length } = this.settings;
+    if (this.sampler) return this.sampler.sample(frame, this.plateClock, offset);
+    const duration = this.clock.seconds(length);
+    const local = plate_keys
+      ? this.timeline.phase(frame)
+      : Math.min(duration - 2e-9, this.timeline.phase(frame) * duration);
+    return this.plateClock.seconds(Math.floor((offset + local + 1e-9) * this.plateClock.fps));
   }
 
   validate(shot) {
@@ -287,7 +354,7 @@ class PlateClip {
     const { first, last } = shot;
     const beyond =
       this.frameTime(last) >= this.asset.duration ||
-      this.settings.keys.some(
+      this.timeline.keys.some(
         ([frame]) => frame >= first && frame < last && this.frameTime(frame) >= this.asset.duration,
       );
     if (beyond || this.frameTime(first) >= this.asset.duration)
@@ -300,44 +367,58 @@ class PlateClip {
   }
 
   // A direct native import keeps its original key timing. For trimmed or
-  // reversed clips encode a new offset and normalized local output keys.
-  film(entry, outputFps, reference) {
+  // reversed clips sample the source clock and bake local times in seconds.
+  film(entry, outputClock, reference) {
     const { shot, length } = entry;
     const { first, last, rate } = shot;
-    const { fit, scale, position, plate_fps, offset, keys, fps } = this.settings;
+    const { fit, scale, position, offset, keys, plate_keys, plate_clock } = this.settings;
     const spec = {
       plate: reference(this.asset.name, this.asset.bytes),
       fit,
       scale,
       position,
-      plate_fps,
+      ...this.plateClock.fields("plate_"),
     };
     if (this.settings.plate_exposure) spec.plate_exposure = this.settings.plate_exposure;
     if (this.settings.exr_pass) spec.exr_pass = this.settings.exr_pass;
+    if (plate_clock && !offset && !first && rate === 1) return { ...spec, plate_clock };
     if (
       !this.asset.video ||
-      (rate === 1 &&
-        fps === outputFps &&
-        (!keys.length || (!first && length === this.settings.length)))
+      (!plate_clock &&
+        rate === 1 &&
+        this.clock.n === outputClock.n &&
+        this.clock.d === outputClock.d &&
+        (!this.timeline.keys.length || (!first && length === this.settings.length)))
     ) {
-      if (offset || first) spec.offset = offset + (this.asset.video ? first / fps : 0);
+      if (offset || first)
+        spec.offset = offset + (this.asset.video ? this.clock.seconds(first) : 0);
       if (keys.length && length === this.settings.length) spec.keys = keys;
+      if (plate_keys && length === this.settings.length) spec.plate_keys = plate_keys;
       return spec;
+    }
+    // Express an unkeyed retime with a rational clock when the last frame
+    // does not need clamping. This also handles long edits without baking.
+    if (
+      !plate_clock &&
+      !offset &&
+      !this.timeline.keys.length &&
+      Math.abs(rate) * (length - 1) <= last - first
+    ) {
+      const speed = Number.isInteger(rate) ? [rate, 1] : [Math.sign(rate), 1 / Math.abs(rate)];
+      return {
+        ...spec,
+        plate_clock: { first: rate < 0 ? last : first, speed, rate: [this.clock.n, this.clock.d] },
+      };
     }
     const times = Array.from({ length }, (_, i) =>
       this.frameTime(Math.max(first, Math.min(last, (rate < 0 ? last : first) + rate * i))),
     );
     const start = times.reduce((a, b) => Math.min(a, b));
-    const duration = length / outputFps;
     const result = [];
     for (let i = 0; i <= length; i++) {
       const t = times[Math.min(i, length - 1)] - start;
-      if (t >= duration - 1e-9)
-        throw Error(
-          "Source span exceeds the output duration. Use a slower speed or save the viewer project.",
-        );
       // An interior point protects frame boundaries against duration rounding.
-      const value = (t + Math.min(0.25 / plate_fps, (duration - t) * 0.5)) / duration;
+      const value = t + this.plateClock.seconds(0.25);
       if (result.length >= 2) {
         const [x, a] = result.at(-2),
           [y, b] = result.at(-1);
@@ -347,7 +428,7 @@ class PlateClip {
       if (result.length > 8192)
         throw Error("Split the plate before export. It exceeds 8,192 remap keys.");
     }
-    return { ...spec, offset: start, keys: result };
+    return { ...spec, offset: start, plate_keys: result };
   }
 }
 

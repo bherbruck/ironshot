@@ -317,14 +317,19 @@ class Soundtrack {
 
   // A track dissolves across its overlap. Separate tracks are additive.
   // Use half-open intervals for sample-accurate starts at any frame rate.
-  render(first, count, fps, length) {
+  render(first, count, frameRate, length) {
+    const clock = FrameRate.from(frameRate);
+    const fps = clock.fps;
     const out = new Float32Array(count * 2);
     const step = fps / SOUND_RATE;
     for (const row of this.rows)
       for (const [i, clip] of row.entries()) {
         const { asset, start, end, offset, gain_db, fade_in, fade_out, pan, keys } = clip;
-        const begin = Math.max(first, Math.ceil((start * SOUND_RATE) / fps));
-        const stop = Math.min(first + count, Math.ceil((Math.min(end, length) * SOUND_RATE) / fps));
+        const begin = Math.max(first, clock.ticks(start, SOUND_RATE, "ceil"));
+        const stop = Math.min(
+          first + count,
+          clock.ticks(Math.min(end, length), SOUND_RATE, "ceil"),
+        );
         if (stop <= begin) continue;
         const overlapIn = (row[i - 1]?.end ?? 0) - start;
         const overlapOut = end - (row[i + 1]?.start ?? end);
@@ -410,9 +415,12 @@ class SoundPreview {
       // the first click that unlocked the device's audio output.
       this.#start = ctx.currentTime + 0.025;
       this.#anchor = anchor;
-      const fps = timeline.fps * timeline.speed;
-      const period = Math.ceil((timeline.length * SOUND_RATE) / fps);
-      const first = Math.floor((timeline.seconds() * SOUND_RATE) / timeline.speed);
+      const clock = timeline.clock.scaled(timeline.speed);
+      const period = BigInt(timeline.length) * BigInt(SOUND_RATE) * BigInt(clock.d);
+      const first =
+        timeline.seconds() === timeline.seconds(timeline.frame)
+          ? clock.ticks(timeline.frame, SOUND_RATE, "ceil")
+          : Math.ceil((timeline.seconds() * SOUND_RATE) / timeline.speed);
       let written = 0;
       const schedule = () => {
         try {
@@ -425,9 +433,13 @@ class SoundPreview {
               right = buffer.getChannelData(1);
             let cursor = 0;
             while (cursor < count) {
-              const at = (first + written + cursor) % period;
-              const size = Math.min(period - at, count - cursor);
-              const pcm = track.render(at, size, fps, timeline.length);
+              // Rounding one loop's duration and repeating it would drift.
+              const sample = first + written + cursor;
+              const loop = Number((BigInt(sample) * BigInt(clock.n)) / period);
+              const at = sample - clock.ticks(loop * timeline.length, SOUND_RATE, "ceil");
+              const end = clock.ticks((loop + 1) * timeline.length, SOUND_RATE, "ceil");
+              const size = Math.min(end - sample, count - cursor);
+              const pcm = track.render(at, size, clock, timeline.length);
               for (let i = 0; i < size; i++) {
                 left[cursor + i] = pcm[2 * i];
                 right[cursor + i] = pcm[2 * i + 1];
@@ -618,7 +630,7 @@ class SoundEditor {
     const { frame, sequence, speed } = this.editor;
     const duration = copy
       ? copy.end - copy.start
-      : Math.ceil(asset.seconds * sequence.fps * Number(speed));
+      : sequence.clock.scaled(Number(speed)).framesForSamples(asset.frames, asset.rate);
     const end = Math.min(sequence.length, frame + duration);
     const track = this.track.rows.findIndex(
       (row) => !row.some((c) => c.start < end && c.end > frame),

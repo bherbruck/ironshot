@@ -4,7 +4,7 @@
 // See LTC-LICENSE.txt for the source, attribution and license terms.
 #[expect(clippy::approx_constant, reason = "preserve the original fitted coefficients")]
 #[rustfmt::skip]
-pub(super) static LTC: [[f32; 3]; 1024] = [
+pub(crate) static LTC: [[f32; 3]; 1024] = [
     [0.01415, 0.00060, 0.00001], [0.00000, 0.00000, 0.00000], [0.00000, 0.00000, 0.00000], [0.00000, 0.00000, 0.00000],
     [0.00000, 0.00000, 0.00000], [0.00000, 0.00000, 0.00000], [0.00000, 0.00000, 0.00000], [0.00000, 0.00000, 0.00000],
     [0.00000, 0.00000, 0.00000], [0.00000, 0.00000, 0.00000], [0.00000, 0.00000, 0.00000], [0.00000, 0.00000, 0.00000],

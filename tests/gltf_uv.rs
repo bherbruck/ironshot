@@ -714,3 +714,125 @@ fn a_variant_can_add_volume_to_a_different_uv_layout_and_reuse_an_atlas() {
         assert!(rgb(&restored.scene).abs_diff_eq(rgb(&selected.scene), 0.003));
     }
 }
+
+#[test]
+fn iridescence_follows_uv_override_and_rebakes_alongside_volume_masks() {
+    let texture = TextureMap::new(Texture::from_rgba8(16, 16, image(0).into_raw()).unwrap());
+    for (uv, vertices, tolerance) in [(ROTATED, 4, 1e-5), (INDEPENDENT, 6, 0.004)] {
+        let mut doc = thickness_model(uv);
+        doc["extensionsUsed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("KHR_materials_iridescence"));
+        doc["extensionsRequired"] = doc["extensionsUsed"].clone();
+        doc["materials"][0]["extensions"]["KHR_materials_iridescence"] = json!({
+            "iridescenceFactor":0.7, "iridescenceIor":1.8,
+            "iridescenceThicknessMinimum":600., "iridescenceThicknessMaximum":200.,
+            "iridescenceTexture":{"index":0,"texCoord":1,"extensions":{
+                "KHR_texture_transform":{"texCoord":0,"scale":[0.5,0.5],"offset":[0.05,0.15]}
+            }},
+            "iridescenceThicknessTexture":{"index":0,"texCoord":1}
+        });
+        let scene = load(&doc).unwrap();
+        let copy = export::glb(&scene).unwrap();
+        let restored = import::gltf_scene(&copy).unwrap();
+        for asset in [&scene, &restored] {
+            let part = &asset.instances[0];
+            assert_eq!(part.mesh.positions().len(), vertices);
+            let maps = part.textures.as_ref().unwrap();
+            assert!(maps.thickness_texture().is_some());
+            assert!(maps.transmission_texture().is_some());
+            assert!(maps.iridescence_texture().is_some());
+            assert!(maps.iridescence_thickness_texture().is_some());
+            for (face, ids) in [(0, [0, 1, 2]), (1, [0, 2, 3])] {
+                let sample = |stream: [[f32; 2]; 4]| {
+                    let [a, b, c] = ids.map(|i| Vec2::from_array(stream[i]));
+                    (a + b + c) / 3.
+                };
+                let red = texture
+                    .sample_data(sample(PRIMARY) * 0.5 + Vec2::new(0.05, 0.15))
+                    .x;
+                let green = texture.sample_data(sample(uv)).y;
+                let film = part
+                    .surface(face, Vec3::splat(1. / 3.), Vec3::Z)
+                    .0
+                    .iridescence
+                    .unwrap();
+                assert!((film.factor - 0.7 * red).abs() < tolerance);
+                assert!((film.maximum_nm - (600. - 400. * green)).abs() < tolerance * 400.);
+            }
+        }
+        doc["materials"][0]["extensions"]["KHR_materials_iridescence"]["iridescenceThicknessTexture"]
+            ["texCoord"] = json!(2);
+        assert!(matches!(load(&doc), Err(ImportError::MissingUv(2))));
+    }
+}
+
+#[test]
+fn film_only_sampler_avoids_spurious_glb_transmission() {
+    let mut doc = model(ROTATED);
+    doc["extensionsUsed"] = json!(["KHR_materials_iridescence"]);
+    doc["materials"][0] = json!({"extensions":{"KHR_materials_iridescence":{
+        "iridescenceFactor":1., "iridescenceTexture":{"index":0}
+    }}});
+    let scene = load(&doc).unwrap();
+    let copy = export::glb(&scene).unwrap();
+    let gltf = gltf::Gltf::from_slice(&copy).unwrap();
+    assert_eq!(gltf.images().len(), 1);
+    let material = gltf.materials().next().unwrap();
+    assert!(material.transmission().is_none() && material.volume().is_none());
+    let asset = import::gltf_scene(&copy).unwrap();
+    let part = &asset.instances[0];
+    let maps = part.textures.as_ref().unwrap();
+    assert!(maps.transmission_texture().is_none());
+    assert!(maps.iridescence_texture().is_some());
+    assert!(maps.iridescence_thickness_texture().is_none());
+    let film = part
+        .surface(0, Vec3::splat(1. / 3.), Vec3::Z)
+        .0
+        .iridescence
+        .unwrap();
+    assert_eq!(film.maximum_nm, 400.);
+    assert!(film.factor > 0. && film.factor < 1.);
+}
+
+#[test]
+fn cryptomatte_keeps_distinct_film_samplers_and_factors_apart() {
+    use ironshot::{shading::Iridescence, texture::TextureSet, trace::passes::MaterialIds};
+
+    let mut doc = model(ROTATED);
+    doc["materials"][0] = json!({"pbrMetallicRoughness":{"metallicFactor":1.}});
+    let mut scene = load(&doc).unwrap();
+    let film = Iridescence {
+        factor: 1.,
+        ..Default::default()
+    };
+    let red = TextureMap::new(Texture::from_rgba8(16, 16, image(0).into_raw()).unwrap());
+    let mut shifted = red.clone();
+    shifted.transform = Affine2::from_translation(Vec2::splat(0.25));
+    for part in &mut scene.instances {
+        part.material.iridescence = Some(film);
+        part.textures = Some(
+            TextureSet::default()
+                .with_iridescence_textures(Some(red.clone()), None)
+                .into(),
+        );
+    }
+    let [a, b] = [scene.instances[0].id, scene.instances[1].id];
+    let ids = MaterialIds::from_scene(&scene);
+    assert_eq!(ids.get(a), ids.get(b));
+    scene.instances[1]
+        .material
+        .iridescence
+        .as_mut()
+        .unwrap()
+        .factor = 0.5;
+    let ids = MaterialIds::from_scene(&scene);
+    assert_ne!(ids.get(a), ids.get(b));
+    scene.instances[1].material.iridescence = Some(film);
+    let maps = TextureSet::default().with_iridescence_textures(Some(shifted), None);
+    scene.instances[1].textures = Some(maps.clone().into());
+    let ids = MaterialIds::from_scene(&scene);
+    assert_ne!(ids.get(a), ids.get(b));
+    assert!(maps.with_iridescence_textures(None, None).is_empty());
+}

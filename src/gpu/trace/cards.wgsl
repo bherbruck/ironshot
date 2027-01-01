@@ -51,7 +51,8 @@ struct Surface {
 
 fn light_transfer(s:Surface,m:Material,b:Lobe,l:vec3f,t:f32,pdf:f32,skip:u32)->vec3f {
     // @grid if s.triangle==MISS {return grid_transfer(s,l,t,pdf,skip);}
-    // @fiber if m.medium.x<0. {return fiber_transfer(s,l,t,pdf,skip);}
+    // @openpbr if m.medium.x==-2. {return layered_transfer(s,l,t,pdf,skip);}
+    // @fiber if m.medium.x==-1. {return fiber_transfer(s,l,t,pdf,skip);}
     let local=transpose(b.basis)*l;
     let front=dot(s.geo,l);
     var e:Evaluation;

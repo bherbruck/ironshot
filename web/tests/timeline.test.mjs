@@ -367,6 +367,40 @@ test("still dimensions preserve the viewport aspect within the eight megapixel b
   assert.deepEqual([...size(600, 800, 1920)], [1440, 1920]);
 });
 
+test("NTSC playback and scaled output stay on the same rational clock", () => {
+  const { FrameRate, animationPlan } = runInNewContext(source + "\n({FrameRate,animationPlan})");
+  for (const [alias, n] of [
+    ["23.976", 24000],
+    ["29.97", 30000],
+    ["47.952", 48000],
+    ["59.94", 60000],
+    ["119.88", 120000],
+  ]) {
+    const clock = FrameRate.parse(alias);
+    assert.equal(clock.toString(), n + "/1001");
+    assert.equal(clock.seconds(n), 1001);
+    assert.equal(clock.ticks(n, 48000), 48048000);
+    assert.equal(clock.framesForSamples(48048000, 48000), n);
+    assert.equal(new Timeline(n, n / 1001).clock.toString(), clock.toString());
+    assert.equal(new Timeline(n, Number(alias)).clock.toString(), clock.toString());
+    const t = new Timeline(n, [n, 1001]);
+    t.play(200);
+    t.tick(200 + clock.seconds(n - 1) * 1000);
+    assert.equal(t.frame, n - 1);
+    t.tick(200 + 1001000);
+    assert.equal(t.frame, 0);
+    assert.equal(animationPlan(t, 1, true).clock.toString(), n + "/1001");
+    if (n > 50000) assert.throws(() => animationPlan(t, 1), /50 fps/);
+    t.setSpeed(0.5, 200 + 1001000);
+    assert.equal(animationPlan(t, 2).clock.toString(), n / 4 + "/1001");
+  }
+  assert.equal(FrameRate.parse("60 / 2").toString(), "30");
+  assert.equal(FrameRate.parse("12.5").toString(), "25/2");
+  for (const text of ["0", "-2", "14/-2", "x", "", "24/0", "1/2", "241", "Infinity"]) {
+    assert.throws(() => FrameRate.parse(text));
+  }
+});
+
 test("movie and GIF plans sample the full loop at every playback speed", () => {
   const plan = runInNewContext(source + "\nanimationPlan");
   const timeline = new Timeline(96, 24);

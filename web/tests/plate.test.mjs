@@ -163,7 +163,7 @@ test("the decode budget counts overlapping samples but permits sequential shots"
 });
 
 test("native timing retains sampled frames after trims and reverse at alternate rates", () => {
-  for (const rate of [1, -1, 0.5, -0.5, 0.25, -0.25]) {
+  for (const rate of [1, -1, 0.5, -0.5, 0.25, -0.25, 2, -2, 4, -4]) {
     const original = new ShotSequence([
       {
         ...shot,
@@ -185,8 +185,94 @@ test("native timing retains sampled frames after trims and reverse at alternate 
     ]);
     assert.deepEqual(sample(original), sample(reimport));
   }
-  const fast = new ShotSequence([{ ...shot, rate: 2, plate: new PlateClip(video, base) }]);
-  assert.throws(() => FilmProject.write(fast), /Source span/);
+});
+
+test("independent NTSC sequence and plate clocks survive a fast reverse trim", () => {
+  const rate = [30000, 1001],
+    plate_rate = [24000, 1001];
+  const plate = new PlateClip(video, { rate, plate_rate, length: 120 });
+  assert.equal(plate.frameTime(29), (23 * 1001) / 24000);
+  assert.equal(plate.frameTime(30), 1.001);
+  assert.throws(
+    () => new PlateClip(video, { rate, plate_rate, plate_fps: 24, length: 120 }),
+    /either/,
+  );
+  const seq = new ShotSequence([{ ...shot, first: 2, last: 117, rate: -2, plate }], rate);
+  const out = JSON.parse(new TextDecoder().decode(FilmProject.write(seq, 2).bytes));
+  const spec = out.tracks[0][0];
+  assert.deepEqual(out.rate, [60000, 1001]);
+  assert.deepEqual(spec.plate_rate, plate_rate);
+  assert.deepEqual(spec.plate_clock, { first: 117, speed: [-2, 1], rate });
+  const saved = new PlateClip(video, { ...spec, rate: out.rate, length: spec.end });
+  const restored = new ShotSequence([{ ...shot, last: spec.end - 1, plate: saved }], out.rate);
+  assert.deepEqual(sample(restored), sample(seq));
+  const clock = { first: 30, speed: [-1, 2], rate };
+  assert.equal(
+    new PlateClip(video, { rate, plate_rate, length: 60, plate_clock: clock }).frameTime(10),
+    (20 * 1001) / 24000,
+  );
+  assert.throws(() => new PlateClip(video, { rate, length: 62, plate_clock: clock }), /reverse/);
+  assert.throws(
+    () => new PlateClip(video, { rate, length: 2, plate_clock: { ...clock, speed: [1, 0] } }),
+    /signed/,
+  );
+});
+
+test("v4 retains independent plate rates, signed clocks and source seconds", async () => {
+  const a = {
+    plate: "test.png",
+    start: 0,
+    end: 20,
+    plate_rate: [24000, 1001],
+    plate_clock: { first: 40, speed: [-3, 2], rate: [30000, 1001] },
+  };
+  const b = {
+    plate: "test.png",
+    start: 20,
+    end: 35,
+    plate_fps: 25,
+    offset: 0.25,
+    plate_keys: [
+      [0, 0],
+      [5, 1],
+      [15, 0],
+    ],
+  };
+  const read = (shots) =>
+    FilmProject.read(
+      [
+        {
+          name: "edit.json",
+          size: 200,
+          text: async () => JSON.stringify({ rate: [60000, 1001], tracks: [shots] }),
+        },
+        { name: "test.png", size: still.bytes.length, arrayBuffer: async () => still.bytes },
+      ],
+      output,
+    );
+  const edit = await read([a, b]);
+  const saved = await ViewerProject.unpack(
+    ViewerProject.packSequence(edit, edit.sequence, edit.edit),
+  );
+  const doc = JSON.parse(new TextDecoder().decode(FilmProject.write(saved.sequence).bytes));
+  assert.deepEqual(doc.rate, [60000, 1001]);
+  assert.deepEqual(doc.tracks[0][0].plate_clock, a.plate_clock);
+  assert.deepEqual(doc.tracks[0][0].plate_rate, a.plate_rate);
+  assert.deepEqual(doc.tracks[0][1].plate_keys, b.plate_keys);
+  assert.equal(doc.tracks[0][1].offset, 0.25);
+  await assert.rejects(read([{ ...a, offset: 0 }]), /replaces/);
+  await assert.rejects(
+    read([
+      {
+        ...b,
+        keys: [
+          [0, 0],
+          [15, 1],
+        ],
+      },
+    ]),
+    /either/,
+  );
 });
 
 test("mixed native and v4 portable projects deduplicate media and preserve placement", async () => {

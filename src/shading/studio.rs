@@ -33,7 +33,8 @@ impl Studio {
 
     pub(super) fn reflection(self, mat: &Material, n: Vec3, view: Vec3) -> Vec3 {
         let dir = (-view).reflect(n);
-        let edge = (1.0 - n.dot(view).clamp(0.0, 1.0)).powi(5);
+        let cosine = n.dot(view).clamp(0.0, 1.0);
+        let edge = (1.0 - cosine).powi(5);
         let f = mat.f0().lerp(Vec3::ONE, edge * (1.0 - mat.roughness));
         let diffuse = mat.albedo
             * (1. - super::dielectric(mat.base_ior))
@@ -41,6 +42,7 @@ impl Studio {
             * (1.0 - mat.metallic)
             * 0.48
             * self.intensity;
+        let (f, diffuse) = mat.film_response(cosine, f, diffuse, 0.48 * self.intensity);
         let mut color = diffuse + f * self.sample(dir, mat.alpha());
         if mat.clearcoat > 0.0 {
             let w = mat.clearcoat * (edge + super::dielectric(mat.coat_ior) * (1.0 - edge));

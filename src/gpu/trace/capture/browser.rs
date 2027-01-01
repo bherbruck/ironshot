@@ -41,7 +41,7 @@ impl GpuPathTracer {
             queue: self.queue.clone(),
             adapter_name: None,
             pipelines: self.pipelines.clone(),
-            fibers: self.fibers.clone(),
+            bindings: self.bindings.clone(),
             volumes: self.volumes.clone(),
             image: None,
             world: None,

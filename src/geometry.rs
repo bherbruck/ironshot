@@ -36,7 +36,7 @@ pub use extrusion::{
 };
 pub use inspection::{
     InspectionExamples, InspectionOptions, Intersection, IntersectionKind, MeshInspection,
-    ShellInfo, inspect_mesh,
+    ShellInfo, WallInspection, WallOptions, WallSample, inspect_mesh, inspect_mesh_with_walls,
 };
 pub use polygon::{Contour, Profile};
 pub use refine::{Displacement, displace, displace_height, subdivide_loop};

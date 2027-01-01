@@ -56,6 +56,55 @@ test("WebM seek entries point to keyframe clusters and preserve exact VP8 packet
   }
 });
 
+test("NTSC WebCodecs timestamps, cue spacing and muxed duration use absolute boundaries", async () => {
+  const timeline = readFileSync(new URL("../timeline.js", import.meta.url), "utf8");
+  let index = 0;
+  class VideoFrame {
+    constructor(canvas, timing) {
+      const at = (i) => Math.round((i * 1001000) / 30);
+      assert.equal(timing.timestamp, at(index));
+      assert.equal(timing.duration, at(index + 1) - at(index));
+      this.timestamp = timing.timestamp;
+    }
+    close() {}
+  }
+  class VideoEncoder {
+    constructor({ output }) {
+      this.output = output;
+    }
+    configure(config) {
+      assert.equal(config.framerate, 30000 / 1001);
+    }
+    encode(frame, { keyFrame }) {
+      assert.equal(keyFrame, index % 60 === 0);
+      this.output({
+        type: keyFrame ? "key" : "delta",
+        timestamp: frame.timestamp,
+        byteLength: 1,
+        copyTo() {},
+      });
+      index++;
+    }
+    async flush() {}
+    close() {}
+  }
+  const { FrameRate, WebMovie } = runInNewContext(
+    source + "\n" + timeline + "\n({FrameRate,WebMovie})",
+    { VideoEncoder, VideoFrame, Blob },
+  );
+  const movie = new WebMovie(320, 180, new FrameRate(30000, 1001));
+  for (let i = 0; i < 300; i++) movie.push({}, i);
+  const blob = await movie.finish(300);
+  movie.free();
+  const [, segment] = elements(Buffer.from(await blob.arrayBuffer()));
+  const [info, tracks, cues, ...clusters] = elements(segment.data);
+  assert.equal(elements(info.data)[1].data.readDoubleBE(), 10010000);
+  const duration = elements(elements(tracks.data)[0].data).find((e) => e.id === 0x23e383).data;
+  assert.equal(duration.readUIntBE(0, duration.length), 33366667);
+  assert.equal(elements(cues.data).length, 5);
+  assert.equal(clusters.length, 300);
+});
+
 test("Opus clusters interleave with video, account for pre-skip and trim the last packet", async () => {
   const mux = runInNewContext(source + "\nwebm", { Blob });
   const header = Buffer.from([

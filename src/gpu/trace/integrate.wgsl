@@ -226,7 +226,19 @@ fn trace_band(start: Ray, first: Hit, band:u32) -> BandResult {
             } else {
                 ray=Ray(origin,normalize(event.direction));
             }
-        // @fiber } else if m.medium.x<0. {
+        // @openpbr } else if m.medium.x==-2. {
+        // @openpbr     openpbr_prepare(obj.maps.w+2u,m,n,v);
+        // @openpbr     // @capture if depth==0u {aov_family=0u;}
+        // @openpbr     let surface=Surface(origin,origin,geo,false,extinction,hit.index);
+        // @openpbr     result+=weight*direct(surface,m,Lobe());
+        // @openpbr     let event=layered_scatter();
+        // @openpbr     if event.pdf<=0. || dot(event.direction,geo)<=0. {break;}
+        // @openpbr     pdf=event.pdf;
+        // @openpbr     min_pdf=min(min_pdf,pdf);
+        // @openpbr     weight*=event.weight;
+        // @openpbr     ray=Ray(origin,event.direction);
+        // @openpbr     opaque_bounces++;
+        // @fiber } else if m.medium.x==-1. {
         // @fiber     let surface=Surface(p,p,geo,false,extinction,hit.index);
         // @fiber     fiber_prepare(tri,hit,v,geo,bias,entering);
         // @fiber     result+=weight*direct(surface,m,Lobe());

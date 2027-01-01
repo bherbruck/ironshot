@@ -18,10 +18,18 @@ pub(super) struct Prepared {
     pub markers: BTreeMap<String, u32>,
 }
 pub(super) fn prepare(path: &Path, overrides: &[String]) -> Result<Prepared> {
+    prepare_inner(path, overrides, false)
+}
+fn prepare_inner(path: &Path, overrides: &[String], child: bool) -> Result<Prepared> {
     let mut film = super::batch::project(path, overrides)?;
     let imported = ["version", "clips", "media"]
         .iter()
         .any(|&key| film.get(key).is_some());
+    ensure!(
+        !child || imported,
+        "linked composition must be a Bloodshot v1 project"
+    );
+    ensure!(film.get("bin").is_none(), "unexpected bin field");
     let object = film.as_object_mut().context("expected a project object")?;
     let shutter = match (
         object.remove("shutter_deg"),
@@ -49,7 +57,7 @@ pub(super) fn prepare(path: &Path, overrides: &[String]) -> Result<Prepared> {
     if imported {
         let doc: Document =
             serde_json::from_value(film).context("unsupported or invalid Bloodshot v1 project")?;
-        film = doc.compile(path, size.context("missing size")?)?;
+        film = doc.compile(path, size.context("missing size")?, child)?;
     }
     let markers = film
         .as_object_mut()
@@ -128,6 +136,9 @@ struct Clip {
     rect: Option<[i32; 4]>,
     fit: Option<String>,
     blend: Option<String>,
+    transform: Option<Value>,
+    curve_handles: Option<[u32; 2]>,
+    fit_align: Option<Value>,
     #[serde(default)]
     effects: Vec<Value>,
 }
@@ -140,13 +151,13 @@ struct Anchor {
     offset: i32,
 }
 impl Document {
-    fn compile(mut self, path: &Path, size: [u32; 2]) -> Result<Value> {
+    fn compile(mut self, path: &Path, size: [u32; 2], child: bool) -> Result<Value> {
         ensure!(self.version == 1, "expected Bloodshot version 1");
         ensure!(
             size.iter().all(|x| (16..=7680).contains(x) && x % 2 == 0),
             "expected even dimensions in 16..7680"
         );
-        ensure!(!self.clips.is_empty(), "project has no clips");
+        ensure!(!child || !self.clips.is_empty(), "empty child composition");
         ensure!(
             self.groups.is_empty() && self.events.is_empty(),
             "groups and events are unsupported"
@@ -154,9 +165,38 @@ impl Document {
         let fps = rate(&self.rate)?;
         let base = path.parent().unwrap_or(Path::new("."));
         let mut sources = BTreeMap::new();
+        let mut compositions = BTreeMap::new();
+        let mut pixels = 0u64;
+        let by_picture: BTreeSet<_> = self
+            .clips
+            .iter()
+            .filter(|c| c.clock.as_deref() == Some("pictures"))
+            .map(|c| c.src.as_str())
+            .collect();
         for (name, spec) in self.media {
             identifier(&name)?;
-            let asset = media::Asset::read(spec, base).with_context(|| format!("media.{name}"))?;
+            let mut asset = if spec["type"] == "comp" {
+                ensure!(!child, "only one level of child compositions is supported");
+                let (film, source, area) = media::composition(&name, spec, base)
+                    .with_context(|| format!("media.{name}"))?;
+                pixels += area;
+                ensure!(
+                    compositions.len() < 4 && pixels <= 3840 * 2160,
+                    "composition canvas budget exceeded"
+                );
+                compositions.insert(name.clone(), film);
+                source
+            } else {
+                media::Asset::read(spec, base).with_context(|| format!("media.{name}"))?
+            };
+            if by_picture.contains(name.as_str()) && asset.animated && asset.sequence.is_none() {
+                let file = asset
+                    .visual
+                    .as_ref()
+                    .and_then(|v| v["plate"].as_str())
+                    .context("missing movie")?;
+                asset.pictures = Some(media::pictures(&base.join(file))?);
+            }
             sources.insert(name, asset);
         }
         self.clips.sort_by_key(|c| (c.track, c.at));
@@ -234,9 +274,14 @@ impl Document {
                 json!({"solid":[0,0,0,0],"start":picture_end,"end":length,"fit":"stretch"}),
             ]);
         }
-        Ok(
-            json!({"rate":[fps.numerator(),fps.denominator()],"tracks":tracks,"sound":sound.into_values().collect::<Vec<_>>(),"tone_map":"clip","markers":markers}),
-        )
+        let mut film = json!({"rate":[fps.numerator(),fps.denominator()],"tracks":tracks,"sound":sound.into_values().collect::<Vec<_>>(),"tone_map":"clip","markers":markers,"frame_locked":true});
+        if self.clips.is_empty() {
+            film["bin"] = json!(sources.keys().collect::<Vec<_>>());
+        }
+        if !compositions.is_empty() {
+            film["compositions"] = json!(compositions);
+        }
+        Ok(film)
     }
 }
 impl Clip {
@@ -254,6 +299,11 @@ impl Clip {
             .transpose()?
             .unwrap_or((1, 1));
         let speed = n as f64 / f64::from(d);
+        ensure!(
+            self.curve_handles
+                .is_none_or(|handles| handles.iter().all(|&v| v <= 1_000_000)),
+            "invalid curve handles"
+        );
         let audio = self.audio.unwrap_or(true) && asset.audio.is_some();
         let video = self.video.unwrap_or(true) && asset.visual.is_some();
         ensure!(audio || video, "clip has no enabled streams");
@@ -263,8 +313,12 @@ impl Clip {
         );
         ensure!(speed.abs() <= 64., "speed outside supported range");
         ensure!(
-            self.effects.is_empty() && self.blend.as_deref().unwrap_or("normal") == "normal",
-            "effects and non-normal blending are unsupported"
+            video
+                || (self.effects.is_empty()
+                    && self.transform.is_none()
+                    && self.fit_align.is_none()
+                    && self.blend.is_none()),
+            "picture controls require video"
         );
         ensure!(
             self.opacity.is_none_or(|x| (0.0..=1.).contains(&x))
@@ -274,21 +328,41 @@ impl Clip {
         let clock = match self.clock.as_deref().unwrap_or("time") {
             "time" => fps,
             "pictures" => {
-                ensure!(speed == 1., "picture clock requires speed 1");
-                asset
-                    .sequence
-                    .context("picture clock requires a sequence")?
-                    .0
+                ensure!(
+                    speed == 1.
+                        && !asset
+                            .visual
+                            .as_ref()
+                            .is_some_and(|v| v.get("composition").is_some()),
+                    "picture clock requires a movie or sequence at speed 1"
+                );
+                if let Some(times) = &asset.pictures {
+                    ensure!(
+                        u64::from(self.first) + u64::from(self.duration) < times.len() as u64,
+                        "clip exceeds movie pictures"
+                    );
+                    fps
+                } else {
+                    asset
+                        .sequence
+                        .context("picture clock requires a movie or sequence")?
+                        .0
+                }
             }
             _ => bail!("unknown clock"),
         };
         let source = |i: u32| (f64::from(self.first) + f64::from(i) * speed) / clock.as_f64();
-        let last = source(self.duration - 1);
-        ensure!(last >= 0., "reverse exceeds source start");
+        let mapping = crate::plate::Clock {
+            pictures: self.clock.as_deref() == Some("pictures") && asset.pictures.is_some(),
+            first: self.first,
+            speed: (n, d),
+            rate: [clock.numerator(), clock.denominator()],
+        };
+        let last = mapping.time(self.duration - 1)?;
         if let Some((seq, count)) = asset.sequence {
             ensure!(
-                source(0).max(last) * seq.as_f64() + 1e-9 < count as f64,
-                "clip exceeds sequence"
+                seq.frame_at(mapping.time(0)?.max(last)) < count as u64,
+                "clip exceeds sequence or composition"
             );
         }
         let common =
@@ -301,6 +375,19 @@ impl Clip {
                 .unwrap()
                 .extend(asset.visual.as_ref().unwrap().as_object().unwrap().clone());
             picture["opacity"] = json!(self.opacity.unwrap_or(1.));
+            if let Some(mode) = &self.blend {
+                picture["blend"] = json!(mode.parse::<ironshot::edit::BlendMode>()?.to_string());
+            }
+            if let Some(transform) = &self.transform {
+                picture["transform"] = transform.clone();
+            }
+            if let Some(align) = &self.fit_align {
+                picture["fit_align"] = align.clone();
+            }
+            if !self.effects.is_empty() {
+                picture["effects"] = json!(self.effects);
+            }
+            picture["plate_canvas"] = json!([width, height]);
             let fit = self.fit.as_deref().unwrap_or("contain");
             ensure!(
                 matches!(fit, "contain" | "cover" | "stretch"),
@@ -328,14 +415,7 @@ impl Clip {
                 ]);
             }
             if asset.animated {
-                let mut keys = vec![(0, source(0))];
-                // Stop on the last displayed picture if the exclusive endpoint
-                // would cross the beginning of the source.
-                if source(self.duration) < 0. && self.duration > 1 {
-                    keys.push((self.duration - 1, last));
-                }
-                keys.push((self.duration, source(self.duration).max(0.)));
-                picture["plate_keys"] = json!(keys);
+                picture["plate_clock"] = json!(mapping);
             }
             image = Some(picture);
         }
@@ -343,7 +423,15 @@ impl Clip {
             let mut s = common;
             s["input"] = json!(asset.audio);
             s["gain_db"] = json!(self.gain_db);
-            s["keys"] = json!([[0, source(0)], [self.duration, source(self.duration)]]);
+            s["keys"] = if let Some(times) = asset.pictures.as_ref().filter(|_| mapping.pictures) {
+                json!(
+                    (0..=self.duration)
+                        .map(|i| (i, times[self.first as usize + i as usize]))
+                        .collect::<Vec<_>>()
+                )
+            } else {
+                json!([[0, source(0)], [self.duration, source(self.duration)]])
+            };
             s
         });
         Ok((image, strip))

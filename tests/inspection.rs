@@ -347,3 +347,186 @@ fn tolerant_weld_does_not_expand_through_chains() {
         .is_err()
     );
 }
+
+mod walls {
+    use super::*;
+    use ironshot::geometry::{WallInspection, WallOptions, inspect_mesh_with_walls, sphere};
+    use ironshot::glam::{DVec3, Quat};
+
+    fn measure(m: &Mesh, min_wall: f64) -> WallInspection {
+        let (r, w) =
+            inspect_mesh_with_walls(m, InspectionOptions::default(), WallOptions::new(min_wall))
+                .unwrap();
+        assert!(r.is_printable(), "{r:?}");
+        let w = w.unwrap();
+        assert_eq!(w.unresolved_samples, 0, "{w:?}");
+        w
+    }
+
+    #[test]
+    fn planar_faces_measure_full_thickness_and_keep_diagnostic_indices() {
+        let plate = cuboid(vec3(3., 4., 1.)).unwrap();
+        let exact = measure(&plate, 1.);
+        assert!(exact.passes());
+        assert_eq!(exact.samples, 48);
+        assert_eq!(exact.minimum.unwrap().thickness, 1.);
+        let options = InspectionOptions {
+            max_examples: 2,
+            ..Default::default()
+        };
+        let walls = WallOptions {
+            max_spacing: Some(1.),
+            ..WallOptions::new(1.25)
+        };
+        let (r, w) = inspect_mesh_with_walls(&plate, options, walls).unwrap();
+        let w = w.unwrap();
+        assert!(r.is_printable());
+        assert!(!w.passes());
+        // Longest edges 5, sqrt(10), sqrt(17). Four triangles per direction.
+        assert_eq!(w.samples, 4 * (25 + 16 + 25));
+        assert_eq!((w.thin_samples, w.thin_triangles), (100, 4));
+        assert_eq!(w.thin_area_estimate, 24.);
+        assert_eq!(w.examples.len(), 2);
+        for s in w.examples {
+            let p = DVec3::from_array(s.point);
+            let q = DVec3::from_array(s.opposite_point);
+            assert_eq!(p.distance(q), 1.);
+            assert_eq!(p.z, -q.z);
+            for (face, point) in [(s.triangle, p), (s.opposite_triangle, q)] {
+                for index in plate.indices()[face] {
+                    assert_eq!(plate.positions()[index as usize].z as f64, point.z);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn probes_stop_at_cavities_and_ignore_air_gaps_between_solids() {
+        let hollow = join(&[
+            (cube(10.), Vec3::ZERO, false),
+            (cube(8.), Vec3::X * 0.75, true),
+        ]);
+        let w = measure(&hollow, 0.5);
+        assert_eq!(w.minimum.unwrap().thickness, 0.25);
+        assert_eq!((w.thin_samples, w.thin_triangles), (16, 4));
+        for s in w.examples {
+            assert_ne!(s.triangle / 12, s.opposite_triangle / 12);
+            assert_eq!(s.thickness, 0.25);
+        }
+        let gapped = join(&[
+            (cube(1.), Vec3::ZERO, false),
+            (cube(1.), Vec3::X * 1.001, false),
+        ]);
+        let w = measure(&gapped, 0.99);
+        assert!(w.passes());
+        assert!((w.minimum.unwrap().thickness - 1.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn oblique_and_extreme_scale_chords_do_not_need_a_ray_bias() {
+        let rot = Quat::from_rotation_x(0.67) * Quat::from_rotation_z(-0.23);
+        for extent in [1e-24, 1., 1e24] {
+            let plate = cuboid(vec3(5., 2., 0.125) * extent).unwrap();
+            let points = plate
+                .positions()
+                .iter()
+                .map(|&p| rot * p + extent * Vec3::splat(2.))
+                .collect();
+            let rotated = Mesh::new(points, plate.indices().to_vec()).unwrap();
+            let w = measure(&rotated, f64::from(extent) * 0.2);
+            assert!((w.minimum.unwrap().thickness / f64::from(extent) - 0.125).abs() < 1e-6);
+            assert_eq!(w.thin_samples, 16);
+        }
+        let translated = join(&[(
+            cuboid(vec3(256., 64., 16.)).unwrap(),
+            Vec3::splat(1e8),
+            false,
+        )]);
+        assert_eq!(measure(&translated, 17.).minimum.unwrap().thickness, 16.);
+        let foil = cuboid(vec3(1., 2., 1e-30)).unwrap();
+        assert_eq!(
+            measure(&foil, 1e-29).minimum.unwrap().thickness,
+            f64::from(1e-30f32)
+        );
+    }
+
+    #[test]
+    fn stacked_parts_prune_farther_shells_for_rays_in_both_directions() {
+        let parts = (0..256)
+            .map(|i| (cube(1.), Vec3::Z * (i as f32 * 2.), false))
+            .collect::<Vec<_>>();
+        let w = measure(&join(&parts), 1.);
+        assert!(w.passes());
+        assert_eq!(w.samples, 256 * 48);
+        assert!(w.ray_checks < w.samples * 8, "{w:?}");
+    }
+
+    #[test]
+    fn wall_probes_follow_welded_geometry_across_a_split_seam() {
+        let source = cuboid(vec3(3., 4., 1.)).unwrap();
+        let mut points = source.positions().to_vec();
+        let mut faces = source.indices().to_vec();
+        let index = faces[0][0] as usize;
+        faces[0][0] = points.len() as u32;
+        points.push(points[index] + Vec3::Z * 0.01);
+        let cracked = Mesh::new(points, faces).unwrap();
+        let criteria = WallOptions::new(1.);
+        let (_, skipped) = inspect_mesh_with_walls(&cracked, Default::default(), criteria).unwrap();
+        assert!(skipped.is_none());
+        let settings = InspectionOptions {
+            weld_tolerance: 0.02,
+            ..Default::default()
+        };
+        let (_, walls) = inspect_mesh_with_walls(&cracked, settings, criteria).unwrap();
+        let w = walls.unwrap();
+        assert!(w.passes());
+        assert_eq!(w.minimum.unwrap().thickness, 1.);
+    }
+
+    #[test]
+    fn tessellated_sphere_approaches_diameter_and_prunes_the_search() {
+        let s = sphere(2., 64, 32).unwrap();
+        let w = measure(&s, 3.97);
+        assert!(w.passes(), "{w:?}");
+        assert!(w.minimum.unwrap().thickness < 4.);
+        assert!(w.ray_checks < 50 * w.samples);
+    }
+
+    #[test]
+    fn invalid_surfaces_skip_sampling_and_exhausted_budgets_fail() {
+        let open = Mesh::new(vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![[0, 1, 2]]).unwrap();
+        let opts = WallOptions::new(0.1);
+        let (r, w) = inspect_mesh_with_walls(&open, Default::default(), opts).unwrap();
+        assert_eq!(r.boundary_edges, 3);
+        assert!(w.is_none());
+        let solid = cube(1.);
+        for bad in [
+            WallOptions::new(0.),
+            WallOptions::new(f64::NAN),
+            WallOptions {
+                max_spacing: Some(-1.),
+                ..opts
+            },
+            WallOptions {
+                max_spacing: Some(f64::MIN_POSITIVE),
+                ..opts
+            },
+            WallOptions {
+                max_samples: 47,
+                ..opts
+            },
+        ] {
+            assert!(inspect_mesh_with_walls(&solid, Default::default(), bad).is_err());
+        }
+        let budget = InspectionOptions {
+            max_pair_checks: inspect(&solid).pair_checks,
+            ..Default::default()
+        };
+        let dense = WallOptions {
+            max_spacing: Some(0.25),
+            ..opts
+        };
+        let err = inspect_mesh_with_walls(&solid, budget, dense).unwrap_err();
+        assert!(err.to_string().contains("wall ray"), "{err}");
+    }
+}

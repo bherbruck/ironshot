@@ -66,6 +66,17 @@ test("PCM formats preserve sign, respect view offsets and reject malformed audio
   assert.throws(() => new WaveAsset("f.wav", { length: (32 << 20) + 1 }), /32 MiB/);
 });
 
+test("NTSC trims start at the first 48 kHz sample on or after the boundary", () => {
+  const track = new Soundtrack([{ asset, start: 1, end: 5 }]);
+  const rate = [30000, 1001];
+  const mix = track.render(0, 8010, rate, 6);
+  assert.equal(mix[1601 * 2], 0);
+  assert.equal(mix[1602 * 2], 0.25);
+  assert.equal(mix[8007 * 2], 0.25);
+  assert.equal(mix[8008 * 2], 0);
+  assert.deepEqual(track.render(1550, 6460, rate, 6), mix.slice(1550 * 2));
+});
+
 test("sample-exact trims, gain, gaps and seeks are independent of render block size", () => {
   const track = new Soundtrack([
     {

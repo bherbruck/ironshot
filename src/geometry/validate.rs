@@ -4,9 +4,9 @@ use glam::DVec3;
 
 /// Check that a mesh is closed, consistently wound and free of triangle
 /// intersections. Vertices on UV and normal seams are welded by exact
-/// position. Separate shells may coexist, but may not touch. Callers are
-/// responsible for material containment, global orientation and minimum
-/// printable wall thickness.
+/// position. Separate shells may coexist, but may not touch. For material
+/// containment, global orientation and sampled wall thickness, see
+/// [`inspect_mesh_with_walls`](super::inspect_mesh_with_walls).
 pub fn validate_solid(mesh: &Mesh) -> Result<(), GeometryError> {
     super::bevel::validate_topology(mesh)?;
     check_intersections(mesh)
@@ -137,6 +137,58 @@ impl TriangleTree {
 }
 
 impl TriangleTree {
+    /// Visit nearer children first to avoid scanning a stack of disjoint
+    /// shells behind the first wall. The bounds test returns infinity on
+    /// a miss. Each primitive test returns the best hit distance so far.
+    pub fn first_hit(
+        &self,
+        nodes_left: &mut usize,
+        entry: impl Fn(Vec3, Vec3) -> f64,
+        mut visit: impl FnMut(usize) -> Result<f64, GeometryError>,
+    ) -> Result<(), GeometryError> {
+        if !self.nodes.is_empty() {
+            self.visit_ray(0, nodes_left, &entry, &mut visit, f64::INFINITY)?;
+        }
+        Ok(())
+    }
+
+    // Median splits bound the recursion depth by the number of bits in usize.
+    fn visit_ray(
+        &self,
+        i: usize,
+        nodes_left: &mut usize,
+        entry: &impl Fn(Vec3, Vec3) -> f64,
+        visit: &mut impl FnMut(usize) -> Result<f64, GeometryError>,
+        mut best: f64,
+    ) -> Result<f64, GeometryError> {
+        *nodes_left = nodes_left
+            .checked_sub(1)
+            .ok_or(Invalid("ray hierarchy traversal budget exceeded"))?;
+        let node = &self.nodes[i];
+        if node.count <= LEAF {
+            for tri in &self.tris[node.start..node.start + node.count] {
+                let d = entry(tri.bounds.min, tri.bounds.max);
+                if d.is_finite() && d <= best {
+                    best = visit(tri.index)?;
+                }
+            }
+            return Ok(best);
+        }
+        let mut children = [i + 1, self.nodes[i + 1].skip].map(|j| {
+            let b = self.nodes[j].bounds;
+            (j, entry(b.min, b.max))
+        });
+        if children[0].1 > children[1].1 {
+            children.swap(0, 1);
+        }
+        for (child, d) in children {
+            if d.is_finite() && d <= best {
+                best = self.visit_ray(child, nodes_left, entry, visit, best)?;
+            }
+        }
+        Ok(best)
+    }
+
     /// Visit each overlapping AABB pair once, with an explicit work limit
     /// for scenes containing many long straddling bounds.
     pub fn pairs(
@@ -179,7 +231,7 @@ impl TriangleTree {
         while j < self.nodes.len() {
             *nodes_left = nodes_left
                 .checked_sub(1)
-                .ok_or(Invalid("containment hierarchy traversal budget exceeded"))?;
+                .ok_or(Invalid("triangle hierarchy traversal budget exceeded"))?;
             let node = &self.nodes[j];
             if !overlaps(node.bounds.min, node.bounds.max) {
                 j = node.skip;

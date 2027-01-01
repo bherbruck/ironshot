@@ -397,6 +397,41 @@ try {
   await page.locator("#strip button[data-plate]").last().click();
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.evaluate(() => document.body.scrollWidth), 390);
+  await page.setViewportSize({ width: 1140, height: 760 });
+  await upload(
+    {
+      rate: [30000, 1001],
+      tracks: [
+        [{ start: 0, end: 30, plate: video.name, plate_rate: [24000, 1001], fit: "stretch" }],
+      ],
+    },
+    [video],
+  );
+  await color(255, 0, 0, 255);
+  assert.equal(await page.inputValue("#plateFps"), "24000/1001");
+  await set("#plateFps", "29.97");
+  assert.equal(await page.inputValue("#plateFps"), "30000/1001");
+  await page.click("#studio summary");
+  if (!(await page.isVisible("#filmFps"))) await page.click("#filmToggle");
+  assert.equal(await page.inputValue("#filmFps"), "30000/1001");
+  await set("#filmFps", "59.94");
+  assert.equal(await page.inputValue("#filmFps"), "60000/1001");
+  await set("#filmFps", "30000/1001");
+  const exact = JSON.parse(await download("#saveFilm"));
+  assert.deepEqual(exact.rate, [30000, 1001]);
+  assert.deepEqual(exact.tracks[0][0].plate_rate, [30000, 1001]);
+  if (!(await page.isVisible("#format"))) await page.click("#studio summary");
+  await page.selectOption("#format", "webm");
+  await page.selectOption("#movieSize", "320");
+  await page.selectOption("#frameStep", "1");
+  const ntsc = await readFrames(await download("#export"));
+  assert.ok(Math.abs(ntsc.duration - 1.001) < 0.0001);
+  assert.ok(ntsc.start[0] > 215 && ntsc.end[2] > 215);
+  if (!(await page.isVisible("#format"))) await page.click("#studio summary");
+  await page.selectOption("#format", "gif");
+  await page.selectOption("#gifSize", "320");
+  const gif = await download("#export");
+  assert.equal(gif.subarray(0, 3).toString(), "GIF");
   assert.deepEqual(errors, []);
   console.log(
     "Frame-accurate video, PNG, Radiance HDR, EXR passes and AgX",

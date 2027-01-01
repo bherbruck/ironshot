@@ -174,18 +174,27 @@ fn key(args: &Args, matches: &ArgMatches) -> Result<String> {
     }
     if let Some(path) = &args.project {
         let doc = super::bloodshot::prepare(path, &args.overrides)?.film;
+        // The compiled document includes linked child edits and their timing.
+        digest.update(serde_json::to_vec(&doc)?);
         let root = path.parent().unwrap_or(Path::new("."));
-        for clips in doc["tracks"].as_array().context("expected tracks")? {
-            for spec in clips.as_array().context("expected shot list")? {
-                if let Some(s) = spec["input"].as_str() {
-                    model(&mut files, &root.join(s))?;
-                }
-                if let Some(s) = spec["plate"].as_str() {
-                    plate(&mut files, root.join(s))?;
-                }
-                if let Some(paths) = spec["plate_files"].as_array() {
-                    for name in paths {
-                        files.insert(root.join(name.as_str().context("invalid plate file")?));
+        for doc in std::iter::once(&doc).chain(
+            doc["compositions"]
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.values()),
+        ) {
+            for clips in doc["tracks"].as_array().context("expected tracks")? {
+                for spec in clips.as_array().context("expected shot list")? {
+                    if let Some(s) = spec["input"].as_str() {
+                        model(&mut files, &root.join(s))?;
+                    }
+                    if let Some(s) = spec["plate"].as_str() {
+                        plate(&mut files, root.join(s))?;
+                    }
+                    if let Some(paths) = spec["plate_files"].as_array() {
+                        for name in paths {
+                            files.insert(root.join(name.as_str().context("invalid plate file")?));
+                        }
                     }
                 }
             }

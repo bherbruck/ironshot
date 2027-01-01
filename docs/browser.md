@@ -80,6 +80,8 @@ Choose **Edit source** to load the selected shot into the source editor. This re
 
 Sequences support up to eight picture tracks, 32 shots in total and 72,000 frames. The default is 24 fps. Change **Studio → Native film JSON → Sequence fps** to set the sequence clock without changing frame numbers. Preview and export evaluate the same absolute frame plan.
 
+Enter a whole number, a fraction such as `30000/1001`, or a decimal. Both **Sequence fps** and **Plate fps** accept rates from 1 to 240 fps. The shortcuts `23.976`, `29.97`, `47.952`, `59.94` and `119.88` select the exact NTSC ratios with denominator 1001. The field shows the reduced fraction after you press Enter. To specify exactly 29.97 instead, enter `2997/100`. A 30,000-frame sequence at `30000/1001` lasts 1,001 seconds at normal speed.
+
 ### Layer shots
 
 1. Add a shot, choose **Sequence** and seek to the first frame of the overlay. Open **Layers**. Click **Overlay** to copy the selected shot onto a new track at the playhead. To overlay a different scene, switch to **Source**, prepare the view and click **Overlay** there. **Add shot** appends to the selected track.
@@ -134,7 +136,9 @@ ironshot --project film.json --at 0 --width 1280 --height 720 -o first.png
 ironshot --project film.json --trace 32 --width 1280 --height 720 -o film.mp4
 ```
 
-MP4 rendering requires FFmpeg. The JSON records the sequence frame rate multiplied by the transport speed. Use a whole rate from 1 to 240 fps. The browser's own GIF and WebM encoders require a whole output rate from 1 to 50 fps. For higher rates choose every other frame, adjust speed or render from the native CLI.
+MP4 rendering requires FFmpeg. Native JSON records the sequence rate multiplied by the transport speed. Whole rates use `"fps": 24`. Fractional rates use `"rate": [30000, 1001]`. Supply one field only. Portable projects retain the sequence clock and transport speed separately.
+
+WebM accepts output rates from 1 to 240 fps, subject to browser encoder support. GIF accepts 1 to 50 fps. **Every other frame** halves the rate after transport speed is applied. For example, a `60000/1001` timeline becomes a `30000/1001` GIF with this setting. WebM rounds absolute frame boundaries to microseconds, GIF to centiseconds. Sound starts on the first 48 kHz sample at or after the corresponding frame. This keeps rounding errors from accumulating.
 
 ### What transfers
 
@@ -144,7 +148,9 @@ MP4 rendering requires FFmpeg. The JSON records the sequence frame rate multipli
 - The viewer supports image-relative and world-relative camera angles, orthographic projection, zoom from 0.35 to 4.5, shifts up to 75% of the frame, roll up to 180°, aperture ratios through 0.12 and focus ratios from 0.1 to 2. Each shot supports 2,048 camera keys and 8,192 motion keys. A film can have up to 4 MiB of JSON and 64 MiB of model data.
 - Assembly finishes, ground planes, clip or AgX tone mapping and native strip, softbox and catalog studios transfer. Choose the **Native film** group in the lighting menu for the CLI rigs. Viewer strip lights map to the native strip rig. Viewer softbox and warm presets map to native softbox. Differences in lighting, display transforms and the stage at which layers are blended can change pixel values.
 
-Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots carry `plate`, `plate_fps`, `offset`, `fit`, `scale`, `position` and source-time `keys`. Position and scale use fractions in JSON. Optional `plate_exposure` is in stops. Optional `exr_pass` selects a group or single channel by name. The film's `tone_map` can be `clip` or `agx`. Unedited remaps retain their timing. Export bakes retimed video to normalized keys. If the requested source span exceeds the output duration or requires more than 8,192 keys, save the portable project or reduce the speed. Numbered image sequences, EXR relighting and matte selection, and tracking pins require native rendering.
+Picture tracks transfer in back-to-front order, with gaps, `transparent`, `opacity`, `fade_in` and `fade_out`. Empty picture tracks are omitted. Plate shots carry `plate`, `fit`, `scale` and `position`. Position and scale use fractions in JSON. Optional `plate_exposure` is in stops. Optional `exr_pass` selects a group or single channel by name. The film's `tone_map` can be `clip` or `agx`. Numbered image sequences, EXR relighting and matte selection, and tracking pins require native rendering.
+
+Video sampling uses `plate_fps` or a separate `plate_rate` pair. An `offset` in seconds can precede normalized `keys` or `plate_keys` in source seconds. Alternatively, `"plate_clock": {"first": 117, "speed": [-2, 1], "rate": [30000, 1001]}` starts at source frame 117 and backs up two frames per output frame. This clock replaces the offset and keys. The viewer preserves unedited mappings, exports simple retimes as a rational clock and bakes more complex edits to source seconds. If a mapping requires more than 8,192 keys, split the shot or save a portable project.
 
 Local WAV strips in `sound` retain their track, `start`, `end`, `offset`, `gain_db`, `fade_in`, `fade_out`, `pan`, `gain_keys`, `pan_keys` and time remapping `keys`. Each curve accepts up to 8,192 keys. A remap spans the entire strip. Use **Clear remap** to return to normal playback before changing its duration. Advanced audio routing, triggers and effects need the native renderer.
 
@@ -194,7 +200,7 @@ Open **Studio** and choose an animation format under **Export**.
 
 Choose **Fast preview** for rasterization on either backend. With WebGPU path tracing enabled you can also choose 4, 16 or 32 samples per pixel for each frame. Use tracing for glass, depth of field and indirect lighting. The sample count for the interactive viewport is independent.
 
-Press **Export WebM** or **Export GIF** to render from frame zero. The exporter evaluates every requested frame in order, even on slower devices. At normal playback speed it writes 24 frames per second. **Every other frame** halves the frame rate and preserves the loop duration. The playback speed menu scales the output rate. WebM timestamps use microseconds. GIF stores time in hundredths of a second, so the encoder rounds each frame boundary to keep the loop in sync.
+Press **Export WebM** or **Export GIF** to render from frame zero. The exporter evaluates every requested frame in order, even on slower devices. The default rate is 24 fps. The playback speed menu scales the sequence rate. **Every other frame** keeps frames 0, 2, 4 and so on. With an odd number of source frames the last frame holds for one extra source interval. The export panel shows the final rate and frame count.
 
 Keep the tab visible while rendering. Progress appears over the preview. Press Escape or **Cancel render** to discard the partial file. The viewer returns to the previous pose and stays paused. Each encoder holds up to 128 MiB of compressed frames in memory. Reduce the size or use every other frame if a long animation exceeds this limit. For a single traced shot use [WebGPU lighting EXR export](browser-passes.md). For image sequences and additional passes use the [native CLI](studio.md).
 
@@ -258,7 +264,7 @@ After opening a local asset, enumerate zero-based indices from 0 to `player.clip
 
 For glTF, pass an optional zero-based scene index as the third argument to `player.open`. Read `scene_count()`, `scene_name(index)`, `scene_index()` and the corresponding `camera_*` methods. Pass an index to `player.select_camera`, or call it without an argument to fit the model. CPU pixels reference Wasm memory. Copy them with `image.data.slice()` before making another Wasm call that could reallocate memory. The [sequence editor](../web/sequence.js) demonstrates rendering independent shots and calling `wasm_bindgen.blend_frames(outgoing, incoming, width, transition, mix)` on two opaque RGBA byte arrays.
 
-For GIF export create `new wasm_bindgen.GifEncoder(width, height, fps)` with dimensions from 1 to 1280 and a frame rate from 1 to 50. Call `encoder.push(image.data)` once per full RGBA frame. Yield to the browser between frames for cancellation and progress. Call `encoder.finish()` to consume the encoder and return a `Uint8Array` or `encoder.free()` to cancel.
+For GIF export create `new wasm_bindgen.GifEncoder(width, height, fps)` with dimensions from 1 to 1280 and a whole frame rate from 1 to 50. Use `wasm_bindgen.GifEncoder.with_rate(width, height, 30000, 1001)` for a fractional clock. Call `encoder.push(image.data)` once per full RGBA frame. Yield to the browser between frames for cancellation and progress. Call `encoder.finish()` to consume the encoder and return a `Uint8Array` or `encoder.free()` to cancel.
 
 For a linear still, `JSON.parse(wasm_bindgen.LinearPlate.inspect(kind, bytes))` returns the width, height, color groups and individual channels. Use `"hdr"` or `"exr"` for `kind`. The empty group name selects the default RGB plane. Keep a decoded pass for as many frames as needed. This example composites an EXR at −2 EV.
 
@@ -278,7 +284,7 @@ try {
 }
 ```
 
-For video export load [movie.js](../web/movie.js) as a classic script and check `await WebMovie.supported()`. Create `new WebMovie(width, height, fps)` with even dimensions. When `movie.busy` is true, wait for another animation frame. Otherwise call `movie.push(canvas, index)` with a zero-based sequential index for each rendered frame. Use `await movie.finish(frameCount)` to get a WebM blob. Call `movie.free()` on completion or cancellation.
+For video export load [movie.js](../web/movie.js) as a classic script and check `await WebMovie.supported()`. Create `new WebMovie(width, height, fps)` with even dimensions. For fractional output load [timeline.js](../web/timeline.js) and pass `new FrameRate(30000, 1001)` as the third argument. When `movie.busy` is true, wait for another animation frame. Otherwise call `movie.push(canvas, index)` with a zero-based sequential index for each rendered frame. Use `await movie.finish(frameCount)` to get a WebM blob. Call `movie.free()` on completion or cancellation.
 
 ## Verify
 

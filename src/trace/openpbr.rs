@@ -7,9 +7,9 @@
 //! See `docs/openpbr.md` for conventions and the supported subset.
 
 mod fuzz;
-mod ggx;
+pub(crate) mod ggx;
 mod layers;
-mod table;
+pub(crate) mod table;
 
 use super::PreparedScene;
 use crate::Material;
@@ -73,7 +73,7 @@ pub enum OpenPbrError {
 }
 
 impl OpenPbr {
-    fn check(self, base: &Material) -> Result<(), OpenPbrError> {
+    pub(crate) fn check(self, base: &Material) -> Result<(), OpenPbrError> {
         let unit = |x: f32| (0.0..=1.).contains(&x);
         let tint = |c: Vec3| c.to_array().into_iter().all(unit);
         if !base.is_valid()
@@ -122,15 +122,15 @@ impl OpenPbr {
     }
 }
 
-pub(super) struct Binding {
+pub(crate) struct Binding {
     index: usize,
     finish: OpenPbr,
-    coat: Option<Box<CoatProfile>>,
+    pub(crate) coat: Option<Box<CoatProfile>>,
 }
 
-struct CoatProfile {
-    curve: [Vec3; ggx::NODES],
-    internal: Vec3,
+pub(crate) struct CoatProfile {
+    pub(crate) curve: [Vec3; ggx::NODES],
+    pub(crate) internal: Vec3,
 }
 
 impl PreparedScene<'_> {
@@ -251,7 +251,7 @@ fn compensate(f0: Vec3, mass: f32) -> Vec3 {
 }
 
 impl Binding {
-    fn new(index: usize, finish: OpenPbr, mat: &Material) -> Self {
+    pub(crate) fn new(index: usize, finish: OpenPbr, mat: &Material) -> Self {
         // The angular basis of the directional-albedo integral depends on
         // the GGX distribution. The samples on the curve depend only on
         // this instance's film and coat, so cache those at binding time.

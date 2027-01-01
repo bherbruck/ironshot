@@ -60,7 +60,7 @@
       showProjectAssets();
       if (preview) {
         sourceTimeline ??= timeline;
-        timeline = new Timeline(editor.sequence.length, editor.sequence.fps);
+        timeline = new Timeline(editor.sequence.length, editor.sequence.clock);
         timeline.seek(editor.frame);
         $("speed").value = editor.speed;
         timeline.setSpeed(Number(editor.speed), performance.now());
@@ -822,7 +822,7 @@
               overlap: 12,
             },
           ],
-          timeline.fps,
+          timeline.clock,
         );
         speed = timeline.speed;
       }
@@ -956,7 +956,11 @@
       editor.restore(project);
       if (filmFiles)
         notify(
-          "Opened " + project.sequence.items.length + " shots at " + project.sequence.fps + " fps.",
+          "Opened " +
+            project.sequence.items.length +
+            " shots at " +
+            project.sequence.clock +
+            " fps.",
         );
     } catch (error) {
       if (id === importId) notify("Could not open project. " + error);
@@ -1044,13 +1048,14 @@
     $("movieSize").parentElement.hidden = !movie;
     if (format !== "png") {
       const step = Number($("frameStep").value);
-      const frames = Math.ceil(timeline.length / step),
-        fps = (timeline.fps * timeline.speed) / step;
       $("imageSize").hidden = false;
-      $("imageSize").textContent =
-        !Number.isInteger(fps) || fps < 1 || fps > 50
-          ? "Choose a speed and frame step giving 1–50 whole fps."
-          : `${animationSize(movie).join(" × ")} px · ${frames} frames · ${fps} fps`;
+      try {
+        const { clock, frames } = animationPlan(timeline, step, movie);
+        $("imageSize").textContent =
+          `${animationSize(movie).join(" × ")} px · ${frames} frames · ${clock} fps`;
+      } catch (error) {
+        $("imageSize").textContent = error.message;
+      }
       if (sourceTimeline && editor.sound.track.clips.length)
         $("imageSize").textContent += movie ? " · Opus stereo" : " · Silent GIF";
     } else stillSize();
@@ -1086,7 +1091,7 @@
     const movie = $("format").value === "webm";
     const format = movie ? "WebM" : "GIF";
     const [width, height] = animationSize(movie);
-    const { fps, frames, step } = animationPlan(timeline, Number($("frameStep").value));
+    const { clock, frames, step } = animationPlan(timeline, Number($("frameStep").value), movie);
     const limit = Number($("animationSamples").value);
     // Copy the GPU canvas while its current texture is still presented.
     // CPU frames already have directly accessible RGBA bytes.
@@ -1102,12 +1107,17 @@
       ? new WebMovie(
           width,
           height,
-          fps,
+          clock,
           sourceTimeline && editor.sound.track.clips.length
-            ? { track: editor.sound.track, fps: fps * step, length: timeline.length, frames }
+            ? {
+                track: editor.sound.track,
+                fps: timeline.clock.scaled(timeline.speed),
+                length: timeline.length,
+                frames,
+              }
             : null,
         )
-      : new wasm_bindgen.GifEncoder(width, height, fps);
+      : wasm_bindgen.GifEncoder.with_rate(width, height, clock.n, clock.d);
     const job = { encoder, raf: 0 };
     animation = job;
     exportState(true);

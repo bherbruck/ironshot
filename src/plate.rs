@@ -1,5 +1,12 @@
 //! Local stills, numbered sequences and video for a timeline clip.
 //! Pixels are premultiplied and scene-linear until the final frame write.
+mod child;
+mod effects;
+mod transform;
+pub(crate) use child::{Child, Children, Clock};
+use ironshot::glam::Affine2;
+use std::{cell::RefCell, rc::Rc};
+pub(crate) use transform::{FitAlign, Transform};
 mod matte;
 pub(super) use matte::Selection;
 mod relight;
@@ -31,6 +38,12 @@ pub(super) enum Fit {
 }
 
 pub(super) struct Settings {
+    pub child: Option<Rc<RefCell<Child>>>,
+    pub clock: Option<Clock>,
+    pub canvas: Option<[u32; 2]>,
+    pub transform: Option<Transform>,
+    pub effects: Vec<serde_json::Value>,
+    pub fit_align: Option<FitAlign>,
     pub exposure: f32,
     pub span: std::ops::Range<u32>,
     pub relight: Adjustments,
@@ -48,6 +61,7 @@ pub(super) struct Settings {
 }
 
 enum Media {
+    Composition(Rc<RefCell<Child>>),
     Solid(Vec4),
     Files(Vec<PathBuf>),
     Still(PathBuf),
@@ -60,6 +74,10 @@ enum Media {
 }
 
 struct Placement {
+    transform: Transform,
+    fit_align: FitAlign,
+    canvas: Option<[u32; 2]>,
+    effects: Vec<serde_json::Value>,
     gain: f32,
     rect: Option<[f32; 4]>,
     fit: Fit,
@@ -68,6 +86,8 @@ struct Placement {
 }
 
 pub(super) struct Plate {
+    start: u32,
+    clock: Option<Clock>,
     placement: Placement,
     relight: relight::Relight,
     exr_pass: Option<String>,
@@ -89,7 +109,35 @@ impl Plate {
             center.is_finite() && settings.scale.is_finite() && settings.scale > 0.,
             "plate position must be finite and scale must be positive"
         );
-        let rate = settings.rate;
+        let span = settings.span.end - settings.span.start;
+        let transform = settings.transform.unwrap_or_default();
+        transform.validate(span)?;
+        ensure!(
+            settings.fit_align.is_none() || settings.solid.is_none(),
+            "fit_align requires a movie, image or composition"
+        );
+        let fit_align = settings.fit_align.unwrap_or_default();
+        fit_align.validate(settings.fit)?;
+        effects::validate(&settings.effects, span)?;
+        ensure!(
+            settings
+                .canvas
+                .is_none_or(|s| s.into_iter().all(|x| (1..=8192).contains(&x))),
+            "invalid plate_canvas"
+        );
+        let rate = settings
+            .child
+            .as_ref()
+            .map_or(settings.rate, |c| c.borrow().rate());
+        if let Some(clock) = settings.clock {
+            let last = rate.frame_at(clock.time(0)?.max(clock.time(span - 1)?));
+            if let Some(child) = &settings.child {
+                ensure!(last < child.borrow().len(), "clip exceeds composition");
+            }
+            if let Some(files) = &settings.files {
+                ensure!(last < files.len() as u64, "clip exceeds plate_files");
+            }
+        }
         if let Some([x, y, w, h]) = settings.rect {
             ensure!(
                 [x, y, w, h].into_iter().all(f32::is_finite) && w > 0. && h > 0.,
@@ -129,7 +177,10 @@ impl Plate {
             .file_name()
             .and_then(|s| s.to_str())
             .context("expected a UTF-8 plate file name")?;
-        let media = if let Some([r, g, b, a]) = settings.solid {
+        let media = if let Some(child) = settings.child {
+            ensure!(settings.first == 0, "first requires a sequence");
+            Media::Composition(child)
+        } else if let Some([r, g, b, a]) = settings.solid {
             ensure!(
                 [r, g, b, a].into_iter().all(|v| (0.0..=1.).contains(&v)) && settings.first == 0,
                 "invalid solid"
@@ -166,7 +217,11 @@ impl Plate {
                 ext.as_str(),
                 "mov" | "mp4" | "m4v" | "mkv" | "webm" | "avi" | "gif"
             ) {
-                Media::Movie(video::Decoder::new(path, rate))
+                Media::Movie(video::Decoder::new(
+                    path,
+                    rate,
+                    settings.clock.is_some_and(|clock| clock.pictures),
+                ))
             } else {
                 bail!("unsupported plate extension {ext:?}");
             }
@@ -175,7 +230,13 @@ impl Plate {
             relight,
             exr_pass: settings.exr_pass,
             media,
+            start: settings.span.start,
+            clock: settings.clock,
             placement: Placement {
+                fit_align,
+                transform,
+                canvas: settings.canvas,
+                effects: settings.effects,
                 rect: settings.rect,
                 gain: settings.exposure.exp2(),
                 fit: settings.fit,
@@ -199,6 +260,8 @@ impl Plate {
 
     pub fn render(
         &mut self,
+        renderer: &mut crate::Backend,
+        index: u64,
         position: Duration,
         output_frame: f64,
         size: [u32; 2],
@@ -209,8 +272,20 @@ impl Plate {
         let t = position
             .saturating_add(Duration::from_nanos(1))
             .min(self.duration.saturating_sub(Duration::from_nanos(2)));
+        let local_frame = output_frame - f64::from(self.start);
         let index = if matches!(self.media, Media::Still(_) | Media::Solid(_)) {
             0
+        } else if let Some(clock) = self.clock {
+            let delta = index
+                .checked_sub(self.start.into())
+                .context("clock before clip")?;
+            if clock.pictures {
+                u64::from(clock.first)
+                    .checked_add(delta)
+                    .context("picture index overflow")?
+            } else {
+                self.rate.frame_at(clock.time(delta.try_into()?)?)
+            }
         } else {
             self.rate.frame_at(
                 self.offset
@@ -225,6 +300,7 @@ impl Plate {
         {
             self.cache = None;
             let pixels = match &mut self.media {
+                Media::Composition(child) => child.borrow_mut().picture(index, renderer)?,
                 Media::Solid(c) => Pixels {
                     width: 1,
                     height: 1,
@@ -263,6 +339,7 @@ impl Plate {
         self.cache.as_ref().unwrap().1.frame(
             size,
             &self.placement,
+            local_frame,
             &self.relight.deltas(output_frame),
         )
     }
@@ -448,6 +525,7 @@ impl Pixels {
         &self,
         [w, h]: [u32; 2],
         placement: &Placement,
+        local_frame: f64,
         gains: &[(&Pixels, Vec3)],
     ) -> Result<Frame> {
         let mut frame = Frame::new(w, h)?;
@@ -460,6 +538,7 @@ impl Pixels {
             scale,
             gain,
             rect,
+            ..
         } = *placement;
         let [x, y, rw, rh] = rect.unwrap_or([0., 0., 1., 1.]);
         let corner = out * vec2(x, y);
@@ -471,12 +550,26 @@ impl Pixels {
                 Fit::Cover => source * ratio.max_element(),
                 Fit::Stretch => area,
             };
-        let origin = corner + area * center - 0.5 * extent;
+        let align = placement.fit_align.sample(local_frame);
+        let origin = corner + area * (center - Vec2::splat(0.5)) + (area - extent) * align;
+        let authored = placement.canvas.unwrap_or([w, h]);
+        let canvas = Vec2::from_array(authored.map(|x| x as f32));
+        let pixels = canvas / out;
+        let inverse =
+            placement
+                .transform
+                .inverse(local_frame, corner * pixels, area * pixels, canvas);
+        let opacity = placement.transform.opacity(local_frame);
+        let crop = rect.is_some() || placement.canvas.is_some() || inverse != Affine2::IDENTITY;
         ensure!(
             origin.is_finite() && extent.is_finite() && extent.min_element() > 0.,
             "plate placement exceeds floating-point range"
         );
-        let native = rect.is_none() && extent == source && out == source && origin == Vec2::ZERO;
+        let native = inverse == Affine2::IDENTITY
+            && rect.is_none()
+            && extent == source
+            && out == source
+            && origin == Vec2::ZERO;
         let planes = frame.planes_mut();
         // Timeline grades once after blending. It only consumes linear RGB
         // and the alpha byte, so the intermediate RGB bytes need no encoding.
@@ -492,8 +585,8 @@ impl Pixels {
                         image.data[i]
                     } else {
                         let p = vec2((i % w as usize) as f32 + 0.5, (i / w as usize) as f32 + 0.5);
-                        if rect.is_some() && (p.cmplt(corner).any() || p.cmpge(corner + area).any())
-                        {
+                        let p = inverse.transform_point2(p * pixels) / pixels;
+                        if crop && (p.cmplt(corner).any() || p.cmpge(corner + area).any()) {
                             return Vec4::ZERO;
                         }
                         image.sample((p - origin) / extent)
@@ -506,9 +599,18 @@ impl Pixels {
                         color += at(layer).truncate() * delta;
                     }
                     *rgb = (color / sample.w) * gain;
-                    rgba[3] = (sample.w * 255.).round() as u8;
+                    rgba[3] = (sample.w * opacity * 255.).round() as u8;
                 }
             });
+        if !placement.effects.is_empty() {
+            effects::apply(
+                &mut frame,
+                &placement.effects,
+                local_frame,
+                [origin.x, origin.y, extent.x, extent.y],
+                authored,
+            )?;
+        }
         Ok(frame)
     }
 }

@@ -25,7 +25,7 @@ impl GpuPathTracer {
     ) -> Result<(), FiberError> {
         let part = scene.instances.get(index).ok_or(FiberError::Instance)?;
         Binding::new(part, index, model)?;
-        if self.fibers.insert(index, model) != Some(model) {
+        if self.bindings.fibers.insert(index, model) != Some(model) {
             self.reset();
         }
         Ok(())
@@ -34,8 +34,8 @@ impl GpuPathTracer {
     /// Restore the scene's material scattering on all strands. Clear
     /// bindings before switching to a scene with different instance order.
     pub fn clear_fibers(&mut self) {
-        if !self.fibers.is_empty() {
-            self.fibers.clear();
+        if !self.bindings.fibers.is_empty() {
+            self.bindings.fibers.clear();
             self.reset();
         }
     }

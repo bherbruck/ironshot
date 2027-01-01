@@ -1,7 +1,9 @@
 //! World-space BVH serialized in depth-first order. Internal nodes carry
 //! an escape index, so traversal requires no fixed-size stack in WGSL.
 use super::volume::Grids;
-use super::{GpuError, atlas::Atlas, emitters, fiber::Models, importance::Distribution};
+use super::{
+    Bindings, GpuError, atlas::Atlas, emitters, importance::Distribution, openpbr::Tables,
+};
 use crate::Scene;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Vec3};
@@ -106,7 +108,7 @@ pub(crate) struct World {
     pub(super) emitters: emitters::Table,
     pub dispersive: bool,
     pub scattering: bool,
-    pub(super) fibers: Models,
+    pub(super) bindings: Bindings,
     pub(super) volumes: Grids,
     pub alpha: bool,
     pub node_count: u32,
@@ -196,7 +198,7 @@ impl World {
             scene,
             previous,
             ray_query,
-            &Models::new(),
+            &Bindings::default(),
             &[],
         )
     }
@@ -207,16 +209,24 @@ impl World {
         scene: &Scene,
         previous: Option<&Self>,
         ray_query: bool,
-        fibers: &Models,
+        bindings: &Bindings,
         volumes: &[crate::trace::VolumeGrid],
     ) -> Result<Self, GpuError> {
-        if let Some((&index, _)) = fibers.last_key_value()
+        if let Some((&index, _)) = bindings.fibers.last_key_value()
             && index >= scene.instances.len()
         {
             return Err(GpuError::Validation(format!(
                 "missing fibre instance {index}"
             )));
         }
+        if let Some((&index, _)) = bindings.openpbr.last_key_value()
+            && index >= scene.instances.len()
+        {
+            return Err(GpuError::Validation(format!(
+                "missing OpenPBR instance {index}"
+            )));
+        }
+        let mut tables = Tables::default();
         let mut triangles = Vec::new();
         let mut objects = Vec::new();
         let mut dispersive = false;
@@ -261,14 +271,23 @@ impl World {
                 m.absorption
             };
             let object = objects.len() as u32;
-            let (mut keys, maps) = atlas.maps(inst)?;
-            let fiber = fibers.get(&index);
-            if let Some(&model) = fiber {
+            let (mut keys, mut maps) = atlas.maps(inst)?;
+            let fiber = bindings.fibers.get(&index);
+            // Both opaque overrides replace subsurface scattering. The
+            // negative values distinguish them from its [0, 1] weight.
+            let surface_kind = if let Some(&model) = fiber {
                 // The strand frame replaces the normal map. Reuse its
                 // scale lane for an exact integer offset into the atlas.
                 keys[1] = 0;
                 keys[2] = atlas.fiber(inst, index, model)?;
-            }
+                -1.
+            } else if let Some(&finish) = bindings.openpbr.get(&index) {
+                let textured = maps[1] != 0 && mesh.uvs().is_some();
+                maps[3] = tables.pack(&mut atlas, index, &m, finish, textured)?;
+                -2.
+            } else {
+                m.subsurface
+            };
             if m.alpha_mode != crate::shading::AlphaMode::Opaque {
                 alpha = true;
                 // Preserve the tangent bit in the low lane. Opaque objects
@@ -287,13 +306,7 @@ impl World {
                 emission: m.emission.extend(m.roughness).into(),
                 surface: [m.base_ior, m.clearcoat, m.coat_roughness, m.coat_ior],
                 axis: m.tangent.extend(m.anisotropy).into(),
-                // Negative subsurface is reserved for the strand kernel.
-                medium: [
-                    if fiber.is_some() { -1. } else { m.subsurface },
-                    m.scattering,
-                    m.phase_g,
-                    cauchy_b,
-                ],
+                medium: [surface_kind, m.scattering, m.phase_g, cauchy_b],
                 glass: absorption.extend(m.transmission).into(),
                 keys,
                 maps,
@@ -397,7 +410,7 @@ impl World {
             };
         Ok(Self {
             emitters,
-            fibers: fibers.clone(),
+            bindings: bindings.clone(),
             volumes: volumes.to_vec(),
             dispersive,
             scattering,

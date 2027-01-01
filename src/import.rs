@@ -1,8 +1,9 @@
 //! CAD interchange. glTF keeps world transforms and shares meshes.
 //! glTF supports PNG/JPEG material maps on independent UV sets, authored tangents,
-//! transmission, IOR, volume absorption, dispersion, clearcoat and approximate
-//! anisotropy and specular factors. Positive thickness selects volume
-//! attenuation over the actual traced distance. Both path tracers modulate
+//! transmission, IOR, volume absorption, dispersion, CPU iridescence,
+//! clearcoat and approximate anisotropy and specular factors. Positive
+//! volume thickness enables attenuation over the measured path length.
+//! Both path tracers modulate
 //! absorption by the green channel of a volume thickness map at entry.
 //! Base-color alpha, vertex colors, masks and blended surfaces use linear
 //! coverage. Both loaders evaluate rest weights and skins.

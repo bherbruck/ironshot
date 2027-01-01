@@ -81,3 +81,38 @@ fn assembly_printability_gate_still_emits_the_report_on_failure() {
     assert_eq!(v["report"]["triangles"], 5);
     assert_eq!(v["report"]["shells"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn minimum_wall_reports_and_gates_the_mirrored_part() {
+    let pass = report(
+        &["--part", "1", "--min-wall", "0.15", "--require-printable"],
+        true,
+    );
+    assert_eq!(pass["printable"], true);
+    assert_eq!(pass["walls"]["samples"], 16);
+    let minimum = pass["walls"]["minimum"]["thickness"].as_f64().unwrap();
+    assert!((minimum - 1. / 6.).abs() < 1e-12);
+    let fail = report(
+        &["--part", "1", "--min-wall", "0.2", "--require-printable"],
+        false,
+    );
+    assert_eq!(fail["watertight"], true);
+    assert_eq!(fail["printable"], false);
+    assert!(fail["walls"]["thin_samples"].as_u64().unwrap() > 0);
+    let dense = report(
+        &["--part", "1", "--min-wall", "0.15", "--wall-spacing", "1"],
+        true,
+    );
+    assert_eq!(dense["printable"], false);
+    assert_eq!(dense["walls"]["samples"], 31);
+}
+
+#[test]
+fn wall_sampling_requires_a_valid_threshold_and_printable_topology() {
+    let skipped = report(&["--part", "2", "--min-wall", "0.1"], true);
+    assert_eq!(skipped["printable"], false);
+    assert_eq!(skipped.get("walls"), Some(&Value::Null));
+    assert_eq!(skipped["report"]["boundary_edges"], 3);
+    assert!(!topology(&["--min-wall", "0"]).status.success());
+    assert!(!topology(&["--wall-spacing", "1"]).status.success());
+}

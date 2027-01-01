@@ -58,6 +58,7 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <button data-id="dial" aria-pressed="false">Machined dial</button>
 <button data-id="glass" aria-pressed="false">Glass</button>
 <button data-id="mesh" aria-pressed="false">Mesh lights</button>
+<button data-id="rings" aria-pressed="false">OpenPBR</button>
 <button data-id="volume" aria-pressed="false">Plume</button>
 <button data-id="layers" aria-pressed="false">Cutouts</button>
 </div></header>
@@ -84,6 +85,7 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 </main>
 <script>
 const notes = {
+ rings:"Ironshot CPU is the reference. Look for sheen on the red velvet, colored reflections on the thin film, anisotropic highlights on the gold and the clear coat over green glaze.",
  volume:"Ironshot CPU is the reference for this shot. The hot plume glows through a second mist grid. Look at the wisps over the opening and the noise in the table reflections.",
  coupling:"Inspect the copper washers, socket recesses and the moving flange at frame 26 of the STEP assembly. The largest difference sits on the right edge of a washer.",
  layers:"Look through the circular grille and both translucent filters. Compare their edges and the shadows on the orange rotor. Switch the left side between CPU and GPU.",
@@ -98,6 +100,10 @@ const version=document.getElementById("version");
 // [mean absolute error, RMS error, peak absolute error, first peak x, first peak y]
 // Verified against the decoded PNG pairs by web/tests/compare.mjs.
 const errors={
+ "rings": {
+  "gpu":[0.297,0.931,161,552,256],
+  "query":[0.297,0.931,161,552,256]
+ },
  "volume": {
   "gpu":[1.274,3.792,165,91,291],
   "query":[1.274,3.792,165,91,291]
@@ -134,17 +140,19 @@ const byId=id=>document.getElementById(id);
 function select(scene,requested){
  const id=Object.hasOwn(errors,scene)?scene:"bearing";
  const volume=id==="volume";
- const reference=volume?"Ironshot CPU":"Cycles";
+ const rings=id==="rings";
+ const cpuReference=volume||rings;
+ const reference=cpuReference?"Ironshot CPU":"Cycles";
  document.querySelector("figure").classList.toggle("portrait",volume);
- byId("reference").textContent=volume?"Ironshot · CPU":"Cycles · OptiX";
- byId("settings").textContent=volume?"240 × 300 with 32":"1280 × 720 with 128";
+ byId("reference").textContent=cpuReference?"Ironshot · CPU":"Cycles · OptiX";
+ byId("settings").textContent=volume?"240 × 300 with 32":rings?"960 × 540 with 128":"1280 × 720 with 128";
  byId("b").textContent=reference+" PNG";
  const options=errors[id];
- const key=Object.hasOwn(options,requested)?requested:volume?"gpu":"native";
+ const key=Object.hasOwn(options,requested)?requested:cpuReference?"gpu":"native";
  version.replaceChildren(...Object.keys(names).filter(k=>Object.hasOwn(options,k)).map(k=>new Option(names[k],k)));
  version.value=key;
- byId("depth").textContent=volume||id==="mesh"?"two":"eight";
- const guide=volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ byId("depth").textContent=cpuReference||id==="mesh"?"two":"eight";
+ const guide=rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
  document.querySelector("nav a").href=id==="coupling"?"../#coupling":"../";
  byId("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+guide;
  byId("label").textContent="Ironshot · "+names[key];
@@ -153,7 +161,7 @@ function select(scene,requested){
  byId("detail").innerHTML="RMS <strong>"+rms.toFixed(3)+"</strong> &nbsp; Peak <strong>"+peak+"</strong> at ("+x+", "+y+")";
  for(const button of document.querySelectorAll("#choices button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));
  for(const [target,link] of [["native","a"],["cycles","b"]]){
-  const file=id+"-"+(target==="native"?key:volume?"cpu":target)+".png";
+  const file=id+"-"+(target==="native"?key:cpuReference?"cpu":target)+".png";
   byId(target).src=file;
   byId(link).href=file;
  }

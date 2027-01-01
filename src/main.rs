@@ -884,6 +884,10 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         .map(|path| bloodshot::prepare(path, &args.overrides))
         .transpose()?;
     if let Some(doc) = &document {
+        ensure!(
+            doc.film.get("bin").is_none(),
+            "project has no clips to render"
+        );
         let explicit = |field: &str| {
             matches.value_source(field) == Some(clap::parser::ValueSource::CommandLine)
         };
@@ -1193,7 +1197,7 @@ fn execute(matches: clap::ArgMatches) -> Result<()> {
         };
         let mut draw = |(time, weight): (Duration, f32), target: &mut Frame| -> Result<()> {
             if let Some(edit) = &mut project {
-                return edit.render(&mut renderer, time, target, seed);
+                return edit.render(&mut renderer, time, index, target, seed);
             }
             let cam = pose(&mut scene, time)?;
             if motion.is_some() {

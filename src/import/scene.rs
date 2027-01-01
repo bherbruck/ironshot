@@ -132,7 +132,7 @@ pub(super) fn assemble(
             let binding = match bindings.entry((mesh.index(), primitive.index())) {
                 Entry::Occupied(slot) => slot.into_mut(),
                 Entry::Vacant(slot) => {
-                    let mut sources = uv::Sources::new(maps.get(&mat, surface.normal)?);
+                    let mut sources = uv::Sources::new(maps.get(document, &mat, &surface)?);
                     if alternatives.is_some() {
                         for mapping in primitive.mappings() {
                             let alt = mapping.material();
@@ -141,7 +141,7 @@ pub(super) fn assemble(
                                 .ok_or(Invalid("missing glTF variant material"))?;
                             if let btree_map::Entry::Vacant(slot) = sources.variants.entry(index) {
                                 budget.bytes(1, size_of::<uv::SourceMaps>() + 256)?;
-                                slot.insert(maps.get(&alt, surfaces[index].normal)?);
+                                slot.insert(maps.get(document, &alt, &surfaces[index])?);
                             }
                         }
                     }

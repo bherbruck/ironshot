@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "size": [768, 460],
+  "rate": "24/1",
+  "media": {
+    "studio": "airflow.mp4",
+    "navy": {
+      "type": "solid",
+      "color": "#0A1426"
+    }
+  },
+  "clips": [
+    {
+      "id": "back",
+      "src": "navy",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 116,
+      "rect": [32, 24, 704, 396],
+      "effects": [
+        {
+          "type": "frame",
+          "rect": [32, 24, 704, 396],
+          "radius": 20,
+          "shadow_alpha": 0.27,
+          "shadow_dy": 12,
+          "shadow_softness": 25,
+          "border_width": 1,
+          "border": [1, 1, 1, 0.2]
+        }
+      ]
+    },
+    {
+      "id": "fan",
+      "src": "studio",
+      "at": 0,
+      "in": 0,
+      "duration": 116,
+      "track": 1,
+      "rect": [32, 24, 704, 396],
+      "fit": "contain",
+      "audio": false,
+      "speed": "1/3"
+    }
+  ]
+}

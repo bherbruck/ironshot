@@ -1,7 +1,7 @@
 use super::*;
 use ironshot::{
     Mesh, Scene,
-    geometry::{InspectionOptions, inspect_mesh},
+    geometry::{InspectionOptions, WallOptions, inspect_mesh, inspect_mesh_with_walls},
 };
 
 #[derive(Debug, Clone, clap::Args)]
@@ -13,6 +13,12 @@ pub(crate) struct Options {
     /// Merge vertices within this world-space distance.
     #[arg(long, default_value_t = 0.)]
     weld: f64,
+    /// Require sampled material thickness at least this many world units.
+    #[arg(long)]
+    min_wall: Option<f64>,
+    /// Maximum wall sample cell edge in world units. Default is four probes per triangle.
+    #[arg(long, requires = "min_wall")]
+    wall_spacing: Option<f64>,
     /// Exit with failure after printing the report for an unprintable mesh.
     #[arg(long)]
     require_printable: bool,
@@ -76,13 +82,27 @@ impl Options {
             self.part,
             &settings,
         )?;
-        let inspection = inspect_mesh(&mesh, settings)?;
-        let pass = inspection.is_printable();
-        println!(
-            "{}",
-            json!({"part":self.part,"manifold":inspection.is_manifold(),
-            "watertight":inspection.is_watertight(),"printable":pass,"report":inspection})
-        );
+        let (inspection, walls) = match self.min_wall {
+            Some(min_wall) => {
+                let mut opts = WallOptions::new(min_wall);
+                opts.max_spacing = self.wall_spacing;
+                inspect_mesh_with_walls(&mesh, settings, opts)?
+            }
+            None => (inspect_mesh(&mesh, settings)?, None),
+        };
+        let pass = inspection.is_printable()
+            && (self.min_wall.is_none() || walls.as_ref().is_some_and(|w| w.passes()));
+        let mut result = json!({
+            "part": self.part,
+            "manifold": inspection.is_manifold(),
+            "watertight": inspection.is_watertight(),
+            "printable": pass,
+            "report": inspection,
+        });
+        if self.min_wall.is_some() {
+            result["walls"] = json!(walls);
+        }
+        println!("{result}");
         ensure!(
             !self.require_printable || pass,
             "mesh failed printability checks"

@@ -7,9 +7,8 @@ class ShotSequence {
   plateGrade;
 
   constructor(items = [], fps = 24) {
-    if (!Number.isInteger(fps) || fps < 1 || fps > 240)
-      throw RangeError("Choose a sequence frame rate from 1 to 240 fps.");
-    this.fps = fps;
+    this.clock = FrameRate.from(fps).checked();
+    this.fps = this.clock.fps;
     if (!Array.isArray(items) || items.length > 32) throw RangeError("Use up to 32 shots.");
     this.items = items.map((shot) => ({
       track: 0,
@@ -348,7 +347,7 @@ class SequenceEditor {
       "plateExposure",
     ]) {
       $(id).onchange = () => this.#editPlate();
-      if ($(id).type === "number")
+      if ($(id).tagName === "INPUT")
         $(id).onkeydown = (e) => {
           if (e.key === "Enter") $(id).blur();
         };
@@ -364,11 +363,11 @@ class SequenceEditor {
             }
           : shot,
       );
-      this.#commit(items, this.selected, this.sequence.fps, this.frame);
+      this.#commit(items, this.selected, this.sequence.clock, this.frame);
     };
     this.#placement();
     $("filmFps").onchange = () => {
-      this.#commit(this.sequence.items, this.selected, $("filmFps").valueAsNumber, this.frame);
+      this.#commit(this.sequence.items, this.selected, $("filmFps").value, this.frame);
     };
     $("filmFps").onkeydown = (event) => {
       if (event.key === "Enter") $("filmFps").blur();
@@ -507,7 +506,7 @@ class SequenceEditor {
       const overlay = mode === "overlay";
       const replace = mode === "replace";
       const track = overlay ? tracks.length : (selected?.track ?? 0);
-      const available = overlay ? Math.max(1, source.length - this.frame) : fps * 4;
+      const available = overlay ? Math.max(1, source.length - this.frame) : Math.round(fps * 4);
       const length = Math.min(
         72000,
         asset.video ? Math.max(1, Math.ceil(asset.duration * fps - 1e-6)) : available,
@@ -517,7 +516,7 @@ class SequenceEditor {
         (items.find((s) => s.project?.state.film?.grade)?.project.state.film.grade || "clip");
       const old = replace ? selected.plate.settings : {};
       const plate = new PlateClip(asset, {
-        fps,
+        ...source.clock.fields(),
         length,
         grade,
         fit: old.fit,
@@ -545,7 +544,7 @@ class SequenceEditor {
       const next = [...items];
       next.splice(position, replace ? 1 : 0, shot);
       this.#open(true);
-      this.#commit(next, position, fps, undefined, true);
+      this.#commit(next, position, source.clock, undefined, true);
     } catch (error) {
       this.notify(error);
     }
@@ -616,7 +615,9 @@ class SequenceEditor {
           : [$("plateX").valueAsNumber / 100, $("plateY").valueAsNumber / 100],
         scale: reset ? 1 : $("plateScale").valueAsNumber / 100,
         offset: $("plateOffset").valueAsNumber,
-        plate_fps: $("plateFps").valueAsNumber,
+        plate_fps: undefined,
+        plate_rate: undefined,
+        ...FrameRate.parse($("plateFps").value).fields("plate_"),
       });
       const limit = plate.maxFrame;
       this.#change({ plate, last: Math.min(shot.last, limit) });
@@ -657,7 +658,7 @@ class SequenceEditor {
       speed,
       preview,
       open: !this.$("editor").hidden,
-      fps: this.sequence.fps,
+      ...this.sequence.clock.fields(),
       audio: this.sound.state(),
     };
   }
@@ -695,7 +696,7 @@ class SequenceEditor {
     const ordered = rows.flat();
     const selected = ordered.findIndex((entry) => entry.index === this.selected);
     const items = rows.flatMap((row, track) => row.map(({ shot }) => ({ ...shot, track })));
-    this.#commit(items, selected, this.sequence.fps, this.frame);
+    this.#commit(items, selected, this.sequence.clock, this.frame);
   }
 
   #layersVisibility() {
@@ -712,14 +713,17 @@ class SequenceEditor {
     const keepTime = ["opacity", "transparent", "fadeIn", "fadeOut", "plate"].some(
       (field) => field in fields,
     );
-    this.#commit(items, this.selected, this.sequence.fps, keepTime ? this.frame : undefined);
+    this.#commit(items, this.selected, this.sequence.clock, keepTime ? this.frame : undefined);
   }
 
-  #commit(items, selected, fps = this.sequence.fps, frame, preview = this.preview) {
+  #commit(items, selected, clock = this.sequence.clock, frame, preview = this.preview) {
     try {
       if (!items.length && this.sound.track.clips.length)
         throw Error("Remove the audio clips before deleting the last picture shot.");
-      const next = new ShotSequence(items, fps);
+      const next = new ShotSequence(
+        items,
+        typeof clock === "string" ? FrameRate.parse(clock) : clock,
+      );
       this.#previous = { sequence: this.sequence, selected: this.selected, frame: this.frame };
       this.sequence = next;
       this.selected = selected;
@@ -739,7 +743,7 @@ class SequenceEditor {
     this.sound.refresh();
     const entry = this.sequence.entries[this.selected];
     $("filmRate").hidden = !entry;
-    $("filmFps").value = this.sequence.fps;
+    $("filmFps").value = this.sequence.clock.toString();
     $("sourceMode").setAttribute("aria-pressed", String(!this.preview));
     $("programMode").setAttribute("aria-pressed", String(this.preview));
     $("programMode").disabled = !entry;
@@ -752,7 +756,7 @@ class SequenceEditor {
     $("overlayPlate").disabled =
       this.sequence.tracks.length >= 8 || this.sequence.items.length >= 32;
     if (plate) {
-      const { fit, position, scale, plate_fps, offset } = plate.settings;
+      const { fit, position, scale, offset } = plate.settings;
       $("plateExposure").value = plate.settings.plate_exposure;
       $("plateGrade").value = plate.settings.grade;
       const pass = $("platePass");
@@ -776,7 +780,7 @@ class SequenceEditor {
       $("plateX").value = Number((position[0] * 100).toFixed(6));
       $("plateY").value = Number((position[1] * 100).toFixed(6));
       $("plateScale").value = Number((scale * 100).toFixed(6));
-      $("plateFps").value = plate_fps;
+      $("plateFps").value = plate.plateClock.toString();
       $("plateOffset").value = offset;
       $("plateFps").parentElement.hidden = $("plateOffset").parentElement.hidden =
         !plate.asset.video;
@@ -790,7 +794,7 @@ class SequenceEditor {
     $("undoShot").disabled =
       !this.#previous || Boolean(this.sound.track.clips.length && !this.#previous.sequence.length);
     $("sequenceTime").value = entry
-      ? (this.sequence.length / this.sequence.fps / Number(this.speed)).toFixed(2) + " s"
+      ? (this.sequence.clock.seconds(this.sequence.length) / Number(this.speed)).toFixed(2) + " s"
       : "";
     const strip = $("strip");
     strip.replaceChildren();
@@ -907,10 +911,11 @@ class SequenceEditor {
         shot.name,
     );
     $("programName").value =
-      (frame / this.sequence.fps / speed).toFixed(2) +
+      (this.sequence.clock.seconds(frame) / speed).toFixed(2) +
       " s   ·   " +
       (labels.join("") || "Empty frame");
-    $("sequenceTime").value = (this.sequence.length / this.sequence.fps / speed).toFixed(2) + " s";
+    $("sequenceTime").value =
+      (this.sequence.clock.seconds(this.sequence.length) / speed).toFixed(2) + " s";
     for (const { index, start, length } of this.sequence.entries) {
       const button = this.#buttons[index];
       const active = frame >= start && frame < start + length;

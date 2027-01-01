@@ -27,6 +27,9 @@ use thiserror::Error;
 
 use crate::{FilmError, Frame, Lighting};
 
+mod blend;
+pub use blend::BlendMode;
+
 const NS: u128 = 1_000_000_000;
 
 #[derive(Debug, Error)]
@@ -41,6 +44,8 @@ pub enum EditError {
     Overlap,
     #[error("missing source {0}")]
     Source(usize),
+    #[error("unknown picture blend mode {0:?}")]
+    Blend(String),
     #[error("sample rates must be positive")]
     SampleRate,
     #[error("tempo must be positive and beat positions nonnegative")]
@@ -137,6 +142,8 @@ pub struct Clip {
     pub remap: Vec<(Duration, Duration)>,
     /// Set to zero for an audio-only clip.
     pub opacity: f32,
+    /// How the picture combines with the tracks below it.
+    pub blend: BlendMode,
     /// Linear amplitude multiplier. Set to zero for a silent picture.
     pub gain: f32,
     pub picture_fades: Fades,
@@ -150,6 +157,7 @@ impl Clip {
             span,
             remap: Vec::new(),
             opacity: 1.0,
+            blend: BlendMode::Normal,
             gain: 1.0,
             picture_fades: Fades::default(),
             audio_fades: Fades::default(),
@@ -211,6 +219,7 @@ impl Clip {
             time,
             sub_ns,
             opacity: self.opacity * weight * self.picture_fades.weight(local, remaining),
+            blend: self.blend,
             gain: self.gain * weight * self.audio_fades.weight(local, remaining),
         }
     }
@@ -222,6 +231,7 @@ pub struct Sample {
     pub source: usize,
     pub time: Duration,
     pub opacity: f32,
+    pub blend: BlendMode,
     pub gain: f32,
     sub_ns: f64,
 }
@@ -455,59 +465,22 @@ impl Timeline {
                 if f.linear.is_empty() {
                     return Err(FilmError::MissingLinear.into());
                 }
-                Ok::<_, EditError>((f, s.opacity))
+                Ok::<_, EditError>((f, s))
             };
             let Some(first) = visible.next() else {
                 continue;
             };
-            let (mut layer, opacity) = load(first)?;
-            if let Some(other) = visible.next() {
-                let (next, weight) = load(other)?;
-                dissolve(&mut layer, opacity, &next, weight, transition);
-            } else if opacity < 1.0 {
-                for a in layer.rgba.iter_mut().skip(3).step_by(4) {
-                    *a = (f32::from(*a) * opacity).round() as u8;
-                }
+            let first = load(first)?;
+            let second = visible.next().map(load).transpose()?;
+            blend::composite(out, first, second, transition);
+        }
+        // Resolve the display transform once, after all linear blending.
+        for (pixel, &rgb) in out.rgba.as_chunks_mut::<4>().0.iter_mut().zip(&out.linear) {
+            if pixel[3] != 0 {
+                pixel[..3].copy_from_slice(&lighting.rgba(rgb)[..3]);
             }
-            out.composite_over(&layer, lighting)?;
         }
         Ok(())
-    }
-}
-
-// Crossfade in premultiplied linear RGB before compositing this track over
-// lower tracks. A dissolve between two opaque shots remains opaque.
-fn dissolve(a: &mut Frame, wa: f32, b: &Frame, wb: f32, transition: Option<(Transition, f32)>) {
-    let edge = transition.map_or(0, |(_, t)| (a.width as f32 * t).round() as usize);
-    for i in 0..a.linear.len() {
-        let channel = 4 * i + 3;
-        let (p, q, black) = match transition {
-            Some((Transition::Dissolve, t)) => (1. - t, t, 0.),
-            Some((Transition::Wipe, _)) if i % a.width < edge => (0., 1., 0.),
-            Some((Transition::Wipe, _)) => (1., 0., 0.),
-            Some((Transition::Black, t)) => (
-                (1. - 2. * t).max(0.),
-                (2. * t - 1.).max(0.),
-                1. - (2. * t - 1.).abs(),
-            ),
-            _ => (1., 1., 0.),
-        };
-        let x = f32::from(a.rgba[channel]) * wa * p;
-        let y = f32::from(b.rgba[channel]) * wb * q;
-        let alpha = x + y + 255. * black;
-        if alpha > 0.0 {
-            a.linear[i] = a.linear[i] * (x / alpha) + b.linear[i] * (y / alpha);
-        }
-        a.rgba[channel] = alpha.round() as u8;
-        if black >= 1. {
-            a.ids[i] = 0;
-            a.faces[i] = 0;
-            a.depth[i] = f32::INFINITY;
-        } else if y >= x {
-            a.ids[i] = b.ids[i];
-            a.faces[i] = b.faces[i];
-            a.depth[i] = b.depth[i];
-        }
     }
 }
 

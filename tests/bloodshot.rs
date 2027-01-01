@@ -130,9 +130,9 @@ fn unsupported_edits_fail_before_writing_output() {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path();
     for (key, value) in [
-        ("effects", json!([{"type":"blur"}])),
+        ("effects", json!([{"type":"unknown_effect"}])),
         ("track", json!(0)),
-        ("blend", json!("multiply")),
+        ("blend", json!("unknown_blend")),
         ("id", json!("b")),
         ("fade_out", json!(4)),
         ("rect", json!([0, 1, 4, 4])),
@@ -242,4 +242,77 @@ fn ntsc_streams_retain_video_cadence_and_exact_audio_boundaries() {
         true,
     );
     assert_eq!(probe("test.mp4", "stream=r_frame_rate"), "30000/1001");
+}
+
+#[test]
+#[ignore = "requires FFmpeg and ffprobe"]
+fn picture_clock_indexes_original_vfr_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let colors = [
+        [240u8, 20, 20, 255],
+        [20, 240, 20, 255],
+        [20, 20, 240, 255],
+        [240, 240, 20, 255],
+    ];
+    for (i, pixel) in colors.into_iter().enumerate() {
+        image::RgbaImage::from_pixel(32, 16, image::Rgba(pixel))
+            .save(dir.join(format!("{i}.png")))
+            .unwrap();
+    }
+    assert!(
+        Command::new("ffmpeg")
+            .current_dir(dir)
+            .args([
+                "-v",
+                "error",
+                "-framerate",
+                "10",
+                "-i",
+                "%d.png",
+                "-vf",
+                r"setpts=if(lt(N\,2)\,N\,N+5)",
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "ffv1",
+                "-pix_fmt",
+                "bgr0",
+                "clip.mkv"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut doc = json!({"version":1,"size":[32,16],"rate":"24/1","media":{"movie":"clip.mkv"},
+        "clips":[{"id":"cut","src":"movie","track":0,"at":0,"in":1,"duration":3,"clock":"pictures","audio":false}]});
+    fs::write(dir.join("cut.json"), doc.to_string()).unwrap();
+    run(
+        dir,
+        &["project", "render", "cut.json", "-o", "frames"],
+        true,
+    );
+    for i in 0..3 {
+        let c = sample(dir, &format!("frames/f{i:06}.png"), 4, 4);
+        assert!(
+            c.into_iter()
+                .zip(colors[i + 1])
+                .all(|(x, y)| x.abs_diff(y) <= 2),
+            "{i} {c:?}"
+        );
+    }
+    run(
+        dir,
+        &[
+            "project", "still", "cut.json", "--at", "2", "-o", "seek.png",
+        ],
+        true,
+    );
+    assert_eq!(
+        sample(dir, "seek.png", 4, 4),
+        sample(dir, "frames/f000002.png", 4, 4)
+    );
+    doc["clips"][0]["duration"] = json!(4);
+    fs::write(dir.join("cut.json"), doc.to_string()).unwrap();
+    run(dir, &["project", "validate", "cut.json"], false);
 }

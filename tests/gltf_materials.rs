@@ -231,3 +231,158 @@ fn exporter_includes_volume_for_clear_dispersive_glass_and_restores_extras() {
     let loaded = import::gltf_scene(&bytes).unwrap();
     assert_eq!(loaded.instances[0].material, m);
 }
+
+#[test]
+fn required_iridescence_preserves_defaults_and_reversed_endpoints() {
+    use ironshot::shading::Iridescence;
+    for (extension, expected) in [
+        (json!({}), Iridescence::default()),
+        (
+            json!({
+                "iridescenceFactor": 0.75, "iridescenceIor": 1.65,
+                "iridescenceThicknessMinimum": 720., "iridescenceThicknessMaximum": 250.
+            }),
+            Iridescence {
+                factor: 0.75,
+                ior: 1.65,
+                minimum_nm: 720.,
+                maximum_nm: 250.,
+            },
+        ),
+    ] {
+        let mut doc = triangle(json!({"KHR_materials_iridescence":extension}));
+        doc["extensionsRequired"] = doc["extensionsUsed"].clone();
+        let scene = import::gltf_scene(&bytes(&doc)).unwrap();
+        assert_eq!(scene.instances[0].material.iridescence, Some(expected));
+        assert!(scene.instances[0].textures.is_none());
+        let binary = export::glb(&scene).unwrap();
+        let gltf = gltf::Gltf::from_slice(&binary).unwrap();
+        assert!(
+            gltf.extensions_used()
+                .any(|e| e == "KHR_materials_iridescence")
+        );
+        let copy = import::gltf_scene(&binary).unwrap();
+        assert_eq!(copy.instances[0].material.iridescence, Some(expected));
+    }
+}
+
+#[test]
+fn iridescence_rejects_invalid_factors_maps_and_incompatible_extensions() {
+    for extension in [
+        json!({"iridescenceFactor":1.1}),
+        json!({"iridescenceIor":0.9}),
+        json!({"iridescenceThicknessMaximum":-1.}),
+        json!({"iridescenceThicknessMinimum":"200"}),
+        json!({"iridescenceTexture":{"index":99}}),
+        json!({"iridescenceThicknessTexture":{}}),
+        json!(false),
+    ] {
+        let doc = triangle(json!({"KHR_materials_iridescence":extension}));
+        assert!(matches!(
+            import::gltf_scene(&bytes(&doc)),
+            Err(ImportError::Property(_))
+        ));
+    }
+    let doc = triangle(json!({"KHR_materials_iridescence":{}, "KHR_materials_unlit":{}}));
+    assert!(import::gltf_scene(&bytes(&doc)).is_err());
+}
+
+#[test]
+fn cpu_reflection_changes_with_film_angle_on_dielectric_and_metal() {
+    use ironshot::{Camera, Frame, PathTracer, Projection, Rasterizer, shading::DirectionalLight};
+    let mut doc = triangle(json!({"KHR_materials_iridescence":{
+        "iridescenceFactor":1., "iridescenceIor":1.9, "iridescenceThicknessMaximum": 310.
+    }}));
+    doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"] = json!([0.08, 0.08, 0.08, 1.]);
+    let mut scene = import::gltf_scene(&bytes(&doc)).unwrap();
+    scene.lighting.ambient = Vec3::ZERO;
+    let target = Vec3::new(0.25, 0.25, 0.);
+    for metal in [0., 1.] {
+        scene.instances[0].material.metallic = metal;
+        let mut colors = Vec::new();
+        for view in [Vec3::Z, Vec3::new(0.8, 0., 0.6)] {
+            let light = (-view).reflect(Vec3::Z);
+            scene.lighting.lights = vec![DirectionalLight::new(light, Vec3::ONE)];
+            let camera = Camera {
+                eye: target + 2. * view,
+                target,
+                projection: Projection::Orthographic { height: 0.02 },
+                ..Default::default()
+            };
+            let mut frame = Frame::new(5, 5).unwrap();
+            frame.enable_linear();
+            PathTracer {
+                samples: 1,
+                bounces: 1,
+                seed: 0,
+            }
+            .render(&scene, &camera, &mut frame);
+            let color = frame.linear().unwrap()[12];
+            let material = scene.instances[0].material;
+            let expected = material.brdf(Vec3::Z, view, light) * light.z;
+            assert!(color.abs_diff_eq(expected, 0.0002), "{color} vs {expected}");
+            assert!(color.max_element() - color.min_element() > 0.01, "{color}");
+            Rasterizer::default().render(&scene, &camera, &mut frame);
+            assert!(frame.linear().unwrap()[12].abs_diff_eq(expected, 0.002));
+            colors.push(color / color.max_element());
+        }
+        assert!(!colors[0].abs_diff_eq(colors[1], 0.025));
+    }
+}
+
+#[test]
+fn glass_transmission_carries_the_complement_of_film_reflection() {
+    use ironshot::{
+        Camera, Frame, Instance, Material, PathTracer, Projection, glam::Mat4, trace::ThinFilm,
+    };
+    let doc = triangle(json!({
+        "KHR_materials_iridescence":{"iridescenceFactor":1., "iridescenceIor":1.9, "iridescenceThicknessMaximum":310.},
+        "KHR_materials_transmission":{"transmissionFactor":1.},
+        "KHR_materials_ior":{"ior":1.}
+    }));
+    let mut scene = import::gltf_scene(&bytes(&doc)).unwrap();
+    scene.lighting.ambient = Vec3::ZERO;
+    scene.lighting.lights.clear();
+    scene.instances[0].material.roughness = 0.;
+    // A single index-matched boundary in front of an emitter. The two
+    // reflected and transmitted directions see black and white respectively.
+    scene.push(
+        Instance::new(
+            scene.instances[0].mesh.clone(),
+            Material {
+                emission: Vec3::ONE,
+                ..Default::default()
+            },
+        )
+        .with_transform(Mat4::from_translation(-Vec3::Z)),
+    );
+    let target = Vec3::new(0.25, 0.25, 0.);
+    let camera = Camera {
+        eye: target + Vec3::Z,
+        target,
+        projection: Projection::Orthographic { height: 0.02 },
+        ..Default::default()
+    };
+    let mut frame = Frame::new(1, 1).unwrap();
+    frame.enable_linear();
+    PathTracer {
+        samples: 1024,
+        bounces: 1,
+        seed: 17,
+    }
+    .render(&scene, &camera, &mut frame);
+    let expected = Vec3::ONE
+        - ThinFilm {
+            weight: 1.,
+            ior: 1.9,
+            thickness_nm: 310.,
+            variation_nm: 0.,
+        }
+        .reflectance(1., 1., 0.);
+    let actual = frame.linear().unwrap()[0];
+    assert!(
+        actual.abs_diff_eq(expected, 0.004),
+        "{actual} vs {expected}"
+    );
+    assert!(actual.max_element() - actual.min_element() > 0.01);
+}

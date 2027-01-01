@@ -141,13 +141,43 @@ fn main() -> Result<(), Box<dyn Error>> {
         bounces: 2,
         seed: 19,
     };
-    let mut shot = tracer.prepare(&scene);
-    for (i, (_, finish)) in swatches.into_iter().enumerate() {
-        shot = shot.with_openpbr(i, finish)?;
-    }
     let mut frame = Frame::new(width, width * 9 / 16)?;
     frame.enable_linear();
-    shot.render(&camera, &mut frame);
+    let backend = args.next().unwrap_or_else(|| "cpu".into());
+    match backend.as_str() {
+        "cpu" => {
+            let mut shot = tracer.prepare(&scene);
+            for (i, (_, finish)) in swatches.into_iter().enumerate() {
+                shot = shot.with_openpbr(i, finish)?;
+            }
+            shot.render(&camera, &mut frame);
+        }
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        "gpu" | "ray-query" => {
+            use ironshot::{Renderer, gpu::trace::GpuPathTracer};
+            let mut shot = if backend == "gpu" {
+                GpuPathTracer::headless(samples, tracer.bounces)?
+            } else {
+                GpuPathTracer::headless_with_ray_query(samples, tracer.bounces)?
+            };
+            println!(
+                "Adapter {:?}, hardware queries {}",
+                shot.adapter_name(),
+                shot.uses_ray_query()
+            );
+            shot.seed = tracer.seed;
+            for (i, (_, finish)) in swatches.into_iter().enumerate() {
+                shot.set_openpbr(&scene, i, finish)?;
+            }
+            shot.render_frame(&scene, &camera, &mut frame)?;
+        }
+        _ => {
+            return Err(
+                "expected cpu, gpu or ray-query (GPU modes require --features gpu on native)"
+                    .into(),
+            );
+        }
+    }
     Denoiser::new(2).spatial(&mut frame, &scene, &camera)?;
     PostProcess {
         bloom: 0.06,

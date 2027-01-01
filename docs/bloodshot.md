@@ -17,22 +17,43 @@ ironshot project verify-package bundle
 
 Use `--at 90`, `--at f90`, `--at 1.5s`, `--at 250ms` or `--at @name` on the project subcommands. Times round to the nearest frame. End frames are exclusive. `--set` overrides apply to the original JSON before translation. Converting rebases references without copying media. Use a [portable directory](project-package.md) to move the edit. The native film stores resolved marker positions and expands sequence patterns into filenames.
 
+Start with [project init](project-init.md) to build a cut from files, then use [project apply](project-ops.md) to preview edits, write a new revision or restore an earlier one.
+
+## Animated compositions
+
+The [motion study](../examples/bloodshot/motion.json) moves three product shots along a Bézier curve. Each shot is a linked 24 fps project with its own placement and shadow. A 30000/1001 fps parent controls the position, tilt and size of each canvas. Try the same frame before and after moving the package.
+
+```sh
+ironshot project inspect examples/bloodshot/motion.json --at @fan
+ironshot project still examples/bloodshot/motion.json --at @fan -o fan.png
+ironshot project package examples/bloodshot/motion.json -o motion
+ironshot project verify-package motion
+ironshot project still motion/film.json --at @fan -o moved.png
+ironshot measure moved.png fan.png --max-mae 0
+ironshot project render motion/film.json -o motion.mp4
+```
+
+Declare a linked picture source as `{"type":"comp","path":"fan.json"}` inside `media`. Paths in each child resolve beside that file. The parent clip’s `in` is in parent frames. After applying speed, Ironshot samples the child frame containing that time. During a parent exposure, transforms and effects can move while the sampled child picture stays fixed. The child applies its own shutter and retains alpha. Inspect an active composition for `comp_frame` and `comp_layers`.
+
+Use up to four children at one nesting level with a total of 8,294,400 child canvas pixels. Mix sound in the parent. Converting or packaging embeds editable child tracks under `compositions` and rebases their media. Changes to the original child JSON affect live links and invalidate resumable renders. An exported native film keeps the version of those tracks present at conversion.
+
 ## Supported subset
 
 - Version 1, even canvas dimensions from 16 through 7680, up to 32 megapixels and a one-million-frame timeline. Use an integer or a fraction string between 1 and 240 fps. Use shutter angles from 0 through 360 with 1 through 16 samples.
 - Local PNG, JPEG, Radiance HDR, flat OpenEXR, supported [movies](plates.md) and audio files. The importer probes movie and sound streams with ffprobe. Use explicit `audio` and `video` switches to select streams. Solid generators accept constant sRGB `#RRGGBB` and `#RRGGBBAA` colors.
-- Image and EXR sequences with a `files` array or `pattern` and `count`. Filenames may use a run of hashes, `%d` or zero padding such as `%04d`. The numeric origin can be negative. At most 100,000 files per sequence. Picture-clock addressing is available for sequences.
-- Clips with `id`, `src`, `at`, `in`, `duration` and `track`. Tracks stack in ascending order. Clips on one track cannot overlap. Static opacity, pixel rectangles, contain, cover, stretch, normal blending, gain in dB, fades and scalar speed are supported. Set `audio` to false for reverse playback or a freeze. Positive speed changes resample the audio and change its pitch.
+- Image and EXR sequences with a `files` array or `pattern` and `count`. Filenames may use a run of hashes, `%d` or zero padding such as `%04d`. The numeric origin can be negative. At most 100,000 files per sequence. Set `"clock":"pictures"` at speed 1 to count original sequence or movie pictures. Movie indexing probes up to one million presentation timestamps and maps audio boundaries to them. Seeking a picture may decode from the beginning. Time-based playback remains the default.
+- Clips with `id`, `src`, `at`, `in`, `duration` and `track`. Tracks stack in ascending order. Clips on one track cannot overlap. Static opacity, pixel rectangles, contain, cover, stretch, [ten blend modes](blend-modes.md), gain in dB, fades and scalar speed are supported. Set `audio` to false for reverse playback or a freeze. Positive speed changes resample the audio and change its pitch.
+- [Placement and transform curves](plate-transform.md), animated crop alignment and [16 clip effects](bloodshot-effects.md), including keys, grading, masks and corner pinning.
 - Fixed markers and clip anchors with a signed frame offset relative to start or end.
 
 ## Limits
 
-Unknown fields, effects, nonempty groups, nested compositions, unsupported generators, speed ramps and transform curves fail import. Ironshot uses its own sampling, filtering, linear-light blending and audio mixer. Cross-engine pixel and sample identity is unverified. Validation prepares the timeline without decoding every image or sound sample. Video and audio can still fail during rendering.
+Unknown fields, nonempty groups or events, unsupported generators, deeper compositions, speed ramps, LUT and light-wrap effects fail import. Ironshot uses its own sampling, filtering, linear-light blending and audio mixer. Cross-engine pixel and sample identity is unverified. Validation prepares the timeline without decoding every image or sound sample. Video and audio can still fail during rendering.
 
-The [CLI tests](../tests/bloodshot.rs) exercise conversion, anchored markers, negative sequence origins, reverse and hold, rejected edits, a direct seek against a sequential decode, MP4 rate and a sample-counted WAV excerpt.
+The [composition tests](../tests/compositions.rs) check frame mapping, direct seeks, reverse, hold, layering, relocation and cache invalidation. The [CLI tests](../tests/bloodshot.rs) exercise conversion, anchored markers, negative sequence origins, reverse and hold, rejected edits, a direct seek against a sequential decode, MP4 rate and a sample-counted WAV excerpt.
 
 ## Native fields
 
 Use `"rate": [30000, 1001]` instead of integer `fps` for fractional rates. The native root can also carry `size`, `markers`, `shutter_samples` and `shutter_deg`. Explicit CLI dimensions and frame rates take precedence. The mixer computes each 48 kHz sample boundary independently.
 
-Choose one of `plate`, `plate_files` or `solid` for a picture layer. A solid is straight scene-linear RGBA in [0, 1]. Set `fit` to `stretch` for a full-frame color. An explicit file array starts at index zero. `plate_rate` overrides the source cadence using a numerator and denominator. `plate_rect` sets a normalized top-left rectangle [x, y, width, height] that clips the fitted image. `plate_keys` pairs local output frames with source seconds and must cover both endpoints. `plate_exposure` applies −32 through +32 stops before compositing.
+Choose one of `plate`, `plate_files`, `composition` or `solid` for a picture layer. A solid is straight scene-linear RGBA in [0, 1]. Set `fit` to `stretch` for a full-frame color. An explicit file array starts at index zero. `plate_rate` overrides the source cadence using a numerator and denominator. `plate_rect` sets a normalized top-left rectangle [x, y, width, height] that clips the fitted image. `plate_keys` pairs local output frames with source seconds and must cover both endpoints. `plate_exposure` applies −32 through +32 stops before compositing.

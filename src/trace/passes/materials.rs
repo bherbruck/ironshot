@@ -85,6 +85,7 @@ fn material_key(part: &Instance) -> impl Eq + std::hash::Hash + use<> {
         emission,
         base_ior,
         abbe,
+        iridescence,
         clearcoat,
         coat_roughness,
         coat_ior,
@@ -103,19 +104,24 @@ fn material_key(part: &Instance) -> impl Eq + std::hash::Hash + use<> {
     };
     let maps = part.textures.as_deref().map(|m| {
         let bindings = [
-            &m.base_color,
-            &m.metallic_roughness,
-            &m.normal,
-            &m.emission,
-            &m.transmission,
+            m.base_color.as_ref(),
+            m.metallic_roughness.as_ref(),
+            m.normal.as_ref(),
+            m.emission.as_ref(),
+            m.transmission_texture(),
+            m.thickness_texture(),
+            m.iridescence_texture(),
+            m.iridescence_thickness_texture(),
         ];
         (
             bits(m.normal_scale),
-            bindings.map(|m| m.as_ref().map(sampler)),
+            m.thickness_factor().map(bits),
+            bindings.map(|m| m.map(sampler)),
         )
     });
     (
         alpha,
+        iridescence.map(|film| [film.factor, film.ior, film.minimum_nm, film.maximum_nm].map(bits)),
         [albedo, emission, absorption, tangent].map(|v| v.to_array().map(bits)),
         [
             opacity,

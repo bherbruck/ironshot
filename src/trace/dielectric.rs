@@ -33,7 +33,7 @@ pub(super) struct Media {
 
 pub(super) struct Event {
     pub direction: Vec3,
-    pub factor: f32,
+    pub factor: Vec3,
     pub transmitted: bool,
     pub eta: f32,
 }
@@ -125,8 +125,8 @@ impl Media {
             visible(v, slopes, sample.disk(dim))
         };
         let cos_in = v.dot(h).clamp(0.0, 1.0);
-        let (reflectance, cos_out) = fresnel(cos_in, eta);
-        let transmitted = sample.draw(dim + 2) >= reflectance;
+        let (reflectance, probability, cos_out) = interface(mat, cos_in, eta);
+        let transmitted = sample.draw(dim + 2) >= probability;
         let l = if transmitted {
             -eta * v + (eta * cos_in - cos_out) * h
         } else {
@@ -142,9 +142,9 @@ impl Media {
             } else {
                 self.current = self.outer.pop();
             }
-            masking * eta * eta
+            ((Vec3::ONE - reflectance) / (1. - probability)) * (masking * eta * eta)
         } else {
-            masking
+            (reflectance / probability) * masking
         };
         Some(Event {
             direction: (x * l.x + y * l.y + normal * l.z).normalize(),
@@ -158,11 +158,31 @@ impl Media {
 /// Reflection response times cosine, and the matching visible-normal PDF.
 pub(super) fn reflection(mat: &Material, n: Vec3, view: Vec3, dir: Vec3, eta: f32) -> (Vec3, f32) {
     let h = (view + dir).normalize_or_zero();
-    let f = fresnel(view.dot(h).clamp(0.0, 1.0), eta).0;
-    let pdf = f * mat.specular_pdf(n, view, dir);
+    let (f, probability, _) = interface(mat, view.dot(h).clamp(0.0, 1.0), eta);
+    let kernel = mat.specular_pdf(n, view, dir);
     let (x, y) = mat.basis(n);
     let local = Vec3::new(dir.dot(x), dir.dot(y), dir.dot(n));
-    (Vec3::splat(pdf * smith(local, mat.slopes())), pdf)
+    (
+        f * kernel * smith(local, mat.slopes()),
+        probability * kernel,
+    )
+}
+
+// Use one direction for all three bands and compensate each channel by
+// the branch probability. For inside hits use the reciprocal air-side
+// angle. Total internal reflection keeps its unit weight.
+fn interface(mat: &Material, cosine: f32, eta: f32) -> (Vec3, f32, f32) {
+    let (plain, outside) = fresnel(cosine, eta);
+    let Some(film) = mat.iridescence.filter(|f| f.active() && plain < 1.) else {
+        return (Vec3::splat(plain), plain, outside);
+    };
+    let coated = if eta > 1. {
+        film.dielectric(outside, eta, mat.roughness)
+    } else {
+        film.dielectric(cosine, eta.recip(), mat.roughness)
+    };
+    let rgb = Vec3::splat(plain).lerp(coated, film.factor);
+    (rgb, rgb.element_sum() / 3., outside)
 }
 
 fn smith(w: Vec3, slopes: Vec2) -> f32 {
@@ -216,6 +236,24 @@ mod tests {
     }
 
     #[test]
+    fn thin_film_is_reciprocal_and_preserves_total_internal_reflection() {
+        let glass = Material {
+            iridescence: Some(crate::shading::Iridescence {
+                factor: 0.7,
+                maximum_nm: 320.,
+                ior: 1.9,
+                ..Default::default()
+            }),
+            ..Material::glass()
+        };
+        let (front, p, out) = interface(&glass, 0.75, glass.base_ior.recip());
+        let (back, q, incident) = interface(&glass, out, glass.base_ior);
+        assert!((incident - 0.75).abs() < 1e-6);
+        assert!(front.abs_diff_eq(back, 1e-6) && (p - q).abs() < 1e-6);
+        assert_eq!(interface(&glass, 0.1, glass.base_ior), (Vec3::ONE, 1., 0.));
+    }
+
+    #[test]
     fn parallel_slab_restores_slope_and_radiance() {
         let material = Material {
             transmission: 1.0,
@@ -238,6 +276,6 @@ mod tests {
             .unwrap();
         assert!(exit.transmitted && !media.inside());
         assert!(exit.direction.abs_diff_eq(-input, 1e-5));
-        assert!((exit.factor * entry.factor - 1.0).abs() < 1e-5);
+        assert!((exit.factor * entry.factor).abs_diff_eq(Vec3::ONE, 1e-5));
     }
 }

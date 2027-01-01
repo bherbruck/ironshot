@@ -8,7 +8,8 @@ pub struct GifEncoder {
     writer: gif::Encoder<Vec<u8>>,
     width: u16,
     height: u16,
-    fps: u32,
+    numerator: u32,
+    denominator: u32,
     frames: u32,
 }
 
@@ -16,10 +17,21 @@ pub struct GifEncoder {
 impl GifEncoder {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     pub fn new(width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        Self::with_rate(width, height, fps, 1)
+    }
+
+    /// Supply an exact film rate, for example 30000/1001.
+    pub fn with_rate(
+        width: u32,
+        height: u32,
+        numerator: u32,
+        denominator: u32,
+    ) -> Result<Self, String> {
         if !(1..=1280).contains(&width) || !(1..=1280).contains(&height) {
             return Err("GIF dimensions must be between 1 and 1280 pixels".into());
         }
-        if !(1..=50).contains(&fps) {
+        if denominator == 0 || !(denominator..=denominator.saturating_mul(50)).contains(&numerator)
+        {
             return Err("GIF rate must be between 1 and 50 fps".into());
         }
         let (width, height) = (width as u16, height as u16);
@@ -32,7 +44,8 @@ impl GifEncoder {
             writer,
             width,
             height,
-            fps,
+            numerator,
+            denominator,
             frames: 0,
         })
     }
@@ -44,9 +57,12 @@ impl GifEncoder {
         // Quantization owns the incoming Wasm buffer and can update it in place.
         let mut frame = gif::Frame::from_rgba_speed(self.width, self.height, &mut rgba, 12);
         // GIF durations are integral centiseconds. Round absolute boundaries
-        // to avoid cumulative timing drift at 12, 24 and 48 fps.
-        let time = |index: u64| (index * 100 + u64::from(self.fps / 2)) / u64::from(self.fps);
-        let index = u64::from(self.frames);
+        // instead of accumulating errors from rounded frame lengths.
+        let time = |index: u128| {
+            (index * 100 * u128::from(self.denominator) + u128::from(self.numerator / 2))
+                / u128::from(self.numerator)
+        };
+        let index = u128::from(self.frames);
         frame.delay = (time(index + 1) - time(index)) as u16;
         self.writer.write_frame(&frame).map_err(|e| e.to_string())?;
         if self.writer.get_ref().len() > 128 * 1024 * 1024 {
@@ -89,6 +105,27 @@ mod tests {
             assert!(reader.read_next_frame().unwrap().is_none());
             assert_eq!(delay, 9600 / fps);
         }
+    }
+
+    #[test]
+    fn ntsc_gif_rounds_each_absolute_boundary() {
+        for rate in [24000, 30000, 48000] {
+            let mut gif = GifEncoder::with_rate(1, 1, rate, 1001).unwrap();
+            for _ in 0..600 {
+                gif.push(vec![0, 0, 0, 255]).unwrap();
+            }
+            let bytes = gif.finish().unwrap();
+            let mut reader = gif::DecodeOptions::new()
+                .read_info(bytes.as_slice())
+                .unwrap();
+            let mut delay = 0;
+            for index in 1..=600 {
+                delay += u32::from(reader.read_next_frame().unwrap().unwrap().delay);
+                assert_eq!(delay, (index * 100100 + rate / 2) / rate);
+            }
+        }
+        assert!(GifEncoder::with_rate(1, 1, 60000, 1001).is_err());
+        assert!(GifEncoder::with_rate(1, 1, 1, 0).is_err());
     }
 
     #[test]

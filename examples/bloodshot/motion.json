@@ -1,0 +1,570 @@
+{
+  "version": 1,
+  "size": [960, 540],
+  "rate": "30000/1001",
+  "media": {
+    "paper": {
+      "type": "solid",
+      "color": "#E4E5E3"
+    },
+    "ink": {
+      "type": "solid",
+      "color": "#C2C5C8"
+    },
+    "accent": {
+      "type": "solid",
+      "color": "#F15A27"
+    },
+    "assembly": {
+      "type": "comp",
+      "path": "assembly.json"
+    },
+    "alloy": {
+      "type": "comp",
+      "path": "alloy.json"
+    },
+    "fan": {
+      "type": "comp",
+      "path": "fan.json"
+    }
+  },
+  "markers": {
+    "assembly": 0,
+    "alloy": 48,
+    "fan": 96
+  },
+  "clips": [
+    {
+      "id": "paper",
+      "src": "paper",
+      "track": 0,
+      "at": 0,
+      "in": 0,
+      "duration": 144
+    },
+    {
+      "id": "card0",
+      "src": "fan",
+      "track": 1,
+      "at": 0,
+      "in": 0,
+      "duration": 48,
+      "rect": [96, 40, 768, 460],
+      "transform": {
+        "tx": [
+          { "at": 0, "value": -704 },
+          {
+            "at": 30,
+            "value": -704,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": -1408 }
+        ],
+        "scale_x": [
+          { "at": 0, "value": 0.88 },
+          {
+            "at": 30,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 0.88 }
+        ],
+        "scale_y": [
+          { "at": 0, "value": 0.88 },
+          {
+            "at": 30,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 0.88 }
+        ],
+        "rotation": [
+          { "at": 0, "value": -3 },
+          {
+            "at": 30,
+            "value": -3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": -3 }
+        ]
+      }
+    },
+    {
+      "id": "card1",
+      "src": "assembly",
+      "track": 2,
+      "at": 0,
+      "in": 0,
+      "duration": 96,
+      "rect": [96, 40, 768, 460],
+      "transform": {
+        "tx": [
+          { "at": 0, "value": 0 },
+          {
+            "at": 30,
+            "value": 0,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": -704 },
+          {
+            "at": 78,
+            "value": -704,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": -1408 }
+        ],
+        "scale_x": [
+          { "at": 0, "value": 1 },
+          {
+            "at": 30,
+            "value": 1,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 0.88 },
+          {
+            "at": 78,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": 0.88 }
+        ],
+        "scale_y": [
+          { "at": 0, "value": 1 },
+          {
+            "at": 30,
+            "value": 1,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 0.88 },
+          {
+            "at": 78,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": 0.88 }
+        ],
+        "rotation": [
+          { "at": 0, "value": 0 },
+          {
+            "at": 30,
+            "value": 0,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": -3 },
+          {
+            "at": 78,
+            "value": -3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": -3 }
+        ]
+      }
+    },
+    {
+      "id": "card2",
+      "src": "alloy",
+      "track": 3,
+      "at": 0,
+      "in": 0,
+      "duration": 144,
+      "rect": [96, 40, 768, 460],
+      "transform": {
+        "tx": [
+          { "at": 0, "value": 704 },
+          {
+            "at": 30,
+            "value": 704,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 0 },
+          {
+            "at": 78,
+            "value": 0,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": -704 },
+          {
+            "at": 126,
+            "value": -704,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 144, "value": -1408 }
+        ],
+        "scale_x": [
+          { "at": 0, "value": 0.88 },
+          {
+            "at": 30,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 1 },
+          {
+            "at": 78,
+            "value": 1,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": 0.88 },
+          {
+            "at": 126,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 144, "value": 0.88 }
+        ],
+        "scale_y": [
+          { "at": 0, "value": 0.88 },
+          {
+            "at": 30,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 1 },
+          {
+            "at": 78,
+            "value": 1,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": 0.88 },
+          {
+            "at": 126,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 144, "value": 0.88 }
+        ],
+        "rotation": [
+          { "at": 0, "value": 3 },
+          {
+            "at": 30,
+            "value": 3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 0 },
+          {
+            "at": 78,
+            "value": 0,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": -3 },
+          {
+            "at": 126,
+            "value": -3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 144, "value": -3 }
+        ]
+      }
+    },
+    {
+      "id": "card3",
+      "src": "fan",
+      "track": 4,
+      "at": 30,
+      "in": 30,
+      "duration": 114,
+      "rect": [96, 40, 768, 460],
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 1408,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 704 },
+          {
+            "at": 48,
+            "value": 704,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 66, "value": 0 },
+          {
+            "at": 96,
+            "value": 0,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 114, "value": -704 }
+        ],
+        "scale_x": [
+          {
+            "at": 0,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 0.88 },
+          {
+            "at": 48,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 66, "value": 1 },
+          {
+            "at": 96,
+            "value": 1,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 114, "value": 0.88 }
+        ],
+        "scale_y": [
+          {
+            "at": 0,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 0.88 },
+          {
+            "at": 48,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 66, "value": 1 },
+          {
+            "at": 96,
+            "value": 1,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 114, "value": 0.88 }
+        ],
+        "rotation": [
+          {
+            "at": 0,
+            "value": 3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 3 },
+          {
+            "at": 48,
+            "value": 3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 66, "value": 0 },
+          {
+            "at": 96,
+            "value": 0,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 114, "value": -3 }
+        ]
+      }
+    },
+    {
+      "id": "card4",
+      "src": "assembly",
+      "track": 5,
+      "at": 78,
+      "in": 78,
+      "duration": 66,
+      "rect": [96, 40, 768, 460],
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 1408,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 704 },
+          {
+            "at": 48,
+            "value": 704,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 66, "value": 0 }
+        ],
+        "scale_x": [
+          {
+            "at": 0,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 0.88 },
+          {
+            "at": 48,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 66, "value": 1 }
+        ],
+        "scale_y": [
+          {
+            "at": 0,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 0.88 },
+          {
+            "at": 48,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 66, "value": 1 }
+        ],
+        "rotation": [
+          {
+            "at": 0,
+            "value": 3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 3 },
+          {
+            "at": 48,
+            "value": 3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 66, "value": 0 }
+        ]
+      }
+    },
+    {
+      "id": "card5",
+      "src": "alloy",
+      "track": 6,
+      "at": 126,
+      "in": 126,
+      "duration": 18,
+      "rect": [96, 40, 768, 460],
+      "transform": {
+        "tx": [
+          {
+            "at": 0,
+            "value": 1408,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 704 }
+        ],
+        "scale_x": [
+          {
+            "at": 0,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 0.88 }
+        ],
+        "scale_y": [
+          {
+            "at": 0,
+            "value": 0.88,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 0.88 }
+        ],
+        "rotation": [
+          {
+            "at": 0,
+            "value": 3,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 18, "value": 3 }
+        ]
+      }
+    },
+    {
+      "id": "line0",
+      "src": "ink",
+      "track": 7,
+      "at": 0,
+      "in": 0,
+      "duration": 144,
+      "rect": [388, 508, 56, 4]
+    },
+    {
+      "id": "line1",
+      "src": "ink",
+      "track": 8,
+      "at": 0,
+      "in": 0,
+      "duration": 144,
+      "rect": [452, 508, 56, 4]
+    },
+    {
+      "id": "line2",
+      "src": "ink",
+      "track": 9,
+      "at": 0,
+      "in": 0,
+      "duration": 144,
+      "rect": [516, 508, 56, 4]
+    },
+    {
+      "id": "indicator",
+      "src": "accent",
+      "track": 10,
+      "at": 0,
+      "in": 0,
+      "duration": 144,
+      "rect": [388, 508, 56, 4],
+      "transform": {
+        "tx": [
+          { "at": 0, "value": 0 },
+          {
+            "at": 30,
+            "value": 0,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 48, "value": 64 },
+          {
+            "at": 78,
+            "value": 64,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 96, "value": 128 },
+          {
+            "at": 126,
+            "value": 128,
+            "ease": "bezier",
+            "bezier": [0.55, 0, 0.16, 1]
+          },
+          { "at": 144, "value": 0 }
+        ]
+      }
+    }
+  ]
+}

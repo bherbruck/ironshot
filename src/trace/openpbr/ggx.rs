@@ -59,14 +59,14 @@ impl Ggx {
     }
 }
 
-pub(super) const NODES: usize = 17;
-const SIDE: usize = 32;
+pub(crate) const NODES: usize = 17;
+pub(crate) const SIDE: usize = 32;
 const STRETCH: usize = 8;
-const HEADINGS: usize = 5;
+pub(crate) const HEADINGS: usize = 5;
 const DRAWS: usize = 256;
 
 #[derive(Default, Clone, Copy)]
-pub(super) struct Energy {
+pub(crate) struct Energy {
     // Integrals of 1, (1 - V.H)^5 and the F82 correction.
     pub moments: Vec3,
     film: [f32; NODES],
@@ -152,7 +152,7 @@ fn slice(stretch: usize, heading: usize, view_z: f32, roughness: f32) -> Energy 
     row(y).mix(row(y + 1), v)
 }
 
-fn lookup(v: Vec3, roughness: f32, aspect: f32) -> Energy {
+pub(crate) fn lookup(v: Vec3, roughness: f32, aspect: f32) -> Energy {
     if aspect == 1. {
         return slice(0, 0, v.z, roughness);
     }

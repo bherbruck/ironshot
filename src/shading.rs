@@ -3,11 +3,13 @@
 
 mod environment;
 mod grade;
+mod iridescence;
 mod material;
 mod punctual;
 mod studio;
 pub use environment::{AreaLight, Hdri, HdriError};
 pub use grade::{ToneMap, srgb};
+pub use iridescence::Iridescence;
 pub use material::{AlphaMode, Material};
 pub use punctual::{PunctualLight, Spot};
 pub use studio::Studio;
@@ -131,7 +133,16 @@ impl Lighting {
             let reflected = f + (1.0 - f) * edge;
             // Approximate a thin pane against the backdrop. The path tracer
             // resolves actual thickness and absorption at exit intersections.
-            ambient = ambient.lerp(self.background.lerp(self.ambient, reflected), transmission);
+            let mut pane = self.background.lerp(self.ambient, reflected);
+            if let Some(film) = material.iridescence.filter(|f| f.active()) {
+                let coated =
+                    film.dielectric(normal.dot(view), material.base_ior, material.roughness);
+                pane = pane.lerp(
+                    self.background + (self.ambient - self.background) * coated,
+                    film.factor,
+                );
+            }
+            ambient = ambient.lerp(pane, transmission);
         }
         match self.studio {
             Some(studio) if transmission > 0.0 => {
@@ -172,6 +183,8 @@ impl Lighting {
             * (1. - edge * (1. - material.roughness))
             * (1.0 - material.metallic)
             * (1.0 - material.transmission);
+        let (f, diffuse) =
+            material.film_response(normal.dot(view), f, diffuse, 1. - material.transmission);
         let mirror = hdri.radiance(dir);
         let mean = hdri.mean();
         let mut color = diffuse * mean + f * mirror.lerp(mean, material.alpha());

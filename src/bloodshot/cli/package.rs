@@ -74,8 +74,26 @@ fn local(root: &Path, name: &str, pattern: bool) -> Result<PathBuf> {
 // probe as well as checking the final resolved paths supplied to the copier.
 fn check_media(input: &Input, root: &Path) -> Result<()> {
     let document = crate::batch::project(&input.file, &input.overrides)?;
+    check_document(&document, root, false)
+}
+
+fn check_document(document: &Value, root: &Path, child: bool) -> Result<()> {
     if let Some(media) = document["media"].as_object() {
         for source in media.values() {
+            if source["type"] == "comp" {
+                ensure!(!child, "nested child composition");
+                let file = local(
+                    root,
+                    source["path"].as_str().context("composition path")?,
+                    false,
+                )?;
+                ensure!(
+                    file.metadata()?.len() <= 16 * 1024 * 1024,
+                    "child JSON exceeds 16 MiB"
+                );
+                let doc = crate::batch::project(&file, &[])?;
+                check_document(&doc, parent(&file), true)?;
+            }
             if let Some(name) = source.as_str() {
                 local(root, name, false)?;
             }

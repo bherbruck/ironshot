@@ -115,6 +115,21 @@ impl Materials {
                 json!({"clearcoatFactor":m.clearcoat,"clearcoatRoughnessFactor":m.coat_roughness}),
             );
         }
+        if let Some(film) = m.iridescence {
+            let mut extension = json!({
+                "iridescenceFactor": film.factor,
+                "iridescenceIor": film.ior,
+                "iridescenceThicknessMinimum": film.minimum_nm,
+                "iridescenceThicknessMaximum": film.maximum_nm,
+            });
+            if let Some(map) = textures.and_then(TextureSet::iridescence_texture) {
+                extension["iridescenceTexture"] = self.texture(map, data)?;
+            }
+            if let Some(map) = textures.and_then(TextureSet::iridescence_thickness_texture) {
+                extension["iridescenceThicknessTexture"] = self.texture(map, data)?;
+            }
+            extensions.insert("KHR_materials_iridescence".into(), extension);
+        }
         let mut transmission = json!({"transmissionFactor":m.transmission});
         let thickness = textures.and_then(TextureSet::thickness);
         if let Some(maps) = textures {

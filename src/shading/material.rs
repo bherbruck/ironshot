@@ -1,7 +1,7 @@
 //! CAD surface presets and the common reflection evaluator.
 //! The anisotropic GGX lobe follows Bloodshot's src/linux/trace/bsdf.c.
 
-use super::{dielectric, radiance_valid, slope, srgb};
+use super::{Iridescence, dielectric, radiance_valid, slope, srgb};
 use glam::{Vec2, Vec3};
 use std::f32::consts::FRAC_1_PI;
 
@@ -39,6 +39,8 @@ pub struct Material {
     /// Applies to transmitting solids with [Self::base_ior] above one.
     /// The rasterizer uses the reference index only.
     pub abbe: f32,
+    /// Optional glTF interference film below the clearcoat. CPU shading only.
+    pub iridescence: Option<Iridescence>,
     /// Fraction of the surface covered by a dielectric coating.
     pub clearcoat: f32,
     pub coat_roughness: f32,
@@ -75,6 +77,7 @@ impl Default for Material {
             emission: Vec3::ZERO,
             base_ior: 1.5,
             abbe: 0.0,
+            iridescence: None,
             clearcoat: 0.0,
             coat_roughness: 0.187,
             coat_ior: 1.5,
@@ -195,6 +198,7 @@ impl Material {
             && self.phase_g.abs() < 1.0
             && self.abbe.is_finite()
             && self.abbe >= 0.0
+            && self.iridescence.is_none_or(Iridescence::is_valid)
             && (self.transmission == 0.0 || self.cauchy_b() <= 0.1)
             && self.tangent.try_normalize().is_some()
             && (-1.0..=1.0).contains(&self.anisotropy)
@@ -284,6 +288,37 @@ impl Material {
         Vec3::splat(dielectric(self.base_ior)).lerp(self.albedo, self.metallic)
     }
 
+    // The same base-layer film colors the sampled GGX response, analytic
+    // studio and preview environment. Preserve the uncoated diffuse estimate
+    // supplied by each and attenuate only its dielectric portion.
+    #[inline]
+    pub(super) fn film_response(
+        &self,
+        cosine: f32,
+        fresnel: Vec3,
+        diffuse: Vec3,
+        scale: f32,
+    ) -> (Vec3, Vec3) {
+        let Some(film) = self.iridescence.filter(|f| f.active()) else {
+            return (fresnel, diffuse);
+        };
+        let mut coated = Vec3::ZERO;
+        if self.metallic < 1. {
+            coated = film.dielectric(cosine, self.base_ior, self.roughness);
+        }
+        let transmitted = self.albedo * (Vec3::ONE - coated) * ((1. - self.metallic) * scale);
+        if self.metallic > 0. {
+            coated = coated.lerp(
+                film.metal(cosine, self.albedo, self.roughness),
+                self.metallic,
+            );
+        }
+        (
+            fresnel.lerp(coated, film.factor),
+            diffuse.lerp(transmitted, film.factor),
+        )
+    }
+
     /// Solid-angle density for a reflected direction under GGX visible normal
     /// sampling of the base lobe. Directions point away from the surface.
     #[inline]
@@ -326,7 +361,8 @@ impl Material {
         // Metallic blends conductor and dielectric BRDFs. Only the dielectric
         // Fresnel term attenuates diffuse light in the nonconducting fraction.
         let kd = (1.0 - dielectric(self.base_ior)) * (1.0 - edge);
-        let mut diffuse = self.albedo * (kd * (1.0 - self.metallic) * FRAC_1_PI);
+        let diffuse = self.albedo * (kd * (1.0 - self.metallic) * FRAC_1_PI);
+        let (fresnel, mut diffuse) = self.film_response(vh, fresnel, diffuse, FRAC_1_PI);
         diffuse *= 1.0 - self.transmission;
         if self.subsurface > 0.0 {
             // Burley's local approximation to Hanrahan–Krueger scattering.

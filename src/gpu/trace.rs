@@ -19,6 +19,8 @@
 //! Camera, bounce and shadow rays reject cutouts and sample fractional
 //! surface coverage. Picking always uses the nearest positive coverage.
 //! Enable [GpuPathTracer::transparent] for straight-alpha image output.
+//! Attach opaque [OpenPBR finishes](GpuPathTracer::set_openpbr) to individual
+//! instances. The ordinary shader omits these tables and scattering functions.
 //!
 //! Native hosts can use `GpuPathTracer::render_lighting` to capture ten
 //! additive passes and optional [light groups](crate::trace::passes::LightGroups)
@@ -35,6 +37,7 @@ mod fiber;
 #[cfg(not(target_arch = "wasm32"))]
 mod hardware;
 mod importance;
+mod openpbr;
 mod pipeline;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -51,6 +54,12 @@ use crate::{
 use pipeline::{Pass, Pipelines};
 use wgpu::{Buffer, Device, Queue, Texture};
 pub(crate) use world::World;
+
+#[derive(Clone, Default, PartialEq)]
+struct Bindings {
+    fibers: fiber::Models,
+    openpbr: openpbr::Finishes,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Settings {
@@ -113,7 +122,7 @@ pub struct GpuPathTracer {
     queue: Queue,
     adapter_name: Option<String>,
     pipelines: Pipelines,
-    fibers: fiber::Models,
+    bindings: Bindings,
     volumes: volume::Grids,
     world: Option<World>,
     image: Option<Image>,
@@ -258,7 +267,7 @@ impl GpuPathTracer {
             device,
             queue,
             pipelines,
-            fibers: Default::default(),
+            bindings: Default::default(),
             volumes: Default::default(),
             transparent: false,
             samples,
@@ -384,7 +393,9 @@ impl GpuPathTracer {
             self.reset();
         }
         if self.world.as_ref().is_none_or(|w| {
-            w.fibers != self.fibers || !volume::same(&w.volumes, &self.volumes) || !w.matches(scene)
+            w.bindings != self.bindings
+                || !volume::same(&w.volumes, &self.volumes)
+                || !w.matches(scene)
         }) {
             self.world = Some(World::with_media(
                 &self.device,
@@ -392,7 +403,7 @@ impl GpuPathTracer {
                 scene,
                 self.world.as_ref(),
                 self.uses_ray_query(),
-                &self.fibers,
+                &self.bindings,
                 &self.volumes,
             )?);
             self.reset();

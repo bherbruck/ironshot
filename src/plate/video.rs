@@ -18,6 +18,7 @@ use color::Color;
 const FORMATS: &str = "mov,matroska,avi,gif";
 
 pub(super) struct Decoder {
+    pictures: bool,
     path: PathBuf,
     fps: FrameRate,
     color: Option<Arc<Color>>,
@@ -25,8 +26,9 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(path: PathBuf, fps: FrameRate) -> Self {
+    pub fn new(path: PathBuf, fps: FrameRate, pictures: bool) -> Self {
         Self {
+            pictures,
             path,
             fps,
             color: None,
@@ -86,15 +88,20 @@ impl Decoder {
         // frames. Keeping timestamps avoids drifting onto a different cadence.
         let fps = self.fps;
         let step = u64::from(fps.numerator());
-        let start_index = if fps.denominator() == 1 {
+        let start_index = if self.pictures {
+            0
+        } else if fps.denominator() == 1 {
             (index / step).saturating_sub(2) * step
         } else {
             index.saturating_sub((fps.as_f64() * 2.).ceil() as u64)
         };
         let skip = index - start_index;
         let start = fps.time(start_index).as_secs_f64();
-        let mut filter =
-            format!("fps=fps={fps}:start_time={start}:round=near,trim=start_frame={skip}");
+        let mut filter = if self.pictures {
+            format!("trim=start_frame={index}")
+        } else {
+            format!("fps=fps={fps}:start_time={start}:round=near,trim=start_frame={skip}")
+        };
         let format = match color.as_ref() {
             Color::Sdr => "rgba",
             Color::Hdr(hdr) => {

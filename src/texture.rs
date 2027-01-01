@@ -40,9 +40,9 @@ pub struct Texture {
     width: u32,
     height: u32,
     bytes: Arc<Vec<u8>>,
-    // Transmission and thickness form one optical binding. Keeping its
-    // optional second sampler here preserves existing TextureSet literals.
-    thickness: Option<Arc<Thickness>>,
+    // Keep optional optical samplers together without invalidating existing
+    // TextureSet struct literals. Only read on the transmission binding.
+    optics: Option<Arc<Optics>>,
 }
 
 impl fmt::Debug for Texture {
@@ -66,7 +66,7 @@ impl Texture {
             width,
             height,
             bytes: Arc::new(bytes),
-            thickness: None,
+            optics: None,
         })
     }
     pub fn width(&self) -> u32 {
@@ -212,10 +212,17 @@ impl TextureMap {
 pub(crate) struct Thickness {
     pub map: TextureMap,
     pub factor: f32,
-    // A missing transmission map uses a neutral red multiplier internally.
-    pub implicit_transmission: bool,
     #[cfg(feature = "import")]
     pub source: Option<Attenuation>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Optics {
+    pub thickness: Option<Thickness>,
+    pub intensity: Option<TextureMap>,
+    pub film: Option<TextureMap>,
+    // A missing transmission map uses a neutral red multiplier internally.
+    implicit_transmission: bool,
 }
 
 // Preserve authored distance and color (including exact black) across a GLB
@@ -235,9 +242,9 @@ pub struct TextureSet {
     /// Roughness in the green channel and metallic in blue.
     pub metallic_roughness: Option<TextureMap>,
     pub emission: Option<TextureMap>,
-    /// Red-channel strength for dielectric transmission. When using a thickness
-    /// map, set this first. [Self::transmission_texture] excludes the neutral
-    /// placeholder used by thickness-only materials.
+    /// Red-channel strength for dielectric transmission. When using volume
+    /// thickness or iridescence maps, set this first. [Self::transmission_texture]
+    /// excludes any neutral placeholder for those bindings.
     pub transmission: Option<TextureMap>,
     /// Tangent-space normal in the glTF (+Y) convention.
     pub normal: Option<TextureMap>,
@@ -267,46 +274,103 @@ impl TextureSet {
     #[must_use]
     pub fn with_thickness_texture(mut self, mut map: TextureMap, factor: f32) -> Self {
         // Never propagate a nested optical binding from a reused image.
-        map.texture.thickness = None;
-        let implicit_transmission = self.transmission_texture().is_none();
+        map.texture.optics = None;
         self.attach_thickness(Thickness {
             map,
             factor,
-            implicit_transmission,
             #[cfg(feature = "import")]
             source: None,
         });
         self
     }
 
-    pub(crate) fn attach_thickness(&mut self, thickness: Thickness) {
+    fn optics_mut(&mut self) -> &mut Optics {
         static WHITE: LazyLock<Texture> =
             LazyLock::new(|| Texture::from_rgba8(1, 1, vec![255; 4]).unwrap());
-        self.transmission
+        let implicit_transmission = self.transmission.is_none();
+        let slot = &mut self
+            .transmission
             .get_or_insert_with(|| TextureMap::new(WHITE.clone()))
             .texture
-            .thickness = Some(Arc::new(thickness));
+            .optics;
+        Arc::make_mut(slot.get_or_insert_with(|| {
+            Arc::new(Optics {
+                implicit_transmission,
+                ..Default::default()
+            })
+        }))
+    }
+
+    pub(crate) fn attach_thickness(&mut self, thickness: Thickness) {
+        self.optics_mut().thickness = Some(thickness);
+    }
+
+    fn optics(&self) -> Option<&Optics> {
+        self.transmission.as_ref()?.texture.optics.as_deref()
     }
 
     pub(crate) fn thickness(&self) -> Option<&Thickness> {
-        self.transmission.as_ref()?.texture.thickness.as_deref()
+        self.optics()?.thickness.as_ref()
     }
 
     #[cfg(feature = "import")]
-    pub(crate) fn take_thickness(&mut self) -> Option<Thickness> {
+    pub(crate) fn take_optics(&mut self) -> Option<Optics> {
         self.transmission
             .as_mut()?
             .texture
-            .thickness
+            .optics
             .take()
             .map(Arc::unwrap_or_clone)
+    }
+
+    #[cfg(feature = "import")]
+    pub(crate) fn attach_optics(&mut self, optics: Optics) {
+        *self.optics_mut() = optics;
+    }
+
+    /// Set an iridescence strength map (red), film thickness map (green),
+    /// or both. Set any transmission map first. A material's iridescence
+    /// factors control the strength and thickness range of the two maps.
+    #[must_use]
+    pub fn with_iridescence_textures(
+        mut self,
+        mut intensity: Option<TextureMap>,
+        mut film: Option<TextureMap>,
+    ) -> Self {
+        if intensity.is_none() && film.is_none() && self.optics().is_none() {
+            return self;
+        }
+        for map in intensity.iter_mut().chain(film.iter_mut()) {
+            map.texture.optics = None;
+        }
+        let optics = self.optics_mut();
+        optics.intensity = intensity;
+        optics.film = film;
+        if optics.implicit_transmission
+            && optics.thickness.is_none()
+            && optics.intensity.is_none()
+            && optics.film.is_none()
+        {
+            self.transmission = None;
+        }
+        self
+    }
+
+    /// Linear red-channel multiplier for the iridescence factor.
+    pub fn iridescence_texture(&self) -> Option<&TextureMap> {
+        self.optics()?.intensity.as_ref()
+    }
+
+    /// Linear green-channel interpolator between the film's two endpoints.
+    pub fn iridescence_thickness_texture(&self) -> Option<&TextureMap> {
+        self.optics()?.film.as_ref()
     }
 
     /// The authored dielectric transmission sampler, when present.
     pub fn transmission_texture(&self) -> Option<&TextureMap> {
         self.transmission.as_ref().filter(|m| {
             !m.texture
-                .thickness
+                .optics
                 .as_ref()
                 .is_some_and(|t| t.implicit_transmission)
         })
@@ -344,6 +408,8 @@ impl TextureSet {
         .into_iter()
         .flatten()
         .chain(self.thickness_texture())
+        .chain(self.iridescence_texture())
+        .chain(self.iridescence_thickness_texture())
     }
     pub fn is_empty(&self) -> bool {
         self.maps().next().is_none()
@@ -416,6 +482,15 @@ impl Instance {
             } else {
                 thickness.map.sample_data(uv).y
             };
+        }
+        if let Some(film) = &mut m.iridescence {
+            if let Some(map) = maps.iridescence_texture() {
+                film.factor *= map.sample_data(uv).x;
+            }
+            if let Some(map) = maps.iridescence_thickness_texture() {
+                let g = map.sample_data(uv).y;
+                film.maximum_nm = film.minimum_nm * (1. - g) + film.maximum_nm * g;
+            }
         }
         let Some(map) = &maps.normal else {
             return (m, n);

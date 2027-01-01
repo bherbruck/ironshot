@@ -2,7 +2,10 @@
 mod nesting;
 pub(super) mod predicates;
 mod topology;
+mod walls;
 mod weld;
+
+pub use walls::{WallInspection, WallOptions, WallSample};
 
 use super::{GeometryError, Invalid, Mesh, Vec3, validate::TriangleTree};
 use glam::DVec3;
@@ -144,8 +147,8 @@ impl MeshInspection {
     }
 
     /// Geometric preflight for a consistently oriented material boundary.
-    /// Minimum wall thickness, clearances and process constraints require
-    /// additional checks using the intended manufacturing settings.
+    /// Use [`inspect_mesh_with_walls`] to check sampled thickness as well.
+    /// Verify clearances and other constraints for your manufacturing process.
     pub fn is_printable(&self) -> bool {
         self.is_watertight()
             && self.inconsistent_edges == 0
@@ -195,6 +198,41 @@ pub fn inspect_mesh(
     mesh: &Mesh,
     options: InspectionOptions,
 ) -> Result<MeshInspection, GeometryError> {
+    Ok(analyze(mesh, options, None)?.0)
+}
+
+/// Inspect topology and sample inward normal chords through the welded solid.
+///
+/// A missing wall report means the topology check failed. Check
+/// [`WallInspection::passes`] to require both valid geometry and sufficient
+/// sampled thickness. No finite set of rays certifies a global minimum.
+///
+/// ```
+/// use ironshot::{geometry::{cuboid, inspect_mesh_with_walls, WallOptions}, glam::vec3};
+/// let plate = cuboid(vec3(7., 4., 0.75))?;
+/// let (surface, walls) = inspect_mesh_with_walls(
+///     &plate, Default::default(), WallOptions::new(1.),
+/// )?;
+/// assert!(surface.is_printable());
+/// let walls = walls.unwrap();
+/// assert!(!walls.passes());
+/// assert_eq!(walls.minimum.unwrap().thickness, 0.75);
+/// # Ok::<(), ironshot::geometry::GeometryError>(())
+/// ```
+pub fn inspect_mesh_with_walls(
+    mesh: &Mesh,
+    options: InspectionOptions,
+    walls: WallOptions,
+) -> Result<(MeshInspection, Option<WallInspection>), GeometryError> {
+    walls.validate()?;
+    analyze(mesh, options, Some(walls))
+}
+
+fn analyze(
+    mesh: &Mesh,
+    options: InspectionOptions,
+    walls: Option<WallOptions>,
+) -> Result<(MeshInspection, Option<WallInspection>), GeometryError> {
     if !options.weld_tolerance.is_finite() || options.weld_tolerance < 0. {
         return Err(Invalid("weld tolerance must be finite and nonnegative"));
     }
@@ -214,14 +252,24 @@ pub fn inspect_mesh(
     };
     let faces = prepare(mesh, options, &mut report)?;
     if faces.is_empty() {
-        return Ok(report);
+        return Ok((report, None));
     }
     let shells = topology::analyze(mesh, &faces, options, &mut report)?;
-    intersections(mesh, &faces, &shells, options, &mut report)?;
+    let tree = TriangleTree::new(faces.iter().enumerate().map(|(i, f)| (i, f.points(mesh))));
+    intersections(mesh, &faces, &shells, options, &mut report, &tree)?;
+    // Release the global index before building per-shell containment trees
+    // unless wall sampling needs it again.
+    let probes = walls.map(|settings| (settings, tree));
     if report.is_watertight() && report.inconsistent_edges == 0 {
         nesting::classify(mesh, &faces, &shells, options, &mut report)?;
     }
-    Ok(report)
+    let measurements = match probes {
+        Some((settings, tree)) if report.is_printable() => {
+            Some(walls::sample(mesh, &faces, &tree, options, settings)?)
+        }
+        _ => None,
+    };
+    Ok((report, measurements))
 }
 
 fn prepare(
@@ -263,8 +311,8 @@ fn intersections(
     shell: &[usize],
     opt: InspectionOptions,
     report: &mut MeshInspection,
+    tree: &TriangleTree,
 ) -> Result<(), GeometryError> {
-    let tree = TriangleTree::new(faces.iter().enumerate().map(|(i, f)| (i, f.points(mesh))));
     let nodes = opt
         .max_pair_checks
         .saturating_add(faces.len())

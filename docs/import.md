@@ -66,15 +66,57 @@ cargo run --release --no-default-features --features import --example gltf_scene
 | Metallic-roughness PBR | Base color, roughness, metallic and emission factors. PNG and JPEG color textures are decoded from sRGB before filtering. Scalar and normal data stay linear. |
 | Alpha and vertex color | `OPAQUE`, `MASK` and `BLEND` with linear coverage, textured cutouts and `COLOR_0` modulation. |
 | Material variants | Select a `KHR_materials_variants` finish, or keep the full set for still and animated GLB export. |
-| [Texture transform](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_texture_transform) | Scale, rotation, offset and UV set override on base color, metallic-roughness, emission, transmission, thickness and normal maps. Each map selects its own `TEXCOORD_n`. |
+| [Texture transform](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_texture_transform) | Scale, rotation, offset and UV set override on base color, metallic-roughness, emission, transmission, volume thickness, iridescence strength, film thickness and normal maps. Each map selects its own `TEXCOORD_n`. |
 | [Clearcoat](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_clearcoat) | The coat factor and roughness drive the second reflection lobe. The coat index defaults to 1.5. |
 | [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy) | Strength controls the GGX stretch. Rotation acts in the first usable triangle’s tangent frame. The loader accounts for tangent handedness, mirrored nodes and animation. Each primitive has one world-space axis, so curved UV islands are approximate. |
 | [Specular](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_specular) | On opaque materials, select a dielectric index that matches the normal-incidence reflection strength. Optional colored reflections use linear luminance. This approximation changes the angular response. Transmitting materials retain their physical index of refraction. |
 | Transmission, IOR, volume | Transmission factor and red channel, refractive index, thickness factor and green channel, and Beer–Lambert absorption. |
+| [Iridescence](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_iridescence) | CPU reflection and transmission through a dielectric film. GLB export includes the strength, index, thickness range and both maps. GPU rendering uses the underlying material. |
 | [Dispersion](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_dispersion) | For transmitting glass with IOR above one, both path tracers use Abbe number `20 / dispersion`. Zero disables separation. Strengths beyond the tracer’s stable Cauchy range return an error. Rasterization uses the reference index. |
 | Emissive strength | Multiplies linear emission before applying the emissive map. |
 
 The GLB exporter writes clearcoat and dispersive glass using the standard extensions. Ironshot-specific `extras.ironshot` preserve the world-space tangent, signed anisotropy, coat index, subsurface fraction, scattering and phase asymmetry. Standard anisotropy takes precedence when present.
+
+## Iridescent finishes
+
+`KHR_materials_iridescence` adds a thin dielectric film to the base material,
+beneath any separate clearcoat. The strength is `iridescenceFactor` times the
+linear red channel. The linear green channel of the thickness map interpolates
+between the two endpoints in nanometers. Reversed endpoints are valid. Each
+missing map reads as one, so a uniform film uses the maximum endpoint.
+The defaults are zero strength, a film index of 1.3 and endpoints of 100 and
+400 nm. Zero thickness disables interference.
+
+```rust
+use ironshot::{Material, shading::Iridescence};
+
+let finish = Material {
+    iridescence: Some(Iridescence {
+        factor: 0.9,
+        ior: 1.8,
+        maximum_nm: 320.,
+        ..Default::default()
+    }),
+    ..Material::brushed_aluminum()
+};
+```
+
+Attach maps with `TextureSet::with_iridescence_textures(strength, thickness)`.
+Set any transmission map first. Film thickness is independent of volume
+thickness. All four optical maps can share texels with independent UV
+transforms and sampling modes. Replacing `TextureSet::transmission` resets
+these bindings. Existing exhaustive `Material` literals need
+`iridescence: None` to retain their previous appearance.
+
+The CPU tracer evaluates polarized interference at three representative RGB
+wavelengths. It approximates a metal's optical index separately per channel
+from its normal-incidence color. For glass, reflection and transmission use
+complementary RGB weights. At nested interfaces the model uses the relative
+index with an air-side film approximation. The CPU rasterizer includes film
+color on direct, studio and HDR reflections and approximates transmission
+against the backdrop. The GPU preview and GPU tracer retain the underlying
+glTF material response without this film. An explicit OpenPBR override uses
+its own layer settings.
 
 ## Textured glass
 
