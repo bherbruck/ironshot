@@ -4,9 +4,15 @@
 
 Ironshot is a standalone rendering and animation engine built in Rust. It runs in the browser, on the command line, or inside a host application. Build a scene once and render any frame independently on the CPU or GPU. The SolidCraft adapter is optional.
 
-**[Relight the bearing](https://bherbruck.github.io/ironshot/compare/relight/)** · [Download its source EXR](https://github.com/bherbruck/ironshot/releases/download/relight-preview/bearing.exr) · [Try a two-track film](https://github.com/bherbruck/ironshot/releases/download/relight-preview/finishes.zip)
+**[Relight the GPU render](https://bherbruck.github.io/ironshot/compare/assembly/)** · [Watch the lighting edit](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly.mp4) · [Source EXR](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly.exr) · [Film JSON](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/assembly-mix.json)
 
-Change the key, rim and overhead light after the render. Save a PNG or export the settings to [animate light groups](docs/film.md#relight-an-exr). For the two-track film, extract the ZIP and open the JSON and GLB together in the viewer.
+Choose **Material** and click a chrome ball to isolate the whole set. Tint the rim light, export a transparent PNG or [animate the lamp gains](docs/film.md#relight-an-exr). The four-second example uses a single 1,024-sample frame. Download the EXR and film JSON into the same directory to rebuild it.
+
+```sh
+ironshot --project assembly-mix.json --width 960 --height 540 -o assembly.mp4
+```
+
+The [CPU example](https://bherbruck.github.io/ironshot/compare/relight/) and [two-track GLB edit](https://github.com/bherbruck/ironshot/releases/download/relight-preview/finishes.zip) remain available. Open the extracted JSON and GLB together in the browser studio. In **Sequence**, use **Audio** to add local WAV clips, edit fades, automate gain or pan and export WebM with Opus sound. A saved project embeds the complete WAV files.
 
 [![Exploded bearing rendered on the GPU at 128 samples per pixel](docs/studio.png)](https://bherbruck.github.io/ironshot/)
 
@@ -15,6 +21,10 @@ Change the key, rim and overhead light after the render. Save a PNG or export th
 The example builds both races, the bronze cage, steel balls and fasteners procedurally. Frame 0 shows the exploded assembly. Frame 48 of the default 96-frame loop shows the bearing seated. [Full-resolution raster preview](docs/bearing.png) · [Demo source](src/demo.rs) · [SolidCraft adapter](integration/solidcraft.rs)
 
 [Parity checklist](docs/parity.md) · [Render a Blender file](docs/blend.md) · [Check frames](docs/verification.md) · [Character animation](examples/character.rs)
+
+[See a moving collar collision](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/collar.gif) · [Inspect CPU fibre scattering](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/fiber.png) · [Fit a lens](docs/reconstruction.md) · [Remesh an open sheet](docs/remeshing.md)
+
+To compare the browser and native audio mixers on the same timed noise fixture, install FFmpeg and run `node web/tests/sound-roundtrip.mjs path/to/ironshot`. The test covers overlaps, panning, gain, fades and reverse playback at 24, 29 and 30 fps.
 
 [Watch Airflow](https://github.com/bherbruck/ironshot/releases/download/coverage-preview/airflow.mp4) or [download the editable project](https://github.com/bherbruck/ironshot/releases/download/coverage-preview/airflow.zip). Extract it and open both files together in the browser. The camera moves across a cutout grille and overlapping translucent filters while the rotor pauses. The [film guide](docs/film.md) shows how to rebuild the model and render the same edit from the CLI.
 
@@ -44,7 +54,7 @@ Download [the single-file viewer](dist/ironshot.html) and open it locally. Play 
 
 ## Cut a short film
 
-[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/precision-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
+[Watch the GPU render](https://github.com/bherbruck/ironshot/releases/download/quality-preview/ironshot-film.mp4) · [Download the Windows CLI](https://github.com/bherbruck/ironshot/releases/download/assembly-preview/ironshot-windows-x64.zip) · [Film guide](docs/film.md) · [Reproduce a sequence on Windows and Linux](docs/replay.md)
 
 The [example edit](examples/showreel.json) includes three shots, a dissolve, a hard cut and a retimed camera move. It runs without model downloads. Render a still at the transition, then encode the sequence with FFmpeg.
 
