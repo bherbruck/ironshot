@@ -20,17 +20,18 @@ try {
   const slider = page.locator("input");
   assert.equal(await menu.inputValue(), "query");
   let pairs = 0;
-  for (const scene of ["bearing", "coupling", "dial", "glass", "mesh", "layers", "volume", "rings"]) {
+  for (const scene of ["bearing", "coupling", "dial", "glass", "mesh", "layers", "volume", "rings", "motion"]) {
+    const motion = scene === "motion";
     const cpuReference = scene === "volume" || scene === "rings";
     await page.click(`button[data-id="${scene}"]`);
-    await page.waitForSelector(`#native[src="${scene}-${cpuReference ? "gpu" : "native"}.png"]`);
+    await page.waitForSelector(`#native[src="${scene}-${motion ? "frame0" : cpuReference ? "gpu" : "native"}.png"]`);
     const keys = await menu.locator("option").evaluateAll(options => options.map(o => o.value));
-    assert.equal(keys.length, scene === "glass" ? 4 : 2);
+    assert.equal(keys.length, motion ? 6 : scene === "glass" ? 4 : 2);
     for (const key of keys) {
       await menu.selectOption(key);
       const left = `${scene}-${key}.png`;
-      const right = `${scene}-${cpuReference ? "cpu" : "cycles"}.png`;
-      assert.equal(await page.locator("#reference").textContent(), cpuReference ? "Ironshot · CPU" : "Cycles · OptiX");
+      const right = motion ? `${scene}-${key}-bloodshot.png` : `${scene}-${cpuReference ? "cpu" : "cycles"}.png`;
+      assert.equal(await page.locator("#reference").textContent(), motion ? "Bloodshot · Vulkan" : cpuReference ? "Ironshot · CPU" : "Cycles · OptiX");
       await page.waitForSelector(`#native[src="${left}"]`);
       await page.evaluate(() => Promise.all([...document.images].map(i => i.decode())));
       assert.equal(await page.locator("#a").getAttribute("href"), left);
@@ -54,6 +55,17 @@ try {
     await slider.press("Home");
     assert.equal(await slider.inputValue(), "0");
   }
+  await page.goto(url + "#motion/play");
+  await page.waitForFunction(() => {
+    const video = document.querySelector("video");
+    return !video.hidden && video.currentTime > 0 && video.videoWidth === 960;
+  });
+  assert(await slider.isHidden());
+  await page.locator("video").evaluate(v => { v.pause(); v.currentTime = 3.2; });
+  await page.click("#watch");
+  await page.waitForSelector('#native[src="motion-frame96.png"]');
+  assert(await slider.isVisible());
+  assert(await page.locator("video").isHidden());
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto(url + "#glass/legacy");
   await page.waitForSelector('#native[src="glass-legacy.png"]');

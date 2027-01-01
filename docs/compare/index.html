@@ -47,6 +47,8 @@ figure{margin-top:14px}
 figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 #stats strong{font-weight:600;color:#e6ebf3}
 #instruction{display:block}
+#movie{display:block;width:100%;aspect-ratio:16/9;border-radius:11px;margin:14px 0 12px;background:#0b1121}
+#watch{color:#ffb27b;border-color:#835537}
 [hidden]{display:none!important}
 @media(max-width:640px){nav{margin-bottom:18px}button{padding:7px 10px}#handle:after{width:30px;line-height:30px}figcaption{inset:6px 6px auto}figcaption span{font-size:11px}}
 </style>
@@ -60,15 +62,21 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <button data-id="mesh" aria-pressed="false">Mesh lights</button>
 <button data-id="rings" aria-pressed="false">OpenPBR</button>
 <button data-id="volume" aria-pressed="false">Plume</button>
+<button data-id="motion" aria-pressed="false">Bloodshot edit</button>
 <button data-id="layers" aria-pressed="false">Cutouts</button>
 </div></header>
 <div id="versions">
+<button type="button" id="watch" hidden>Play edit</button>
 <label>Left image <select id="version"><option value="native">GPU compute</option><option value="previous">Film preview</option></select></label>
 <button type="button" id="diff" aria-pressed="false">Difference ×8</button>
 </div>
 <div id="stats" aria-live="polite">
 <output id="metric" for="version"></output><small id="detail"></small>
 </div>
+<video id="movie" controls playsinline muted loop preload="none" hidden aria-label="Three animated product shots composited in Ironshot">
+<source src="motion.mp4" type="video/mp4">
+<source src="motion.webm" type="video/webm">
+</video>
 <figure>
 <div id="images">
 <img id="cycles" src="bearing-cycles.png" alt="Cycles rendering">
@@ -78,13 +86,14 @@ figure.portrait{aspect-ratio:4/5;width:min(480px,100%,52vh);margin-inline:auto}
 <figcaption><span id="label">Ironshot · GPU</span><span id="reference">Cycles · OptiX</span></figcaption>
 <input type="range" aria-label="Ironshot image coverage" min="0" max="100" step=".1" value="50">
 </figure>
-<small><span id="instruction">Drag the divider or focus it and use the arrow keys.</span> Both images are <span id="settings">1280 × 720 with 128</span> samples per pixel and <span id="depth">eight</span> bounces.</small>
+<small id="hint"><span id="instruction">Drag the divider or focus it and use the arrow keys.</span> <span id="tracing">Both images are <span id="settings">1280 × 720 with 128</span> samples per pixel and <span id="depth">eight</span> bounces.</span><span id="edit" hidden>Both engines composited the same 960 × 540 timeline at 30000/1001 fps.</span></small>
 <p id="note" aria-live="polite"></p>
 <footer><span><a id="a" href="bearing-native.png">Ironshot PNG</a> &nbsp; · &nbsp; <a id="b" href="bearing-cycles.png">Cycles PNG</a></span>
 <a id="guide" href="https://github.com/bherbruck/ironshot/blob/main/docs/cycles.md">How these were rendered ↗</a></footer>
 </main>
 <script>
 const notes = {
+ motion:"Select a frame to compare the Rust compositor with Bloodshot 0.1.2 on Vulkan. Watch the moving borders, the reflections on the bolts and the soft shadows below each card.",
  rings:"Ironshot CPU is the reference. Look for sheen on the red velvet, colored reflections on the thin film, anisotropic highlights on the gold and the clear coat over green glaze.",
  volume:"Ironshot CPU is the reference for this shot. The hot plume glows through a second mist grid. Look at the wisps over the opening and the noise in the table reflections.",
  coupling:"Inspect the copper washers, socket recesses and the moving flange at frame 26 of the STEP assembly. The largest difference sits on the right edge of a washer.",
@@ -100,6 +109,7 @@ const version=document.getElementById("version");
 // [mean absolute error, RMS error, peak absolute error, first peak x, first peak y]
 // Verified against the decoded PNG pairs by web/tests/compare.mjs.
 const errors={
+ motion:{"frame0":[0.094,0.727,53,930,133],"frame37":[0.441,1.864,109,475,508],"frame48":[0.255,1.084,54,203,108],"frame84":[0.496,1.977,93,527,508],"frame96":[0.135,1.192,75,105,100],"frame135":[0.534,2.462,69,553,173]},
  "rings": {
   "gpu":[0.297,0.931,161,552,256],
   "query":[0.297,0.931,161,552,256]
@@ -135,24 +145,44 @@ const errors={
   "native": [1.099,2.465,133,207,118]
  }
 };
-const names={gpu:"GPU compute",native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
+const names={frame0:"Frame 0",frame37:"Frame 37",frame48:"Frame 48",frame84:"Frame 84",frame96:"Frame 96",frame135:"Frame 135",gpu:"GPU compute",native:"GPU compute",previous:"Film preview",cpu:"CPU",query:"Ray queries",legacy:"Ray queries before fix"};
 const byId=id=>document.getElementById(id);
 function select(scene,requested){
  const id=Object.hasOwn(errors,scene)?scene:"bearing";
  const volume=id==="volume";
  const rings=id==="rings";
  const cpuReference=volume||rings;
- const reference=cpuReference?"Ironshot CPU":"Cycles";
+ const motion=id==="motion";
+ const movie=byId("movie");
+ const playing=motion&&requested==="play";
+ byId("watch").hidden=!motion;
+ byId("watch").textContent=playing?"Compare nearest frame":"Play edit";
+ byId("watch").onclick=()=>{
+  if(!playing){location.hash="motion/play";return;}
+  const frame=movie.currentTime*30000/1001;
+  const nearest=Object.keys(errors.motion).map(k=>Number(k.slice(5)))
+    .reduce((a,b)=>Math.abs(a-frame)<=Math.abs(b-frame)?a:b);
+  location.hash="motion/frame"+nearest;
+ };
+ for(const node of [document.querySelector("figure"),version.parentElement,byId("diff"),byId("stats"),byId("hint")])node.hidden=playing;
+ movie.hidden=!playing;
+ if(playing){
+  movie.currentTime=0;
+  movie.play().catch(()=>{ /* Native controls remain available. */ });
+ }else movie.pause();
+ byId("tracing").hidden=motion;
+ byId("edit").hidden=!motion;
+ const reference=motion?"Bloodshot":cpuReference?"Ironshot CPU":"Cycles";
  document.querySelector("figure").classList.toggle("portrait",volume);
- byId("reference").textContent=cpuReference?"Ironshot · CPU":"Cycles · OptiX";
+ byId("reference").textContent=motion?"Bloodshot · Vulkan":cpuReference?"Ironshot · CPU":"Cycles · OptiX";
  byId("settings").textContent=volume?"240 × 300 with 32":rings?"960 × 540 with 128":"1280 × 720 with 128";
  byId("b").textContent=reference+" PNG";
  const options=errors[id];
- const key=Object.hasOwn(options,requested)?requested:cpuReference?"gpu":"native";
+ const key=Object.hasOwn(options,requested)?requested:motion?"frame0":cpuReference?"gpu":"native";
  version.replaceChildren(...Object.keys(names).filter(k=>Object.hasOwn(options,k)).map(k=>new Option(names[k],k)));
  version.value=key;
  byId("depth").textContent=cpuReference||id==="mesh"?"two":"eight";
- const guide=rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
+ const guide=motion?"compare/motion.md":rings?"gpu-openpbr.md":volume?"gpu-volumes.md":id==="coupling"?"compare/coupling.md":id==="layers"?"compare/airflow.md":key==="query"||key==="legacy"?"compare/glass.md":"cycles.md";
  document.querySelector("nav a").href=id==="coupling"?"../#coupling":"../";
  byId("guide").href="https://github.com/bherbruck/ironshot/blob/main/docs/"+guide;
  byId("label").textContent="Ironshot · "+names[key];
@@ -161,13 +191,19 @@ function select(scene,requested){
  byId("detail").innerHTML="RMS <strong>"+rms.toFixed(3)+"</strong> &nbsp; Peak <strong>"+peak+"</strong> at ("+x+", "+y+")";
  for(const button of document.querySelectorAll("#choices button")) button.setAttribute("aria-pressed",String(button.dataset.id===id));
  for(const [target,link] of [["native","a"],["cycles","b"]]){
-  const file=id+"-"+(target==="native"?key:cpuReference?"cpu":target)+".png";
+  const file=motion?id+"-"+key+(target==="native"?".png":"-bloodshot.png"):id+"-"+(target==="native"?key:cpuReference?"cpu":target)+".png";
   byId(target).src=file;
   byId(link).href=file;
  }
  byId("native").alt=names[key]+" rendering of "+id;
  byId("cycles").alt=reference+" rendering of "+id;
- byId("note").textContent=notes[id];
+ byId("note").textContent=playing?"Three linked 24 fps projects in one 144-frame edit. Pause or scrub to a cut, then compare the closest sampled frame against Bloodshot.":notes[id];
+ if(playing){
+  byId("a").href="motion.mp4";
+  byId("a").textContent="Download MP4";
+  byId("b").href="https://github.com/bherbruck/ironshot/tree/main/examples/bloodshot";
+  byId("b").textContent="Source projects";
+ }else byId("a").textContent="Ironshot PNG";
  version.onchange=()=>location.hash=id+"/"+version.value;
 }
 byId("diff").onclick=()=>{
