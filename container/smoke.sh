@@ -10,5 +10,11 @@ curl -fsS --retry 8 --retry-delay 1 --retry-connrefused "http://$port/" -o "$tmp
     exit 1
 }
 cmp dist/ironshot.html "$tmp/index.html"
-docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" --width 128 --height 72 -o test.png
+render() {
+    docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" "$image" --width 128 --height 72 "$@"
+}
+render -o test.png
 file "$tmp/test.png" | grep -F 'PNG image data, 128 x 72'
+printf 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' > "$tmp/model.obj"
+render model.obj --frames 4 -o turntable.gif
+file "$tmp/turntable.gif" | grep -F 'GIF image data' | grep -F '128 x 72'

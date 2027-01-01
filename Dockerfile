@@ -12,9 +12,10 @@ FROM debian:trixie-slim
 LABEL org.opencontainers.image.source="https://github.com/bherbruck/ironshot" \
       org.opencontainers.image.description="Ironshot 3D viewer and headless renderer" \
       org.opencontainers.image.licenses="MIT"
-RUN apt-get update && apt-get install -y --no-install-recommends nginx libvulkan1 libegl1 \
+RUN apt-get update && apt-get install -y --no-install-recommends nginx libvulkan1 \
     && rm -rf /var/lib/apt/lists/* \
-    && install -d -o 10001 -g 10001 /data /tmp/ironshot
+    && install -d -o 10001 -g 10001 /data \
+    && install -d -m 700 -o 10001 -g 10001 /tmp/ironshot
 COPY --from=build /build/target/release/ironshot /usr/local/bin/
 COPY --from=build /build/licenses/ /usr/share/doc/ironshot/
 COPY container/nginx.conf /etc/nginx/nginx.conf

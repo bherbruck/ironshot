@@ -41,7 +41,7 @@ jobs:
           digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$ref")
           docker pull "$digest"
           bash container/smoke.sh "$digest"
-          echo "Verified `$digest`" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Verified `%s`\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             tag=latest
           elif [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
