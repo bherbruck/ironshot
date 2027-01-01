@@ -6,7 +6,7 @@ Ironshot is a standalone rendering and animation engine built in Rust. It runs i
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/shader-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/shader-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/shader-preview/ironshot.html) · [Watch the edit](https://github.com/bherbruck/ironshot/releases/download/shader-preview/patina.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/shader-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/shader-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/flux-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/flux-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/flux-preview/ironshot.html) · [Watch Flux](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/flux-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/flux-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
@@ -51,6 +51,8 @@ Across those same eight frames, Chrome exports from the original MP4 edit differ
 Choose **Studio → Material nodes**, edit the teal enamel ramp and apply it. Download the GLB to keep the graph and animation. Static maps are shared across frames. Animated inputs update at the clip time. The [reference check](docs/blender-shaders.md#reproduce-the-comparisons) compares the original Cycles shader directly with Rust before quantization.
 
 **[Animate the enamel in Flux](https://bherbruck.github.io/ironshot/#flux)** · [Keyframe tutorial](docs/blender-shaders.md#animate-material-inputs) · [Subframe checks against Cycles](docs/blender-shaders.md#check-animated-frames-against-cycles) · [Compare six lit frames](https://bherbruck.github.io/ironshot/compare/#flux/frame72/web)
+
+[Open the viewer project](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux.ironshot) · [Get the GLB](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux.glb) · [Blender source](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux.blend) · [Comparison files](https://github.com/bherbruck/ironshot/releases/download/flux-preview/flux-reference.zip)
 
 ![Six poses of Flux with animated Blender shader inputs](docs/compare/flux.png)
 
