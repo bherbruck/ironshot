@@ -6,7 +6,7 @@ Ironshot is a standalone rendering and animation engine built in Rust. It runs i
 
 **[Play the F6 assembly](https://bherbruck.github.io/ironshot/#coupling)** · [Compare with Cycles](https://bherbruck.github.io/ironshot/compare/#coupling/query) · [Animated GLB](examples/coupling.glb) · [STEP workflow](docs/step.md)
 
-[Windows x64](https://github.com/bherbruck/ironshot/releases/download/layers-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/layers-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/layers-preview/ironshot.html) · [Watch the edit](https://github.com/bherbruck/ironshot/releases/download/layers-preview/motion.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/layers-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/layers-preview)
+[Windows x64](https://github.com/bherbruck/ironshot/releases/download/thin-film-preview/ironshot-windows-x64.zip) · [Linux x64](https://github.com/bherbruck/ironshot/releases/download/thin-film-preview/ironshot-linux-x64.tar.gz) · [Offline viewer](https://github.com/bherbruck/ironshot/releases/download/thin-film-preview/ironshot.html) · [Watch the edit](https://github.com/bherbruck/ironshot/releases/download/thin-film-preview/coating.mp4) · [Source STEP](https://github.com/bherbruck/ironshot/releases/download/thin-film-preview/coupling.step) · [All files and checksums](https://github.com/bherbruck/ironshot/releases/tag/thin-film-preview)
 
 [![A blue flange, six socket screws and copper washers in an exploded coupling](docs/compare/coupling-query.png)](https://bherbruck.github.io/ironshot/#coupling)
 
@@ -32,13 +32,23 @@ ironshot examples/coupling.glb --clip 0 --gltf-camera 0 --frames 144 --fps 24 --
 
 [Compare OpenPBR on the CPU and GPU](https://bherbruck.github.io/ironshot/compare/#rings/gpu) · [Hardware ray queries](https://bherbruck.github.io/ironshot/compare/#rings/query) · [Bind an OpenPBR finish in Rust](docs/gpu-openpbr.md)
 
+**[Play the thin film edit](https://bherbruck.github.io/ironshot/compare/#title/play)** · [Try the interactive model](https://bherbruck.github.io/ironshot/#coated) · [Compare with Bloodshot](https://bherbruck.github.io/ironshot/compare/#title/frame6) · [Download the editable film](https://github.com/bherbruck/ironshot/releases/download/thin-film-preview/ironshot-coating.zip)
+
+[![Animated title and material labels over the finish study](docs/compare/title-frame26.png)](https://bherbruck.github.io/ironshot/compare/#title/play)
+
+The [16-layer edit](examples/bloodshot/coating.json) combines a path-traced assembly with a title reveal, rounded swatches and an animated outline. At frame 26, the [GPU compute and ray-query renders](https://bherbruck.github.io/ironshot/compare/#coated) differed from Ironshot CPU by 0.277 and 0.278 levels out of 255 on average. See [glTF iridescence](docs/gpu-iridescence.md) for settings.
+
+With the same video and fonts, mean RGB error against Bloodshot 0.1.2 ranged from 0.248 to 0.861 over [eight frames](docs/compare/title.md). At frame 26, using [platform fonts](https://bherbruck.github.io/ironshot/compare/#title/system) raised the mean from 0.836 to 5.497. For portable graphics, package the font files with the project.
+
 **[Play the nested edit](https://bherbruck.github.io/ironshot/compare/#motion/play)** · [Compare with Bloodshot](https://bherbruck.github.io/ironshot/compare/#motion/frame84) · [Portable motion project](https://github.com/bherbruck/ironshot/releases/download/layers-preview/ironshot-motion.zip)
 
 The [144-frame edit](examples/bloodshot/motion.json) combines three linked 24 fps projects on a 30000/1001 fps timeline. Across [six frames](docs/compare/motion.md), the mean RGB difference from Bloodshot 0.1.2 on Vulkan ranged from 0.094 to 0.534 out of 255. Individual channels differed by up to 109.
 
 **[Watch the 216-frame edit](https://github.com/bherbruck/ironshot/releases/download/volume-preview/showcase.mp4)** · [Download its portable project](https://github.com/bherbruck/ironshot/releases/download/volume-preview/ironshot-edit.zip) · [See supported Bloodshot v1 fields](docs/bloodshot.md)
 
-The native CLI can [create a project](docs/project-init.md), [apply edits and undo them](docs/project-ops.md), then render a [subset of Bloodshot v1](docs/bloodshot.md) including [transform curves](docs/plate-transform.md), [clip effects](docs/bloodshot-effects.md) and [blend modes](docs/blend-modes.md). Install FFmpeg and ffprobe to try the examples. The desktop archives include both edits in `bloodshot/`.
+The native CLI can [create a project](docs/project-init.md), [apply edits and undo them](docs/project-ops.md), then render a [subset of Bloodshot v1](docs/bloodshot.md) including [transform curves](docs/plate-transform.md), [clip effects](docs/bloodshot-effects.md) and [blend modes](docs/blend-modes.md). Install FFmpeg and ffprobe to try the examples. The desktop archives include the examples in `bloodshot/`. The [browser](docs/browser.md#open-a-bloodshot-v1-edit) opens `edit.json` with its two videos and PNG. Use the desktop CLI for `motion.json` and `coating.json`.
+
+For motion graphics, combine [text and type on a path](docs/bloodshot-text.md), [SVG](docs/project-svg.md), [captions](docs/project-captions.md), [gradients and shapes](docs/bloodshot-generators.md), [groups and mattes](docs/groups.md), [speed ramps](docs/ramps.md) and [audio automation](docs/v1-audio.md).
 
 ```sh
 ironshot project render examples/bloodshot/motion.json -o motion.mp4
