@@ -20,6 +20,8 @@ name = "titles"
 required-features = ["cli"]
 
 [features]
+# Use the same math implementation for supported CPU preview paths across systems.
+portable-math = ["dep:libm", "glam/libm"]
 graphics = ["dep:tiny-skia", "dep:rustybuzz", "dep:unicode-bidi", "dep:unicode-script"]
 default = ["cli"]
 cli = ["dep:clap", "dep:gif", "dep:png", "cycles", "graphics", "dep:serde", "dep:sha2"]
@@ -38,6 +40,7 @@ web-sys = { version = "0.3", features = ["HtmlCanvasElement","CanvasRenderingCon
 [dependencies]
 sha2 = { version = "0.10", optional = true }
 spade = "2.15.1"
+libm = { version = "0.2.16", optional = true }
 rustybuzz = { version = "0.20.1", optional = true }
 unicode-bidi = { version = "0.3", optional = true }
 unicode-script = { version = "0.5", optional = true }

@@ -50,8 +50,8 @@ impl Studio {
     }
 
     fn sample(self, d: Vec3, slope: f32) -> Vec3 {
-        let az = (d.x.atan2(d.z) - self.rotation + PI).rem_euclid(TAU) - PI;
-        let el = d.y.clamp(-1.0, 1.0).asin();
+        let az = (crate::math::atan2(d.x, d.z) - self.rotation + PI).rem_euclid(TAU) - PI;
+        let el = crate::math::asin(d.y.clamp(-1.0, 1.0));
         room(az, el, slope) * self.intensity
     }
 }
@@ -72,14 +72,14 @@ fn room(az: f32, el: f32, slope: f32) -> Vec3 {
     };
     let silver = Vec3::new(0.82, 0.91, 1.0);
     let silk = Vec3::new(1.0, 0.88, 0.71);
-    let ribs = 0.5 + 0.5 * (36.0 * az).cos() / (1.0 + 1300.0 * slope * slope);
+    let ribs = 0.5 + 0.5 * crate::math::cos(36.0 * az) / (1.0 + 1300.0 * slope * slope);
     let room = 0.028 + 0.13 * panel(el, 0.14, 0.33, 0.22) * (0.25 + 0.75 * ribs);
     let mut light = room * silver;
-    if el.sin() > 0.08 {
-        let (sin, cos) = az.sin_cos();
-        let x = sin / el.tan();
-        let z = cos / el.tan();
-        let grid = 1.0 - 0.77 * panel((5.5 * z).sin().abs(), 0.0, 0.055, 0.048);
+    if crate::math::sin(el) > 0.08 {
+        let (sin, cos) = crate::math::sin_cos(az);
+        let x = sin / crate::math::tan(el);
+        let z = cos / crate::math::tan(el);
+        let grid = 1.0 - 0.77 * panel(crate::math::sin(5.5 * z).abs(), 0.0, 0.055, 0.048);
         light += silk * (2.1 + 1.6 * grid) * panel(x, -0.28, 0.78, 0.12) * panel(z, 0.0, 1.2, 0.22);
         light += 8.0 * silver * panel(x, 1.05, 0.065, 0.026) * panel(z, 0.0, 1.6, 0.15);
         light += 0.38 * silver * panel(x, -1.6, 0.28, 0.26) * panel(z, 0.0, 2.0, 0.22);
@@ -99,7 +99,7 @@ fn room(az: f32, el: f32, slope: f32) -> Vec3 {
     // Curved traveling reflection of an overhead ribbon in the polished shoulder.
     light += 4.4
         * silk
-        * panel(el, 0.54 + 0.16 * (az * 2.0).cos(), 0.035, 0.027)
+        * panel(el, 0.54 + 0.16 * crate::math::cos(az * 2.0), 0.035, 0.027)
         * angular(0.24, 1.47, 0.31);
 
     light

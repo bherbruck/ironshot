@@ -448,12 +448,7 @@ fn setup(args: &Args, aspect: f32) -> Result<Shot> {
     );
     camera = camera.orbit(0., args.pitch.to_radians());
     if args.zoom != 1. {
-        match &mut camera.projection {
-            ironshot::Projection::Perspective { fov_y } => {
-                *fov_y = 2. * ((0.5 * *fov_y).tan() / args.zoom).atan()
-            }
-            ironshot::Projection::Orthographic { height } => *height /= args.zoom,
-        }
+        camera.projection = camera.projection.zoomed(args.zoom);
     }
     if let Some(r) = args.aperture {
         camera.lens_radius = r;

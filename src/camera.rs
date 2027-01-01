@@ -18,10 +18,23 @@ pub enum Projection {
 }
 
 impl Projection {
+    /// Apply a positive optical zoom without changing camera position.
+    #[must_use]
+    pub fn zoomed(self, factor: f32) -> Self {
+        match self {
+            Self::Perspective { .. } => Self::Perspective {
+                fov_y: 2.0 * crate::math::atan(self.half_height() / factor),
+            },
+            Self::Orthographic { height } => Self::Orthographic {
+                height: height / factor,
+            },
+        }
+    }
+
     /// Half-height at unit depth for perspective, constant half-height for parallel rays.
     fn half_height(self) -> f32 {
         match self {
-            Self::Perspective { fov_y } => (0.5 * fov_y).tan(),
+            Self::Perspective { fov_y } => crate::math::tan(0.5 * fov_y),
             Self::Orthographic { height } => height * 0.5,
         }
     }
@@ -151,8 +164,8 @@ impl Camera {
             return *self;
         }
         let arm = self.eye - self.target;
-        let azimuth = arm.x.atan2(arm.z) + yaw;
-        let elevation = arm.y.atan2(arm.x.hypot(arm.z));
+        let azimuth = crate::math::atan2(arm.x, arm.z) + yaw;
+        let elevation = crate::math::atan2(arm.y, crate::math::hypot(arm.x, arm.z));
         let limit = 87.0_f32.to_radians();
         let tilt = (elevation + pitch).clamp(-limit, limit);
         let arm = boom(azimuth, tilt) * arm.length();
@@ -160,7 +173,7 @@ impl Camera {
         let up = if self.up == Vec3::Y {
             self.up
         } else {
-            let right = Vec3::new(azimuth.cos(), 0.0, -azimuth.sin());
+            let right = Vec3::new(crate::math::cos(azimuth), 0.0, -crate::math::sin(azimuth));
             Quat::from_axis_angle(right, elevation - tilt) * Quat::from_rotation_y(yaw) * self.up
         };
         Self {
@@ -271,8 +284,8 @@ impl Camera {
 }
 
 fn boom(yaw: f32, tilt: f32) -> Vec3 {
-    let (sy, cy) = yaw.sin_cos();
-    let (st, ct) = tilt.sin_cos();
+    let (sy, cy) = crate::math::sin_cos(yaw);
+    let (st, ct) = crate::math::sin_cos(tilt);
     Vec3::new(sy * ct, st, cy * ct)
 }
 

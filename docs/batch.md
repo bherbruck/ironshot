@@ -25,3 +25,5 @@ ironshot --project examples/showreel.json --at 34 --set tracks.0.0.zoom.1=2.1 --
 ```
 
 Paths use zero-based indices. Each value is JSON. Quote assignments containing spaces or string literals. The project loader validates edits before rendering. Missing parent objects, out-of-range indices, unknown shot fields and wrong types are errors. Repeat `--set` to apply edits in order. The saved project remains unchanged.
+
+For checks across operating systems, [render independent sequences with portable math](replay.md). Windows and Linux executables have different job fingerprints.

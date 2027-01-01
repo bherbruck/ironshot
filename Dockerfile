@@ -3,10 +3,12 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock LICENSE ./
 COPY src/ src/
 COPY examples/titles.rs examples/
+RUN cargo build --locked --release --features portable-math --bin ironshot \
+    && install -s target/release/ironshot /build/ironshot-portable
 RUN cargo build --locked --release --features gpu --bin ironshot && strip target/release/ironshot
 RUN apt-get update && apt-get install -y --no-install-recommends python3
 COPY container/licenses.py ./
-RUN cargo metadata --locked --features gpu --format-version 1 \
+RUN cargo metadata --locked --features gpu,portable-math --format-version 1 \
     --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" | python3 licenses.py
 
 FROM debian:trixie-slim
@@ -17,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends nginx libvulkan
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 10001 -g 10001 /data \
     && install -d -m 700 -o 10001 -g 10001 /tmp/ironshot
-COPY --from=build /build/target/release/ironshot /usr/local/bin/
+COPY --from=build /build/target/release/ironshot /build/ironshot-portable /usr/local/bin/
 COPY --from=build /build/licenses/ /usr/share/doc/ironshot/
 COPY container/nginx.conf /etc/nginx/nginx.conf
 COPY --chmod=755 container/entrypoint.sh /usr/local/bin/ironshot-entrypoint

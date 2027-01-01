@@ -18,6 +18,18 @@
 //! assert_eq!(frame.pick(80, 50).unwrap().id, id);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+// Default to platform intrinsics. Film workers may trade throughput for
+// reproducibility by agreeing on one implementation of each operation.
+#[cfg(not(feature = "portable-math"))]
+use std::primitive::f32 as math;
+#[cfg(feature = "portable-math")]
+mod math {
+    pub(super) use libm::{
+        acosf as acos, asinf as asin, atan2f as atan2, atanf as atan, cosf as cos, hypotf as hypot,
+        log2f as log2, powf, sincosf as sin_cos, sinf as sin, tanf as tan,
+    };
+}
+
 pub mod animation;
 pub mod cad;
 pub mod camera;

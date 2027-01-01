@@ -112,7 +112,7 @@ pub fn sphere(radius: f32, segments: u32, rings: u32) -> Result<Mesh, GeometryEr
     let mut profile = Vec::with_capacity(rings as usize + 1);
     profile.push(vec2(0., -radius));
     for i in 1..rings {
-        let (s, c) = (PI * i as f32 / rings as f32).sin_cos();
+        let (s, c) = crate::math::sin_cos(PI * i as f32 / rings as f32);
         profile.push(vec2(s, -c) * radius);
     }
     profile.push(vec2(0., radius));
@@ -171,7 +171,7 @@ pub fn lathe_profile(
     }
     let circle: Vec<_> = (0..segments)
         .map(|i| {
-            let (s, c) = (TAU * i as f32 / segments as f32).sin_cos();
+            let (s, c) = crate::math::sin_cos(TAU * i as f32 / segments as f32);
             vec3(c, 0., -s)
         })
         .collect();

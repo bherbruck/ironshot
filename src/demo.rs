@@ -41,7 +41,7 @@ fn turn(profile: &[(f32, f32)], segments: u32) -> Result<Mesh, GeometryError> {
 fn race() -> Result<Mesh, GeometryError> {
     let tool = 0.272;
     let center = CONTACT + tool - RADIUS;
-    let limit = (center / tool).acos();
+    let limit = crate::math::acos(center / tool);
     let mut profile = vec![
         (0.82, -0.22),
         (1.84, -0.22),
@@ -58,7 +58,10 @@ fn race() -> Result<Mesh, GeometryError> {
     ];
     for i in 0..=12 {
         let angle = limit * (1. - i as f32 / 6.);
-        profile.push((PITCH + tool * angle.sin(), center - tool * angle.cos()));
+        profile.push((
+            PITCH + tool * crate::math::sin(angle),
+            center - tool * crate::math::cos(angle),
+        ));
     }
     profile.extend([
         (1.01, 0.),
@@ -89,7 +92,7 @@ fn pocket() -> Result<Mesh, GeometryError> {
             2 => (1.0, half * (1. - 2. * t)),
             _ => (1.0 + 0.70 * t, -half),
         };
-        let outer = vec2(theta.cos(), theta.sin()) * radius;
+        let outer = vec2(crate::math::cos(theta), crate::math::sin(theta)) * radius;
         let center = vec2(PITCH, 0.);
         let inner = center + (outer - center).normalize() * 0.269;
         for p in [outer, inner] {
@@ -132,8 +135,8 @@ fn screw() -> Result<Mesh, GeometryError> {
     let mut points = blank.positions().to_vec();
     for p in &mut points {
         if p.x.hypot(p.z) < 0.08 {
-            let angle = p.z.atan2(p.x).rem_euclid(PI / 3.) - PI / 6.;
-            let scale = (PI / 6.).cos() / angle.cos();
+            let angle = crate::math::atan2(p.z, p.x).rem_euclid(PI / 3.) - PI / 6.;
+            let scale = (PI / 6.).cos() / crate::math::cos(angle);
             p.x *= scale;
             p.z *= scale;
         }
@@ -282,7 +285,7 @@ pub fn camera(aspect: f32) -> Camera {
         near: 0.1,
         far: 30.,
         projection: Projection::Perspective {
-            fov_y: 2. * (half_height / 14.).atan(),
+            fov_y: 2. * crate::math::atan(half_height / 14.),
         },
         ..Default::default()
     }

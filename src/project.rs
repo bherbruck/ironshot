@@ -2,7 +2,7 @@
 use super::{Args, Backend, Finish, Set, Shot, plate, setup};
 use anyhow::{Context, Result, ensure};
 use ironshot::{
-    Camera, Frame, Lighting, Projection, ToneMap,
+    Camera, Frame, Lighting, ToneMap,
     animation::FrameRate,
     demo,
     denoise::Denoiser,
@@ -312,10 +312,7 @@ impl SceneSource {
             interp(self.spec.pitch).to_radians(),
         );
         let zoom = interp(self.zoom);
-        match &mut camera.projection {
-            Projection::Perspective { fov_y } => *fov_y = 2. * ((0.5 * *fov_y).tan() / zoom).atan(),
-            Projection::Orthographic { height } => *height /= zoom,
-        }
+        camera.projection = camera.projection.zoomed(zoom);
         if !self.spec.pins.is_empty() {
             use ironshot::{
                 glam::Vec2,

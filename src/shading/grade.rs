@@ -21,7 +21,7 @@ pub fn srgb(rgb: [u8; 3]) -> Vec3 {
         if x <= 0.04045 {
             x / 12.92
         } else {
-            ((x + 0.055) / 1.055).powf(2.4)
+            crate::math::powf((x + 0.055) / 1.055, 2.4)
         }
     }))
 }
@@ -31,7 +31,7 @@ fn encode(x: f32) -> f32 {
     if x <= 0.0031308 {
         12.92 * x
     } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
+        1.055 * crate::math::powf(x, 1.0 / 2.4) - 0.055
     }
 }
 
@@ -53,9 +53,9 @@ impl ToneMap {
             // Combine the AgX gamma and the sRGB transfer's power segment.
             Self::AgX => agx(linear.clamp(Vec3::ZERO, Vec3::splat(f32::MAX))).map(|x| {
                 if x <= 0.0031308_f32.powf(1.0 / 2.2) {
-                    12.92 * x.powf(2.2)
+                    12.92 * crate::math::powf(x, 2.2)
                 } else {
-                    1.055 * x.powf(2.2 / 2.4) - 0.055
+                    1.055 * crate::math::powf(x, 2.2 / 2.4) - 0.055
                 }
             }),
             _ => self.apply(linear).map(encode),
@@ -80,7 +80,7 @@ fn agx(rgb: Vec3) -> Vec3 {
         Vec3::new(-0.09902974, -0.09896118, 1.151074),
     );
     let mapped = (INSET * rgb).map(|value| {
-        let x = ((value.max(1e-7).log2() + 12.47393) / 16.5).clamp(0.0, 1.0);
+        let x = ((crate::math::log2(value.max(1e-7)) + 12.47393) / 16.5).clamp(0.0, 1.0);
         (((((15.5 * x - 40.14) * x + 31.96) * x - 6.868) * x + 0.4298) * x + 0.1191) * x - 0.00232
     });
     (OUTSET * mapped).clamp(Vec3::ZERO, Vec3::ONE)

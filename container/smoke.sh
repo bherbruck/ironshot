@@ -47,3 +47,10 @@ render --project edit.json --at 1 --audio silence.wav --lufs -16 -o mix.mp4
 docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ffprobe "$image" \
     -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,duration \
     -of csv=p=0 /data/mix.mp4 | grep -Fx 'aac,48000,2,0.500000'
+
+# Use the same 96-frame digest as the Windows portable executable.
+docker run --rm --user "$(id -u):$(id -g)" -v "$tmp:/data" --entrypoint ironshot-portable "$image" \
+    --project /usr/share/doc/ironshot/showreel.json --width 320 --height 180 -o replay
+test "$(find "$tmp/replay" -name '*.png' | wc -l)" -eq 96
+sha256sum "$tmp"/replay/f*.png | cut -c1-64 | tr -d '\n' | sha256sum | cut -c1-64 \
+    | grep -Fx e944d3d3347a20b42f3271b543addba023d67a73dedcbcf15565ddba0e529de1
