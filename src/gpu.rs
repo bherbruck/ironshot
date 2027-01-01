@@ -1,10 +1,17 @@
-//! Optional native GPU preview. The headless path returns a CPU [Frame].
-//! Embedded hosts can instead encode into a texture on their own device.
+//! GPU previews for native applications and browsers.
+//!
+//! Share the host's device via [GpuRenderer::from_device_async], record a pass
+//! with [GpuRenderer::encode], then submit the encoder through the same queue.
+//! Native hosts can also render headless into a CPU-readable [crate::Frame].
 mod meshes;
 mod pipeline;
+#[cfg(not(target_arch = "wasm32"))]
 mod readback;
 
-use crate::{Camera, Frame, RenderError, Renderer, Scene, renderer::validate};
+use crate::{Camera, RenderError, Scene, renderer::validate};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{Frame, Renderer};
+#[cfg(not(target_arch = "wasm32"))]
 use readback::Readback;
 use thiserror::Error;
 pub use wgpu;
@@ -26,6 +33,7 @@ pub enum GpuError {
     Validation(String),
     #[error("GPU limit: {0}")]
     Limit(&'static str),
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("GPU readback failed: {0}")]
     Readback(String),
     #[error(
@@ -48,6 +56,7 @@ pub struct GpuRenderer {
     pipeline: wgpu::RenderPipeline,
     meshes: meshes::MeshCache,
     attachments: Option<Attachments>,
+    #[cfg(not(target_arch = "wasm32"))]
     export: Option<(Texture, Readback)>,
 }
 
@@ -74,6 +83,7 @@ fn texture(device: &Device, size: wgpu::Extent3d, format: TextureFormat) -> Text
 
 impl GpuRenderer {
     /// Create a native high-performance adapter without opening a window.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn headless() -> Result<Self, GpuError> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -89,12 +99,19 @@ impl GpuRenderer {
         Ok(renderer)
     }
 
-    /// Share an existing device and its matching queue. Cloning wgpu handles
-    /// preserves the underlying device and does not create another GPU context.
+    /// Blocking native counterpart of [Self::from_device_async].
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_device(device: Device, queue: Queue) -> Result<Self, GpuError> {
+        pollster::block_on(Self::from_device_async(device, queue))
+    }
+
+    /// Share an existing device and its matching queue. Cloned wgpu handles
+    /// preserve the original GPU context. Pipeline validation is awaited so
+    /// a browser can resolve its WebGPU error scope on the event loop.
+    pub async fn from_device_async(device: Device, queue: Queue) -> Result<Self, GpuError> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = pipeline::create(&device);
-        if let Some(e) = pollster::block_on(scope.pop()) {
+        if let Some(e) = scope.pop().await {
             return Err(GpuError::Validation(e.to_string()));
         }
         Ok(Self {
@@ -104,6 +121,7 @@ impl GpuRenderer {
             pipeline,
             meshes: Default::default(),
             attachments: None,
+            #[cfg(not(target_arch = "wasm32"))]
             export: None,
         })
     }
@@ -224,6 +242,7 @@ impl Attachments {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Renderer for GpuRenderer {
     fn render_frame(
         &mut self,

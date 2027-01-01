@@ -1,3 +1,4 @@
 /target/
 /frames/
 *.tmp
+/web/node_modules/

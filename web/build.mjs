@@ -1,0 +1,65 @@
+// Run from any directory with Node 20+, Rust and the pinned wasm-bindgen CLI.
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { notices } from "./notices.mjs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const target = resolve(process.env.CARGO_TARGET_DIR ?? join(root, "target"));
+const out = join(target, "viewer");
+const bindgen = process.env.WASM_BINDGEN || "wasm-bindgen";
+const version = execFileSync(bindgen, ["--version"], { encoding: "utf8" }).trim();
+if (version !== "wasm-bindgen 0.2.129")
+  throw new Error("Install wasm-bindgen-cli 0.2.129 for this lockfile");
+// Avoid embedding developer-specific checkout and registry paths in panic strings.
+const flags =
+  process.env.CARGO_ENCODED_RUSTFLAGS?.split("\x1f") ??
+  process.env.RUSTFLAGS?.split(/\s+/).filter(Boolean) ??
+  [];
+flags.push(
+  "--remap-path-prefix=" + homedir() + "=/user",
+  "--remap-path-prefix=" + root + "=/bloodshot/",
+);
+const run = (command, args) =>
+  execFileSync(command, args, {
+    stdio: "inherit",
+    cwd: root,
+    env: { ...process.env, CARGO_TARGET_DIR: target, CARGO_ENCODED_RUSTFLAGS: flags.join("\x1f") },
+  });
+run("cargo", [
+  "build",
+  "--locked",
+  "--release",
+  "--lib",
+  "--target",
+  "wasm32-unknown-unknown",
+  "--no-default-features",
+  "--features",
+  "browser",
+]);
+mkdirSync(out, { recursive: true });
+run(bindgen, [
+  "--target",
+  "no-modules",
+  "--no-typescript",
+  "--out-dir",
+  out,
+  join(target, "wasm32-unknown-unknown/release/bloodshot.wasm"),
+]);
+const source = (file) => readFileSync(join(root, "web", file), "utf8");
+const js = [
+  readFileSync(join(out, "bloodshot.js"), "utf8"),
+  ...["timeline.js", "gestures.js", "app.js"].map(source),
+].join("\n");
+const wasm = readFileSync(join(out, "bloodshot_bg.wasm")).toString("base64");
+const template = source("index.html");
+const html = template
+  .replace("/* style */", () => source("style.css"))
+  .replace("/* script */", () => js.replace(/<\/script/gi, "<\\/script"))
+  .replace("__WASM__", () => wasm)
+  .replace("__LICENSE__", () => notices(root));
+const output = join(out, "index.html");
+writeFileSync(output, html);
+console.log("Open", output);

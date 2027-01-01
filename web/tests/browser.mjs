@@ -1,0 +1,99 @@
+// Run against the generated file without a web server. See docs/browser.md.
+import { chromium } from "playwright-core";
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { readFile } from "node:fs/promises";
+const source = pathToFileURL(resolve(process.argv[2] ?? "target/viewer/index.html")).href;
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true });
+try {
+  for (const fallback of [true, false]) {
+    const page = await browser.newPage({ viewport: { width: 980, height: 690 } });
+    const errors = [];
+    page.on("pageerror", (error) => {
+      errors.push(error);
+      console.error(error);
+    });
+    page.on("console", (event) => {
+      if (event.type() === "error") errors.push(event.text());
+    });
+    page.on("request", (r) => {
+      if (/^https?:/.test(r.url())) errors.push(r.url());
+    });
+    if (fallback)
+      await page.addInitScript(() => Object.defineProperty(navigator, "gpu", { value: undefined }));
+    await page.goto(source);
+    await page.waitForSelector("body[data-ready=true]", { timeout: 12000 });
+    const active = () => page.getAttribute("body", "data-backend");
+    const mode = await active();
+    console.log(fallback ? "WebGPU disabled" : "Auto", mode);
+    if (fallback || process.env.REQUIRE_GPU) assert.equal(mode, fallback ? "cpu" : "gpu");
+    assert.equal(await page.textContent("#parts"), "56 parts");
+    await page.click("#play");
+    await page.waitForFunction(() => Number(document.querySelector("#frame").value) > 2);
+    await page.click("#play");
+    await page.locator("#seek").fill("48");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "048");
+    await page.click("#prev");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "047");
+    await page.click("#nextFrame");
+    await page.selectOption("#speed", ".5");
+    await page.selectOption("#projection", { index: 1 });
+    await page.mouse.move(480, 300);
+    await page.mouse.down();
+    await page.mouse.move(520, 320, { steps: 5 });
+    await page.mouse.up();
+    await page.click("#fitView");
+    await page.selectOption("#scene", "planetary");
+    await page.waitForFunction(() => document.querySelector("#frame").value === "000");
+    assert.equal(await page.textContent("#parts"), "41 parts");
+    const png = page.waitForEvent("download");
+    await page.click("#export");
+    const file = await png;
+    assert.equal(file.suggestedFilename(), "planetary-000.png");
+    const bytes = await readFile(await file.path());
+    assert.ok(bytes.length > 10000, "PNG should contain actual geometry");
+    assert.equal(bytes.toString("hex", 0, 8), "89504e470d0a1a0a");
+    const pixels = await page.evaluate(async (b64) => {
+      const im = new Image();
+      im.src = "data:image/png;base64," + b64;
+      await im.decode();
+      const c = document.createElement("canvas");
+      c.width = 64;
+      c.height = 32;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(im, 0, 0, 64, 32);
+      const data = ctx.getImageData(0, 0, 64, 32).data;
+      return data.filter((v, i) => i % 4 === 0 && v > 105).length;
+    }, bytes.toString("base64"));
+    assert.ok(pixels > 50, "Expected a lit model in PNG");
+    console.log("PNG", bytes.length, "bytes,", pixels, "bright samples");
+    const model = (name, text) =>
+      page.setInputFiles("#file", {
+        name,
+        mimeType: "application/octet-stream",
+        buffer: Buffer.from(text),
+      });
+    await model("bad.stl", "oops");
+    await page.waitForSelector("#notice");
+    assert.equal(await page.inputValue("#scene"), "planetary");
+    await model("triangle.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    await page.waitForFunction(() => document.querySelector("#scene").value === "local");
+    assert.equal(await page.textContent("#parts"), "1 part");
+    await page.selectOption("#scene", "bearing");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(200);
+    assert.equal(await active(), mode);
+    if (mode === "gpu") {
+      await page.selectOption("#backend", "cpu");
+      await page.waitForFunction(() => document.querySelector("#cpu").width === 390);
+      await page.selectOption("#backend", "gpu");
+      assert.equal(await active(), "gpu");
+    }
+    assert.equal(await page.evaluate(() => document.body.scrollWidth), 390);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+} finally {
+  await browser.close();
+}

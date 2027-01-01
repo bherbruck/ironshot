@@ -1,12 +1,16 @@
 # Bloodshot for Rust
 
-A focused Rust port of [Bloodshot](https://github.com/anomalyco/bloodshot/tree/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2)'s 3D rendering and animation workflow for CAD previews. Build a scene once, evaluate poses at an absolute time, and render any frame independently. Run it as a standalone CLI, use the Rust library headlessly, or record GPU passes inside another application. The core has no dependency on SolidCraft.
+A focused Rust port of [Bloodshot](https://github.com/anomalyco/bloodshot/tree/b3410cf13dd76f8be7ca1764714662fd9fe2e0d2)'s 3D rendering and animation workflow for CAD previews. Build a scene once, evaluate poses at an absolute time, and render any frame independently. Run it in a browser, as a standalone CLI, use the Rust library headlessly, or record GPU passes inside another application. The core has no dependency on SolidCraft.
 
 [![Animated exploded thrust bearing rendered by this crate](docs/bearing.gif)](docs/bearing.png)
 
 The example builds both races, the bronze cage, steel balls and fasteners procedurally. Frame 0 shows the exploded assembly. Frame 48 of the default 96-frame loop shows the bearing seated. [Full-resolution raster preview](docs/bearing.png) · [Demo source](src/demo.rs) · [SolidCraft adapter](integration/solidcraft.rs)
 
-## Run standalone
+## Open in a browser
+
+Download [the single-file viewer](dist/bloodshot.html) and open it locally. Play the exploded bearing or planetary gears, drop in a model, orbit, scrub the timeline and export PNGs. WebGPU and the CPU fallback both run offline. [Browser controls, build and embedding](docs/browser.md)
+
+## Run the desktop CLI
 
 The checkout pins Rust 1.100.0. Cargo builds the library and CLI without a Blood toolchain, GPU SDK or external encoder.
 
