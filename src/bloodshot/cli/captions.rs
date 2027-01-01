@@ -713,7 +713,7 @@ impl Options {
             !self.plate || self.track > 0,
             "reserve track - 1 for --plate"
         );
-        let doc: Value = serde_json::from_reader(fs::File::open(&self.file)?)?;
+        let doc = crate::batch::read_json(fs::File::open(&self.file)?)?;
         ensure!(doc["version"] == 1, "expected Bloodshot v1");
         let prepared = prepare(&self.file, &[])?;
         let canvas = prepared.size.context("expected project size")?;

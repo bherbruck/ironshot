@@ -326,14 +326,14 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
     let root = directory.canonicalize()?;
     regular(&root.join(ASSETS), true)?;
     let path = local(&root, FILM, false)?;
-    let recorded: Value = serde_json::from_reader(File::open(local(&root, MANIFEST, false)?)?)?;
+    let recorded = crate::batch::read_json(File::open(local(&root, MANIFEST, false)?)?)?;
     let (hash, size) = fingerprint(&path, io::sink())?;
     let mut files = Entries::from([(FILM.into(), entry(hash, size))]);
     ensure!(
         recorded["files"][FILM] == files[FILM],
         "film.json checksum or size mismatch"
     );
-    let mut film: Value = serde_json::from_reader(File::open(&path)?)?;
+    let mut film = crate::batch::read_json(File::open(&path)?)?;
     ensure!(
         ["version", "clips", "media"]
             .iter()

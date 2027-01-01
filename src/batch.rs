@@ -36,9 +36,15 @@ impl FromStr for Shard {
     }
 }
 
+/// serde_json's reader visits individual bytes. Buffer the input to avoid
+/// one filesystem call per byte, especially for embedded tracking grids.
+pub(crate) fn read_json(reader: impl io::Read) -> Result<Value> {
+    Ok(serde_json::from_reader(io::BufReader::new(reader))?)
+}
+
 /// Only traverse existing containers and let the project schema validate new leaf fields.
 pub fn project(path: &Path, overrides: &[String]) -> Result<Value> {
-    let mut doc: Value = serde_json::from_reader(File::open(path)?)?;
+    let mut doc = read_json(File::open(path)?)?;
     for item in overrides {
         let (key, raw) = item.split_once('=').context("--set needs PATH=JSON")?;
         let value = serde_json::from_str(raw).with_context(|| format!("invalid JSON for {key}"))?;
@@ -293,5 +299,33 @@ impl Batch {
         tmp.write_all(self.signature(index)?.as_bytes())?;
         tmp.persist(self.receipt(index))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_reads_large_documents_in_blocks_and_checks_the_end() {
+        struct Counted<'a> {
+            bytes: &'a [u8],
+            calls: usize,
+        }
+        impl io::Read for Counted<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.bytes.read(buffer)
+            }
+        }
+        let document = include_bytes!("../examples/bloodshot/weave.track");
+        let mut file = Counted {
+            bytes: document,
+            calls: 0,
+        };
+        let track = read_json(&mut file).unwrap();
+        assert_eq!(track["frames"].as_array().unwrap().len(), 50);
+        assert!(file.calls < 100, "{} reads for one track", file.calls);
+        assert!(read_json(&b"{} []"[..]).is_err());
     }
 }
